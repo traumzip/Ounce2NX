@@ -1,9 +1,11 @@
 // The System tab: the last run, what is running (and ending it), and the
 // HOME menu's icon cache. Also the About tab and the tab shown without games.
 #include <cstdio>
+#include <string_view>
 
 #include "games.hpp"
 #include "kit.hpp"
+#include <borealis/core/i18n.hpp>
 #include "screens.hpp"
 
 namespace o2n::ui
@@ -17,21 +19,38 @@ std::string code(uint32_t rc)
     return t;
 }
 
+std::string runStatus(std::string_view summary)
+{
+    auto begins = [&](std::string_view prefix) { return summary.substr(0, prefix.size()) == prefix; };
+    if (begins("Boot failed:")) return brls::getStr("o2n_settings/console_tab/run_boot_failed");
+    if (begins("Game ran and stopped:")) return brls::getStr("o2n_settings/console_tab/run_stopped");
+    if (begins("Game entered but")) return brls::getStr("o2n_settings/console_tab/run_incomplete");
+    if (begins("Could not start the game thread")) return brls::getStr("o2n_settings/console_tab/run_thread_failed");
+    if (begins("The Ounce2NX runtime itself crashed")) return brls::getStr("o2n_settings/console_tab/run_crashed");
+    if (begins("Self-test passed") || begins("Map test passed"))
+        return brls::getStr("o2n_settings/console_tab/run_test_passed");
+    if (begins("Self-test failed") || begins("Stopped in the "))
+        return brls::getStr("o2n_settings/console_tab/run_test_failed");
+    if (begins("Lazy memory ready"))
+        return brls::getStr("o2n_settings/console_tab/run_memory_ready");
+    return brls::getStr("o2n_settings/console_tab/run_report");
+}
+
 class ConsoleTab : public Page
 {
   public:
     ConsoleTab()
     {
-        content->addView(section("Last run"));
+        content->addView(section(brls::getStr("o2n_settings/console_tab/last_run")));
         content->addView(lastRun());
-        content->addView(section("Running now"));
+        content->addView(section(brls::getStr("o2n_settings/console_tab/running_now")));
         appCard = card();
         content->addView(appCard);
         buildApp();
         fillApp();
-        content->addView(section("HOME menu icons"));
+        content->addView(section(brls::getStr("o2n_settings/console_tab/home_icons")));
         content->addView(icons());
-        content->addView(section("Logs"));
+        content->addView(section(brls::getStr("o2n_settings/console_tab/logs")));
         content->addView(logs());
     }
 
@@ -45,6 +64,7 @@ class ConsoleTab : public Page
     {
         auto c = card();
         lastLine = text("", 19);
+        lastLine->setIsWrapping(true);
         c->addView(lastLine);
         lastLog = note("", 16);
         lastLog->setMarginTop(4);
@@ -58,35 +78,35 @@ class ConsoleTab : public Page
     {
         std::string s, dir, game;
         if (!o2n::ui::lastRun(s, dir, game) || s.empty()) {
-            lastLine->setText("No game has run yet.");
+            lastLine->setText(brls::getStr("o2n_settings/console_tab/never_run"));
             lastLog->setVisibility(brls::Visibility::GONE);
             return;
         }
-        lastLine->setText(game.empty() ? s : game + ": " + s);
-        lastLog->setText("Log: " + dir + "/last.log");
+        const auto status = runStatus(s);
+        lastLine->setText(game.empty() ? status : game + ": " + status);
+        lastLog->setText(brls::getStr("o2n_settings/console_tab/log_path") + dir + "/last.log");
         lastLog->setVisibility(brls::Visibility::VISIBLE);
     }
 
     brls::View* logs()
     {
         auto c = card();
-        c->addView(note("Each game keeps its logs in its folder", 17));
+        c->addView(note(brls::getStr("o2n_settings/console_tab/logs_hint"), 17));
         auto buttons = row();
         buttons->setMarginTop(14);
-        auto b = button("Delete logs", ButtonKind::Danger, [this] {
-            confirm("Delete the logs of every game?", "Delete", [this] {
+        auto b = button(brls::getStr("o2n_settings/console_tab/delete_logs"), ButtonKind::Danger, [this] {
+            confirm(brls::getStr("o2n_settings/console_tab/delete_all_logs"), brls::getStr("o2n_settings/console_tab/delete"), [this] {
                 int left = deleteLogs();
                 showLastRun();
                 if (left) {
-                    alert("Couldn't delete every log",
-                          std::to_string(left) + (left == 1 ? " file" : " files") +
-                              " could not be deleted.");
+                    alert(brls::getStr("o2n_settings/console_tab/delete_failed"),
+                          brls::getStr("o2n_settings/console_tab/undeleted", left));
                 } else {
-                    toast("Logs deleted");
+                    toast(brls::getStr("o2n_settings/console_tab/deleted"));
                 }
             }, true);
         });
-        b->setWidth(240);
+        b->setWidth(304);
         buttons->addView(b);
         c->addView(buttons);
         return c;
@@ -108,15 +128,15 @@ class ConsoleTab : public Page
         appCard->addView(appSub);
         auto buttons = row();
         buttons->setMarginTop(16);
-        appEnd = button("End game", ButtonKind::Danger, [this] { endGame(); });
-        appEnd->setWidth(240);
+        appEnd = button(brls::getStr("o2n_settings/console_tab/end_game"), ButtonKind::Danger, [this] { endGame(); });
+        appEnd->setWidth(304);
         appEnd->setMarginRight(16);
         buttons->addView(appEnd);
-        appRefresh = button("Refresh", ButtonKind::Plain, [this] {
+        appRefresh = button(brls::getStr("o2n_settings/console_tab/refresh"), ButtonKind::Plain, [this] {
             refreshApp();
             fillApp();
         });
-        appRefresh->setWidth(240);
+        appRefresh->setWidth(304);
         buttons->addView(appRefresh);
         appCard->addView(buttons);
     }
@@ -126,17 +146,17 @@ class ConsoleTab : public Page
         const O2nUiApp& a = runningApp();
         int g = runningGame();
         if (!a.pid) {
-            appLine->setText("Nothing");
-            appSub->setText("No game or app is open.");
+            appLine->setText(brls::getStr("o2n_settings/console_tab/nothing"));
+            appSub->setText(brls::getStr("o2n_settings/console_tab/no_open"));
         } else if (a.self) {
-            appLine->setText("This app");
-            appSub->setText("It runs in place of a game (title ID " + hex16(a.tid) + ").");
+            appLine->setText(brls::getStr("o2n_settings/console_tab/this_app"));
+            appSub->setText(brls::getStr("o2n_settings/console_tab/in_place", hex16(a.tid)));
         } else if (g >= 0) {
             appLine->setText(games()[g].displayName());
-            appSub->setText("Changes to its settings apply after a restart.");
+            appSub->setText(brls::getStr("o2n_settings/console_tab/restart_apply"));
         } else {
-            appLine->setText("Another game or app");
-            appSub->setText("Title ID " + hex16(a.tid) + ". Not an Ounce2NX game.");
+            appLine->setText(brls::getStr("o2n_settings/console_tab/other_app"));
+            appSub->setText(brls::getStr("o2n_settings/console_tab/not_ours", hex16(a.tid)));
         }
         bool canEnd = g >= 0;
         if (!canEnd && brls::Application::getCurrentFocus() == appEnd) {
@@ -151,14 +171,14 @@ class ConsoleTab : public Page
         if (g < 0) {
             return;
         }
-        confirm("End " + games()[g].displayName() + "?\n\nUnsaved progress is lost.", "End game",
+        confirm(brls::getStr("o2n_settings/console_tab/end_confirm", games()[g].displayName()), brls::getStr("o2n_settings/console_tab/end_game"),
                 [this] {
                     uint32_t rc = o2n_ui_end_app(runningApp().pid);
                     refreshApp();
                     if (rc) {
-                        alert("Couldn't end the game", "pm:shell answered " + code(rc) + ".");
+                        alert(brls::getStr("o2n_settings/console_tab/end_failed"), brls::getStr("o2n_settings/console_tab/service_error", "pm:shell", code(rc)));
                     } else {
-                        toast("Game ended");
+                        toast(brls::getStr("o2n_settings/console_tab/ended"));
                     }
                     fillApp();
                 },
@@ -168,12 +188,12 @@ class ConsoleTab : public Page
     brls::View* icons()
     {
         auto c = card();
-        c->addView(note("Old icon or name after a reinstall? Empty the icon cache, then restart",
+        c->addView(note(brls::getStr("o2n_settings/console_tab/icons_hint"),
                         17));
         auto buttons = row();
         buttons->setMarginTop(14);
-        auto b = button("Check icons", ButtonKind::Plain, [] { checkIcons(); });
-        b->setWidth(240);
+        auto b = button(brls::getStr("o2n_settings/console_tab/check_icons"), ButtonKind::Plain, [] { checkIcons(); });
+        b->setWidth(304);
         buttons->addView(b);
         c->addView(buttons);
         return c;
@@ -190,24 +210,24 @@ class ConsoleTab : public Page
             uint32_t rc = o2n_ui_icon_compare(g.info->title_id, &ic);
             report += g.displayName() + ": ";
             if (rc) {
-                report += "can't check (ns " + code(rc) + ")";
+                report += brls::getStr("o2n_settings/console_tab/icon_check_failed", code(rc));
             } else if (!ic.cache_bytes || !ic.storage_bytes) {
-                report += "an icon is missing";
+                report += brls::getStr("o2n_settings/console_tab/missing_icon");
             } else {
-                report += ic.same ? "up to date" : "OLD ICON";
+                report += ic.same ? brls::getStr("o2n_settings/console_tab/up_to_date") : brls::getStr("o2n_settings/console_tab/old_icon");
             }
             report += "\n";
         }
         if (report.empty()) {
-            report = "No installed games to check.\n";
+            report = brls::getStr("o2n_settings/console_tab/no_installed");
         }
-        confirm(report + "\nEmpty the icon cache? Icons reload after a restart",
-                "Empty cache", [] {
+        confirm(report + brls::getStr("o2n_settings/console_tab/empty_icons_confirm"),
+                brls::getStr("o2n_settings/console_tab/empty_cache"), [] {
                     uint32_t rc = o2n_ui_icon_cache_clear();
                     if (rc) {
-                        alert("Couldn't empty the cache", "ns answered " + code(rc) + ".");
+                        alert(brls::getStr("o2n_settings/console_tab/empty_failed"), brls::getStr("o2n_settings/console_tab/service_error", "ns", code(rc)));
                     } else {
-                        alert("Cache emptied", "Restart the console to see the new icons.");
+                        alert(brls::getStr("o2n_settings/console_tab/emptied"), brls::getStr("o2n_settings/console_tab/restart_icons"));
                     }
                 });
     }
@@ -220,25 +240,23 @@ class AboutTab : public Page
     {
         auto c = card();
         c->addView(text("Ounce2NX " O2N_UI_VERSION, 28));
-        auto n = note("Runs Switch 2 games on a Switch 1. Start games from the HOME menu; this "
-                      "app only changes settings",
+        auto n = note(brls::getStr("o2n_settings/console_tab/about_intro"),
                       18);
         n->setMarginTop(4);
         c->addView(n);
         content->addView(c);
-        content->addView(section("Files"));
+        content->addView(section(brls::getStr("o2n_settings/console_tab/files")));
         auto f = card();
-        f->addView(note("Games: " + root() + "/games\nSettings: settings.ini in each game "
-                        "folder\nLogs: logs in each game folder",
+        f->addView(note(brls::getStr("o2n_settings/console_tab/files_hint", root()),
                         17));
         content->addView(f);
-        content->addView(section("Open source"));
+        content->addView(section(brls::getStr("o2n_settings/console_tab/open_source")));
         auto l = card();
-        l->addView(note("Ounce2NX: MIT\nborealis: Apache 2.0, with nanovg (zlib), yoga (MIT), "
-                        "fmt (MIT), tinyxml2 (zlib), tweeny (MIT) and libpulsar (MIT)\n"
-                        "Material icons: Apache 2.0\nlibnx: ISC\ndeko3d: zlib\nThe full "
-                        "licence texts are in this app's romfs, in the folder licenses.",
-                        17));
+        l->addView(note(std::string("Ounce2NX: MIT\nborealis: Apache 2.0\n"
+                                    "nanovg: zlib; yoga: MIT; fmt: MIT; tinyxml2: zlib; "
+                                    "tweeny: MIT; libpulsar: MIT\n"
+                                    "Material Icons: Apache 2.0\nlibnx: ISC\ndeko3d: zlib\n") +
+                        brls::getStr("o2n_settings/console_tab/license_location"), 17));
         content->addView(l);
     }
 };
@@ -249,9 +267,8 @@ class NoGamesTab : public Page
     NoGamesTab()
     {
         auto c = card();
-        c->addView(text("No games yet", 26));
-        auto n = note("Upload a game with sdftp.py push-game, install its NSP, then reopen this "
-                      "app. Games folder: " + root() + "/games",
+        c->addView(text(brls::getStr("o2n_settings/console_tab/no_games"), 26));
+        auto n = note(brls::getStr("o2n_settings/console_tab/no_games_hint", root() + "/games"),
                       18);
         n->setMarginTop(4);
         c->addView(n);
@@ -282,14 +299,14 @@ brls::TabFrame* g_tabs = nullptr;
 void fillTabs(brls::TabFrame* tabs)
 {
     if (games().empty()) {
-        tabs->addTab("Games", [] { return makeNoGamesTab(); });
+        tabs->addTab(brls::getStr("o2n_settings/console_tab/games"), [] { return makeNoGamesTab(); });
     }
     for (size_t k = 0; k < games().size(); k++) {
         tabs->addTab(games()[k].displayName(), [k] { return makeGameTab((int)k); });
     }
     tabs->addSeparator();
-    tabs->addTab("System", [] { return makeConsoleTab(); });
-    tabs->addTab("About", [] { return makeAboutTab(); });
+    tabs->addTab(brls::getStr("o2n_settings/console_tab/system"), [] { return makeConsoleTab(); });
+    tabs->addTab(brls::getStr("o2n_settings/console_tab/about"), [] { return makeAboutTab(); });
 }
 }
 

@@ -78,7 +78,7 @@ add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/npdm.c
     ${O2N_ROOT}/src/common/remove.c)
 target_include_directories(o2n_common PUBLIC ${O2N_ROOT}/include)
-target_compile_definitions(o2n_common PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
+target_compile_definitions(o2n_common PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64 O2N_LOCALIZE_SETTINGS)
 target_compile_options(o2n_common PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
 # --- resources: romfs on the console, build/resources on the desktop -------
@@ -91,8 +91,11 @@ set(O2N_RES_STAMP "${CMAKE_BINARY_DIR}/resources.stamp")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB O2N_LICENSE_TEXTS CONFIGURE_DEPENDS "${O2N_ROOT}/third_party/licenses/*.txt")
 list(APPEND O2N_LICENSE_TEXTS "${O2N_ROOT}/scripts/collect-licenses.py")
+file(GLOB_RECURSE O2N_PROFILES CONFIGURE_DEPENDS "${O2N_ROOT}/games/*/patches/*.ini" "${O2N_ROOT}/games/*/profile.ini")
+set(O2N_LOCALE_CHECK "${O2N_ROOT}/scripts/check-settings-locales.py")
 set(O2N_RES_COMMANDS
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${BOREALIS_DIR}/resources/i18n/en-US" "${O2N_RES}/i18n/en-US"
+    COMMAND "${Python3_EXECUTABLE}" -I "${O2N_LOCALE_CHECK}"
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "${O2N_RES}/i18n"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${BOREALIS_DIR}/resources/material" "${O2N_RES}/material"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${BOREALIS_DIR}/resources/img/sys" "${O2N_RES}/img/sys"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/res" "${O2N_RES}"
@@ -110,7 +113,10 @@ endif()
 add_custom_command(OUTPUT "${O2N_RES_STAMP}"
     ${O2N_RES_COMMANDS}
     COMMAND ${CMAKE_COMMAND} -E touch "${O2N_RES_STAMP}"
-    DEPENDS ${O2N_OWN_RES} ${O2N_LICENSE_TEXTS}
+    DEPENDS ${O2N_OWN_RES} ${O2N_LICENSE_TEXTS} "${O2N_LOCALE_CHECK}"
+        "${O2N_ROOT}/src/common/settings_model.c" "${O2N_ROOT}/scripts/settings-profile-text.py"
+        ${O2N_PROFILES}
+        console_tab.cpp game_tab.cpp remove_page.cpp model_locale.cpp
     COMMENT "Assembling the settings app's resources")
 add_custom_target(o2n_settings_resources DEPENDS "${O2N_RES_STAMP}")
 if(PLATFORM_SWITCH)
@@ -120,6 +126,7 @@ endif()
 # --- the app ----------------------------------------------------------------
 set(O2N_UI_SOURCES
     main.cpp
+    model_locale.cpp
     kit.cpp
     games.cpp
     game_tab.cpp

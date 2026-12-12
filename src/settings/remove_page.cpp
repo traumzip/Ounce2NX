@@ -7,6 +7,7 @@
 
 #include "games.hpp"
 #include "kit.hpp"
+#include <borealis/core/i18n.hpp>
 #include "screens.hpp"
 
 extern "C" {
@@ -42,6 +43,21 @@ std::string shortPath(const Game& g, const std::string& path)
     return path;
 }
 
+std::string removePartLabel(unsigned part)
+{
+    switch (part) {
+        case O2N_RM_ROMFS: return brls::getStr("o2n_settings/remove_page/part_data");
+        case O2N_RM_CODE: return brls::getStr("o2n_settings/remove_page/part_code");
+        case O2N_RM_PACK: return brls::getStr("o2n_settings/remove_page/part_shader");
+        case O2N_RM_FIX: return brls::getStr("o2n_settings/remove_page/part_fix");
+        case O2N_RM_MOVIES: return brls::getStr("o2n_settings/remove_page/part_movies");
+        case O2N_RM_LOGS: return brls::getStr("o2n_settings/remove_page/part_logs");
+        case O2N_RM_SETTINGS: return brls::getStr("o2n_settings/remove_page/part_settings");
+        case O2N_RM_TITLE: return brls::getStr("o2n_settings/remove_page/part_title");
+        default: return {};
+    }
+}
+
 struct Job
 {
     std::string folder, title;
@@ -60,7 +76,7 @@ void runJob(std::shared_ptr<Job> job, std::function<void(Job&)> after)
 {
     auto box = column();
     box->setPadding(40, 40, 40, 40);
-    auto line = text("Removing", 22);
+    auto line = text(brls::getStr("o2n_settings/remove_page/removing"), 22);
     box->addView(line);
     auto d = new brls::Dialog(box);
     d->setCancelable(false);
@@ -87,7 +103,7 @@ void tick(std::shared_ptr<Job> job, brls::Label* line)
         if (job->finished) {
             return;
         }
-        line->setText("Removing (" + std::to_string(job->removed.load()) + ")");
+        line->setText(brls::getStr("o2n_settings/remove_page/progress", job->removed.load()));
         tick(job, line);
     });
 }
@@ -99,7 +115,7 @@ class RemovePage : public Page
     {
         Game& g = games()[index];
         title = titleOf(g);
-        content->addView(section("On the SD card"));
+        content->addView(section(brls::getStr("o2n_settings/remove_page/sd")));
         // A plan for each part: the shader pack's list holds the fix pack
         // too, and the fix pack still gets its own row.
         static O2nRemovePlan plan;
@@ -107,7 +123,8 @@ class RemovePage : public Page
         for (unsigned part = 0; part < O2N_RM_PARTS; part++) {
             if (o2n_remove_plan(root().c_str(), g.folder.c_str(), title.c_str(),
                                 O2N_RM_BIT(part), &plan, err, sizeof(err)) != 0) {
-                content->addView(text(err, 19));
+                brls::Logger::warning("remove plan: {}", err);
+                content->addView(text(brls::getStr("o2n_settings/remove_page/plan_error"), 19));
                 return;
             }
             std::vector<std::string> names;
@@ -119,13 +136,13 @@ class RemovePage : public Page
             }
         }
         if (settings.empty()) {
-            content->addView(note("Nothing to remove", 17));
+            content->addView(note(brls::getStr("o2n_settings/remove_page/nothing"), 17));
             return;
         }
         auto buttons = row();
         buttons->setMarginTop(24);
-        auto b = button("Remove", ButtonKind::Danger, [this] { ask(); });
-        b->setWidth(240);
+        auto b = button(brls::getStr("o2n_settings/remove_page/remove"), ButtonKind::Danger, [this] { ask(); });
+        b->setWidth(304);
         buttons->addView(b);
         content->addView(buttons);
     }
@@ -141,7 +158,7 @@ class RemovePage : public Page
         settings.emplace_back();
         Setting& s = settings.back();
         auto cell = new brls::BooleanCell();
-        cell->init(o2n_remove_title(part), false, [this, part](bool on) {
+        cell->init(removePartLabel(part), false, [this, part](bool on) {
             chosen = on ? chosen | O2N_RM_BIT(part) : chosen & ~O2N_RM_BIT(part);
         });
         s.cell = cell;
@@ -151,7 +168,7 @@ class RemovePage : public Page
             n += (k ? ", " : "") + names[k];
         }
         if (names.size() > 4) {
-            n += " and " + std::to_string(names.size() - 4) + " more";
+            n += brls::getStr("o2n_settings/remove_page/more_files", names.size() - 4);
         }
         setNote(s, n);
     }
@@ -159,19 +176,19 @@ class RemovePage : public Page
     void ask()
     {
         if (!chosen) {
-            toast("Choose what to remove");
+            toast(brls::getStr("o2n_settings/remove_page/choose"));
             return;
         }
         Game& g = games()[index];
         std::string list;
         for (unsigned part = 0; part < O2N_RM_PARTS; part++) {
             if (chosen & O2N_RM_BIT(part)) {
-                list += std::string("\n") + o2n_remove_title(part);
+                list += std::string("\n") + removePartLabel(part);
             }
         }
         int at = index;
         uint32_t parts = chosen;
-        confirm("Remove from " + g.displayName() + "?\n" + list, "Remove",
+        confirm(brls::getStr("o2n_settings/remove_page/remove_confirm", g.displayName(), list), brls::getStr("o2n_settings/remove_page/remove"),
                 [at, parts] { removeParts(at, parts); }, true);
     }
 
@@ -183,7 +200,8 @@ class RemovePage : public Page
         job->title = titleOf(g);
         if (o2n_remove_plan(root().c_str(), job->folder.c_str(), job->title.c_str(), parts,
                             &job->plan, job->err, sizeof(job->err)) != 0) {
-            alert("Couldn't remove", job->err);
+            brls::Logger::warning("remove plan: {}", job->err);
+            alert(brls::getStr("o2n_settings/remove_page/failed"), brls::getStr("o2n_settings/remove_page/plan_error"));
             return;
         }
         runJob(job, [index](Job& j) {
@@ -193,9 +211,10 @@ class RemovePage : public Page
             brls::Application::popActivity(brls::TransitionAnimation::FADE, [index, ok, err] {
                 reloadTabs(index);
                 if (ok) {
-                    toast("Removed");
+                    toast(brls::getStr("o2n_settings/remove_page/removed"));
                 } else {
-                    alert("Couldn't remove everything", err + "\n\nRemove again to go on.");
+                    brls::Logger::warning("remove: {}", err);
+                    alert(brls::getStr("o2n_settings/remove_page/some_left"), brls::getStr("o2n_settings/remove_page/io_error") + brls::getStr("o2n_settings/remove_page/remove_again"));
                 }
             });
         });
@@ -210,26 +229,28 @@ void uninstall(int index)
     job->title = titleOf(g);
     if (o2n_remove_plan(root().c_str(), job->folder.c_str(), job->title.c_str(),
                         O2N_RM_BIT(O2N_RM_GAME), &job->plan, job->err, sizeof(job->err)) != 0) {
-        alert("Couldn't uninstall", job->err);
+        brls::Logger::warning("uninstall plan: {}", job->err);
+        alert(brls::getStr("o2n_settings/remove_page/uninstall_failed"), brls::getStr("o2n_settings/remove_page/plan_error"));
         return;
     }
     std::string what;
     for (uint32_t k = 0; k < job->plan.count; k++) {
-        what += (k ? " and " : "") + shortPath(g, job->plan.t[k].path);
+        what += (k ? ", " : "") + shortPath(g, job->plan.t[k].path);
     }
     if (what == "") {
         what = "games/" + g.folder;
     }
-    confirm("Uninstall " + g.displayName() + "?\n\nDeletes " + what + " on the SD card.",
-            "Uninstall", [index, job] {
+    confirm(brls::getStr("o2n_settings/remove_page/uninstall_confirm", g.displayName(), what),
+            brls::getStr("o2n_settings/remove_page/uninstall"), [index, job] {
                 runJob(job, [index](Job& j) {
                     reloadTabs(index);
                     if (j.ok) {
-                        alert("Uninstalled",
-                              "Delete the title in System Settings > Data Management.");
+                        alert(brls::getStr("o2n_settings/remove_page/uninstalled"),
+                              brls::getStr("o2n_settings/remove_page/data_management"));
                     } else {
-                        alert("Couldn't uninstall everything",
-                              std::string(j.err) + "\n\nUninstall again to go on.");
+                        brls::Logger::warning("uninstall: {}", j.err);
+                        alert(brls::getStr("o2n_settings/remove_page/uninstall_left"),
+                              brls::getStr("o2n_settings/remove_page/io_error") + brls::getStr("o2n_settings/remove_page/uninstall_again"));
                     }
                 });
             },
@@ -240,19 +261,19 @@ void uninstall(int index)
 brls::View* removeCard(int index)
 {
     auto c = card();
-    c->addView(note("Delete this game's files on the SD card", 17));
+    c->addView(note(brls::getStr("o2n_settings/remove_page/remove_hint"), 17));
     auto buttons = row();
     buttons->setMarginTop(14);
-    auto files = button("Remove files", ButtonKind::Plain, [index] {
+    auto files = button(brls::getStr("o2n_settings/remove_page/remove_files"), ButtonKind::Plain, [index] {
         auto page = new RemovePage(index);
         auto frame = new brls::AppletFrame(page);
-        frame->setTitle("Remove from " + games()[index].displayName());
+        frame->setTitle(brls::getStr("o2n_settings/remove_page/remove_from", games()[index].displayName()));
         brls::Application::pushActivity(new brls::Activity(frame));
     });
-    files->setWidth(240);
+    files->setWidth(304);
     buttons->addView(files);
-    auto all = button("Uninstall game", ButtonKind::Danger, [index] { uninstall(index); });
-    all->setWidth(240);
+    auto all = button(brls::getStr("o2n_settings/remove_page/uninstall_game"), ButtonKind::Danger, [index] { uninstall(index); });
+    all->setWidth(304);
     all->setMarginLeft(16);
     buttons->addView(all);
     c->addView(buttons);
