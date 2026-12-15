@@ -154,6 +154,7 @@ the game's other update folders on the card get the ending .off, so the
 console boots the chosen one; choosing one again renames it back.
 """
 
+import datetime
 import glob
 import hashlib
 import os
@@ -910,6 +911,32 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_passthrough_test", ("off", "on")),
                ("zalias_probe", ("off", "on")),
                ("gpu_present_wait", ("service", "game")))
+
+
+def read_events(path):
+    """The profile's 'event = <YYYY-MM-DD> <YYYY-MM-DD> <label>' lines as
+    (start, end, label), checked as the runtime reads them
+    (src/common/config.c): real days, start <= end, a label of under 48
+    characters, at most 32 lines."""
+    out = []
+    for at, v in read_key_lines(path, "event"):
+        parts = v.split(None, 2)
+        ok = len(parts) == 3 and len(parts[2].encode()) < 48
+        if ok:
+            try:
+                a = datetime.date.fromisoformat(parts[0])
+                b = datetime.date.fromisoformat(parts[1])
+                ok = (len(parts[0]) == len(parts[1]) == 10 and a <= b and
+                      2000 <= a.year <= 2099 and 2000 <= b.year <= 2099)
+            except ValueError:
+                ok = False
+        if not ok:
+            die("%s: event must be '<YYYY-MM-DD> <YYYY-MM-DD> <label>' (first day, last day, a "
+                "label of under 48 characters)" % at)
+        out.append(tuple(parts))
+    if len(out) > 32:
+        die("%s: at most 32 event lines" % path)
+    return out
 
 
 def read_choice(path, key, choices):
@@ -1791,6 +1818,16 @@ def ini_text(profile):
         info += ("# What of the game's process runs on the console's core 3\n"
                  "# (docs/profile.md).\nfourth_core = %s\n" % fc)
         print("game.ini: fourth_core = %s" % fc)
+    oe = read_choice(profile, "online_events", ("off", "on"))
+    if oe:
+        info += ("# The Online events setting's default (docs/profile.md).\n"
+                 "online_events = %s\n" % oe)
+        print("game.ini: online_events = %s" % oe)
+    events = read_events(profile)
+    if events:
+        info += "# The game's events: the settings app's Event row (docs/profile.md).\n"
+        info += "".join("event = %s %s %s\n" % e for e in events)
+        print("game.ini: %d event line(s)" % len(events))
     dumps = read_stall_dumps(profile)
     if dumps:
         info += "# Memory the stall report shows (include/o2n/peek.h).\n"
@@ -2335,7 +2372,7 @@ def cmd_pull_modules(card, args):
 # "option = <name> on|off" lines.
 SETTINGS_KEYS = ("log_level", "svc_trace", "ipc_trace", "boot_stop", "retry_stop", "overlay",
                  "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
-                 "texture_size", "ram_compression", "fourth_core", "docked_output",
+                 "texture_size", "ram_compression", "fourth_core", "online_events", "clock_date", "docked_output",
                  "fps_limit", "diagnostics", "draw_timing", "draw_dump_sticks")
 
 

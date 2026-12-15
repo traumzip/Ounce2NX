@@ -86,6 +86,8 @@ the GPU and timing keys:
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
+| `online_events = on \| off` | the default of the Online events row: the game sees a network connection, a checked network clock and an empty delivery cache, so events gated on being online unlock. Real connections still fail |
+| `event = <YYYY-MM-DD> <YYYY-MM-DD> <label>` | one entry of the Event row (first day, last day, a label under 48 characters, at most 32 lines). Picking it sets the date the game sees to noon of the first day |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's frames not shown run the game's logic only instead) |
 

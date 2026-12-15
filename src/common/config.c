@@ -138,6 +138,10 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
         cfg->fourth_core_set = true;
         cfg->fourth_core = gi->fourth_core;
     }
+    if (!cfg->online_events_set) {
+        cfg->online_events_set = true;
+        cfg->online_events = gi->online_events;
+    }
     if (!cfg->render_set) {
         cfg->render_set = true;
         if (gi->render_w) {
@@ -183,6 +187,24 @@ static bool parse_u64(const char *v, uint64_t *out)
         return false;
     }
     *out = x;
+    return true;
+}
+
+/* YYYY-MM-DD (a real day, years 2000 to 2099) as yyyymmdd into *out. */
+bool o2n_parse_date(const char *v, uint32_t *out)
+{
+    unsigned y, m, d;
+    char end;
+    if (!v || sscanf(v, "%4u-%2u-%2u%c", &y, &m, &d, &end) != 3 || strlen(v) != 10 ||
+        y < 2000 || y > 2099 || m < 1 || m > 12 || d < 1) {
+        return false;
+    }
+    static const unsigned k_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    unsigned dm = k_days[m - 1] + (m == 2 && y % 4 == 0 ? 1 : 0);
+    if (d > dm) {
+        return false;
+    }
+    *out = y * 10000 + m * 100 + d;
     return true;
 }
 
@@ -592,6 +614,12 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         } else if (strcmp(key, "fourth_core") == 0 && (i = lookup(val, k_fourth_core, 3)) >= 0) {
             cfg->fourth_core = (uint32_t)i;
             cfg->fourth_core_set = true;
+        } else if (strcmp(key, "online_events") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            cfg->online_events = i == 1;
+            cfg->online_events_set = true;
+        } else if (strcmp(key, "clock_date") == 0 &&
+                   (strcmp(val, "real") == 0 || o2n_parse_date(val, &u32))) {
+            cfg->clock_date = strcmp(val, "real") == 0 ? 0 : u32;
         } else if (strcmp(key, "upscaling") == 0) {
             /* none, or the value part of an upscale group member's name. */
             size_t n = strlen(val);
@@ -682,6 +710,13 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     }
     fprintf(f, "ram_compression = %s\n", k_onoff[cfg->ram_compression ? 1 : 0]);
     fprintf(f, "fourth_core = %s\n", k_fourth_core[cfg->fourth_core < 3 ? cfg->fourth_core : 0]);
+    fprintf(f, "online_events = %s\n", k_onoff[cfg->online_events ? 1 : 0]);
+    if (cfg->clock_date) {
+        fprintf(f, "clock_date = %04u-%02u-%02u\n", cfg->clock_date / 10000,
+                cfg->clock_date / 100 % 100, cfg->clock_date % 100);
+    } else {
+        fprintf(f, "clock_date = real\n");
+    }
     if (cfg->docked_output == 1080) {
         /* Not in the settings app: written only when set by hand. */
         fprintf(f, "docked_output = 1080\n");
@@ -1378,6 +1413,42 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->marks = (uint32_t)i2;
             } else if (!gi->marks_bad_line) {
                 gi->marks_bad_line = lineno;
+            }
+        } else if (strcmp(key, "online_events") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->online_events = on == 1;
+            if (on < 0 && !gi->events_bad_line) {
+                gi->events_bad_line = lineno;
+            }
+        } else if (strcmp(key, "event") == 0) {
+            /* <start> <end> <label> */
+            uint32_t a = 0, b = 0;
+            char sa[16] = "", sb[16] = "";
+            const char *lab = val;
+            for (int part = 0; part < 2; part++) {
+                while (*lab == ' ' || *lab == '\t') {
+                    lab++;
+                }
+                size_t n = 0;
+                char *dst = part ? sb : sa;
+                while (lab[n] && lab[n] != ' ' && lab[n] != '\t' && n < 15) {
+                    dst[n] = lab[n];
+                    n++;
+                }
+                dst[n] = 0;
+                lab += n;
+            }
+            while (*lab == ' ' || *lab == '\t') {
+                lab++;
+            }
+            if (gi->event_count < O2N_EVENT_MAX && o2n_parse_date(sa, &a) &&
+                o2n_parse_date(sb, &b) && a <= b && *lab && strlen(lab) < O2N_EVENT_LABEL_MAX) {
+                uint32_t k = gi->event_count++;
+                gi->event_start[k] = a;
+                gi->event_end[k] = b;
+                snprintf(gi->event_label[k], sizeof(gi->event_label[k]), "%s", lab);
+            } else if (!gi->events_bad_line) {
+                gi->events_bad_line = lineno;
             }
         } else if (strcmp(key, "fourth_core") == 0) {
             int i2 = lookup(val, k_fourth_core, 3);

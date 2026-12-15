@@ -350,3 +350,116 @@ uint32_t o2n_s2_nifm_current_profile(void *out)
     }
     return rc;
 }
+
+/* --- online events and the game's clock (o2n/s2only.h) ------------------------ */
+
+/* The hooks of this section replace the SDK's functions: their first
+   instruction becomes a branch here and the original never runs (hook.h).
+   So none of them calls the function it replaces; they answer by
+   themselves, and boot.c installs only the ones the settings need. */
+
+/* A time failure (module 116, 1). */
+#define S2_TIME_FAIL (116u | (1u << 9))
+#define TICK_HZ 19200000u /* the system tick: the counter of every Switch */
+
+static O2nS2Events g_ev;
+static bool g_online;
+static uint32_t g_clock_date;
+static int64_t g_clock_target; /* the game's clock at its start: noon UTC of clock_date */
+static uint64_t g_clock_tick0; /* the system tick then */
+
+/* Days from 1970-01-01 to the date (proleptic Gregorian). */
+static int64_t days_from_civil(int64_t y, int m, int d)
+{
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static uint64_t system_tick(void)
+{
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+
+void o2n_s2_events_set(const O2nS2Events *sdk, bool online, uint32_t clock_date)
+{
+    g_ev = *sdk;
+    g_online = online;
+    g_clock_date = clock_date;
+    if (clock_date) {
+        g_clock_target = days_from_civil((int64_t)(clock_date / 10000), (int)(clock_date / 100 % 100),
+                                         (int)(clock_date % 100)) * 86400 + 12 * 3600;
+        g_clock_tick0 = system_tick();
+    }
+    O2N_INFO("s2only: online events %s; game clock %s%04u-%02u-%02u%s; the console's user clock "
+             "function %s",
+             online ? "on" : "off", clock_date ? "from noon UTC of " : "the console's",
+             clock_date / 10000, clock_date / 100 % 100, clock_date % 100,
+             clock_date ? "" : " (no shift)", sdk->user_time ? "found" : "missing");
+}
+
+/* The game's clock with clock_date: noon of that day when the runtime
+   started, then running on as time passes. */
+static int64_t game_clock(void)
+{
+    return g_clock_target + (int64_t)((system_tick() - g_clock_tick0) / TICK_HZ);
+}
+
+typedef uint32_t (*S2TimeFn)(int64_t *);
+
+bool o2n_s2_nifm_available(void)
+{
+    FIRST("nn::nifm::IsNetworkAvailable: yes (online events)");
+    return true;
+}
+
+uint32_t o2n_s2_nifm_address(uint32_t *out)
+{
+    FIRST("nn::nifm::GetCurrentPrimaryIpAddress: 10.0.0.2 (online events)");
+    *out = 0x0200000Au; /* 10.0.0.2, network order */
+    return 0;
+}
+
+uint32_t o2n_s2_ntc_result(void *task)
+{
+    (void)task;
+    FIRST("nn::time network clock check: succeeded (online events)");
+    return 0;
+}
+
+uint32_t o2n_s2_bcat_result(const void *progress)
+{
+    (void)progress;
+    FIRST("nn::bcat delivery cache sync: synced, the cache stays empty (online events)");
+    return 0;
+}
+
+uint32_t o2n_s2_user_time(int64_t *out)
+{
+    FIRST("nn::time user clock: the game's clock (clock_date)");
+    *out = game_clock();
+    return 0;
+}
+
+uint32_t o2n_s2_net_time(int64_t *out)
+{
+    if (g_clock_date) {
+        *out = game_clock();
+        return 0;
+    }
+    /* Online events only: the network clock as the user clock, whose SDK
+       function is not replaced in this case. */
+    FIRST("nn::time network clock: the user clock (online events)");
+    return g_ev.user_time ? ((S2TimeFn)(uintptr_t)g_ev.user_time)(out) : S2_TIME_FAIL;
+}
+
+int64_t o2n_s2_net_now(void)
+{
+    int64_t t = 0;
+    return o2n_s2_net_time(&t) == 0 ? t : 0;
+}

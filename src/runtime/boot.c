@@ -1718,6 +1718,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_present_wait must be service or game", O2N_GAME_INFO_NAME,
              gi->present_wait_bad_line);
     }
+    if (gi->events_bad_line) {
+        FAIL("%s line %u: online_events must be on or off; event must be '<YYYY-MM-DD> "
+             "<YYYY-MM-DD> <label>' (at most %u, the label under %u characters)",
+             O2N_GAME_INFO_NAME, gi->events_bad_line, O2N_EVENT_MAX, O2N_EVENT_LABEL_MAX);
+    }
     if (gi->fourth_core_bad_line) {
         FAIL("%s line %u: fourth_core must be off, on or service", O2N_GAME_INFO_NAME,
              gi->fourth_core_bad_line);
@@ -1954,6 +1959,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
+            O2nS2Events ev = {find_sym(O2N_S2_EV_USER_TIME, false)};
+            o2n_s2_events_set(&ev, cfg->online_events, cfg->clock_date);
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
@@ -1961,6 +1968,21 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
            nn::codec step aside when the runtime's decoder takes it over. */
         bool hooked[O2N_HOOK_TABLE_MAX] = {false};
         bool vdec_on = wrc == 0 && vdec_complete(false);
+        /* The events' hooks replace their SDK functions, so each is installed
+           only while the setting that needs it is on. */
+        for (uint32_t i = 0; i < g_o2n_gfx_hook_count; i++) {
+            const char *nm = g_o2n_gfx_hooks[i].name;
+            bool on_online = strcmp(nm, O2N_S2_EV_NIFM_AVAILABLE) == 0 ||
+                             strcmp(nm, O2N_S2_EV_NIFM_ADDRESS) == 0 ||
+                             strcmp(nm, O2N_S2_EV_NTC_RESULT) == 0 ||
+                             strcmp(nm, O2N_S2_EV_BCAT_RESULT) == 0;
+            bool on_clock = strcmp(nm, O2N_S2_EV_USER_TIME) == 0;
+            bool on_either = strcmp(nm, O2N_S2_EV_NET_TIME) == 0 || strcmp(nm, O2N_S2_EV_NET_NOW) == 0;
+            if ((on_online && !cfg->online_events) || (on_clock && !cfg->clock_date) ||
+                (on_either && !cfg->online_events && !cfg->clock_date)) {
+                hooked[i] = true;
+            }
+        }
         for (uint32_t i = 0; i < g_o2n_gfx_hook_count && vdec_on; i++) {
             for (uint32_t j = 0; j < g_o2n_vdec_hook_count && !hooked[i]; j++) {
                 hooked[i] = strcmp(g_o2n_gfx_hooks[i].name, g_o2n_vdec_hooks[j].name) == 0;
