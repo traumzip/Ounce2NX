@@ -114,9 +114,10 @@ static const uint16_t gfx_cmds[] = {10, 1000, 1010, 1020, 1030, 1040, 1050};
    answers a command it does not know with an error. 200
    OpenDataStorageByCurrentProcess returns the title's RomFS, which the
    installed NSP does not carry (fs answers 2-1001, partition not found).
-   The runtime serves the dump's RomFS instead. */
-static const uint16_t fs_rt[] = {200};
-static const Child fs_child[] = {{200, O2N_IF_FS_ROM_STORAGE}};
+   The runtime serves the dump's RomFS instead. 202 OpenDataStorageByDataId
+   serves an add-on content (DLC) RomFS the runtime holds (romfs_boot.c). */
+static const uint16_t fs_rt[] = {200, 202};
+static const Child fs_child[] = {{200, O2N_IF_FS_ROM_STORAGE}, {202, O2N_IF_FS_ROM_STORAGE}};
 /* IStorage: 0 Read, 1 Write, 2 Flush, 3 SetSize, 4 GetSize, 5 OperateRange. */
 static const uint16_t storage_cmds[] = {0, 1, 2, 3, 4, 5};
 

@@ -221,7 +221,7 @@ typedef struct {
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -231,6 +231,7 @@ typedef struct {
     uint32_t domain; /* 0 = free */
     uint32_t id;
     uint8_t iface;
+    uint8_t tag;
 } Obj;
 
 /* (interface, command) pairs whose local answer or classification was logged */
@@ -262,10 +263,43 @@ static uint8_t g_dump_req[64];
 static uint32_t g_gfx_notify; /* SetGraphicsScaleChangedNotificationEnabled */
 static const O2nIpcRomStorage *g_rom;
 static uint32_t g_rom_reads_logged;
+static uint64_t g_aoc_app_id;
+static uint64_t g_aoc_base_id;
+static uint64_t g_aoc_ids[O2N_IPC_AOC_MAX];
+static const O2nIpcRomStorage *g_aoc_stores[O2N_IPC_AOC_MAX];
+static uint32_t g_aoc_count;
+static uint32_t (*g_event_maker)(bool signaled);
 
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs)
 {
     __atomic_store_n(&g_rom, rs, __ATOMIC_RELEASE);
+}
+
+void o2n_ipc_set_aoc_info(uint64_t app_id, uint64_t base_id)
+{
+    g_aoc_app_id = app_id;
+    g_aoc_base_id = base_id;
+}
+
+void o2n_ipc_add_aoc(uint64_t data_id, const O2nIpcRomStorage *rs)
+{
+    if (g_aoc_count >= O2N_IPC_AOC_MAX || !rs) {
+        return;
+    }
+    g_aoc_ids[g_aoc_count] = data_id;
+    __atomic_store_n(&g_aoc_stores[g_aoc_count], rs, __ATOMIC_RELEASE);
+    g_aoc_count++;
+}
+
+void o2n_ipc_set_event_maker(uint32_t (*make)(bool signaled))
+{
+    g_event_maker = make;
+}
+
+/* A new event for one reply (the game closes it), or 0. */
+static uint32_t local_event(bool signaled)
+{
+    return g_event_maker ? g_event_maker(signaled) : 0;
 }
 
 static char g_lang[8];
@@ -321,6 +355,8 @@ void o2n_ipc_reset(void)
     g_seen_count = 0;
     g_dumped = 0;
     g_calls = g_failures = 0;
+    g_aoc_count = 0;
+    g_aoc_app_id = g_aoc_base_id = 0;
     o2n_spin_unlock(&g_lock);
 }
 
@@ -491,8 +527,8 @@ static Obj *obj_free_locked(void)
     return NULL;
 }
 
-/* Records the interface of object id on the session's domain. */
-static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
+/* Records the interface and slot tag of object id on the session's domain. */
+static void obj_set_tag(uint32_t handle, uint32_t id, O2nIface iface, uint8_t tag)
 {
     if (!handle || iface == O2N_IF_NONE) {
         return;
@@ -507,12 +543,27 @@ static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
         o->domain = d;
         o->id = id;
         o->iface = (uint8_t)iface;
+        o->tag = tag;
     }
     o2n_spin_unlock(&g_lock);
     if (d && !o) {
         O2N_ERR("ipc: object table full; object %u (%s) is not followed", id,
                 o2n_iface_name(iface));
     }
+}
+
+static void obj_set(uint32_t handle, uint32_t id, O2nIface iface)
+{
+    obj_set_tag(handle, id, iface, 0);
+}
+
+static uint8_t obj_tag(uint32_t handle, uint32_t id)
+{
+    o2n_spin_lock(&g_lock);
+    Obj *o = obj_find_locked(domain_of_locked(handle), id);
+    uint8_t t = o ? o->tag : 0;
+    o2n_spin_unlock(&g_lock);
+    return t;
 }
 
 static O2nIface obj_iface(uint32_t handle, uint32_t id)
@@ -2198,13 +2249,138 @@ static bool ro_command(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
+/* --- aoc:u: local add-on content (DLC) ----------------------------------- */
+
+static void aoc_list_write(const O2nIpcMsg *m, bool ours, uint32_t offset, uint32_t count,
+                           uint8_t *out, uint32_t *out_size)
+{
+    uint32_t n = 0;
+    if (m->num_recv && m->recv_addr && m->recv_size >= 4) {
+        o2n_memset((void *)(uintptr_t)m->recv_addr, 0, m->recv_size);
+        uint32_t room = (uint32_t)(m->recv_size / 4);
+        uint32_t want = count < room ? count : room;
+        uint32_t *dst = (uint32_t *)(uintptr_t)m->recv_addr;
+        for (uint32_t i = offset; ours && i < g_aoc_count && n < want; i++, n++) {
+            dst[n] = (uint32_t)(g_aoc_ids[i] - g_aoc_base_id);
+        }
+    }
+    o2n_wr32(out, n);
+    *out_size = 4;
+}
+
+static bool aoc_command(O2nIpcCall *c, void *msg, size_t cap)
+{
+    O2nIpcMsg m;
+    if (o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) != 0 || !m.cmif || !m.payload) {
+        return false;
+    }
+    uint32_t cmd = m.cmd;
+    uint32_t result = O2N_IPC_RC_UNKNOWN_COMMAND;
+    uint8_t out[8];
+    uint32_t out_size = 0;
+    uint32_t copy_h = 0;
+    uint32_t n_copies = 0;
+    o2n_memset(out, 0, sizeof(out));
+
+    switch (cmd) {
+    case 0: /* CountAddOnContentByApplicationId */
+        if (m.payload_size >= 8) {
+            bool ours = o2n_rd64(m.payload) == g_aoc_app_id;
+            o2n_wr32(out, ours ? g_aoc_count : 0);
+            out_size = 4;
+            result = 0;
+        }
+        break;
+    case 1: /* ListAddOnContentByApplicationId */
+        if (m.payload_size >= 16) {
+            bool ours = o2n_rd64(m.payload) == g_aoc_app_id;
+            aoc_list_write(&m, ours, o2n_rd32(m.payload + 8), o2n_rd32(m.payload + 12), out,
+                           &out_size);
+            result = 0;
+        }
+        break;
+    case 2: /* CountAddOnContent */
+        o2n_wr32(out, g_aoc_count);
+        out_size = 4;
+        result = 0;
+        break;
+    case 3: /* ListAddOnContent */
+        if (m.payload_size >= 8) {
+            aoc_list_write(&m, true, o2n_rd32(m.payload), o2n_rd32(m.payload + 4), out,
+                           &out_size);
+            result = 0;
+        }
+        break;
+    case 4: /* GetAddOnContentBaseIdByApplicationId */
+        if (m.payload_size >= 8) {
+            o2n_wr64(out, o2n_rd64(m.payload) + 0x1000ULL);
+            out_size = 8;
+            result = 0;
+        }
+        break;
+    case 5: /* GetAddOnContentBaseId */
+        o2n_wr64(out, g_aoc_base_id);
+        out_size = 8;
+        result = 0;
+        break;
+    case 6:  /* PrepareAddOnContentByApplicationId */
+    case 7:  /* PrepareAddOnContent */
+    case 11: /* NotifyMountAddOnContent */
+    case 12: /* NotifyUnmountAddOnContent */
+    case 50: /* CheckAddOnContentMountStatus */
+    case 200: /* SetRequiredAddOnContentsOnContentsAvailabilityTransition */
+        result = 0;
+        break;
+    case 8:  /* GetAddOnContentListChangedEvent */
+    case 10: /* GetAddOnContentListChangedEventWithProcessId */
+        /* The list never changes while the game runs: never signaled. */
+        copy_h = local_event(false);
+        if (!copy_h) {
+            return false; /* no event made: the console's service answers */
+        }
+        n_copies = 1;
+        result = 0;
+        break;
+    case 9: /* GetAddOnContentLostErrorCode */
+        o2n_wr64(out, 0);
+        out_size = 8;
+        result = 0;
+        break;
+    case 13: /* IsAddOnContentMountedForDebug */
+        out[0] = 0;
+        out_size = 4;
+        result = 0;
+        break;
+    default:
+        /* The SDK also sends 100, 101 and 110 (objects of the eShop's
+           purchase events and the contents service) and 300 to 302: the
+           console's own aoc:u answers those on the same session. */
+        if (first_seen(O2N_IF_NONE, cmd, 8)) {
+            O2N_INFO("ipc %s: aoc:u command %u goes to the console's service", c->name, cmd);
+        }
+        return false;
+    }
+    if (first_seen(O2N_IF_NONE, cmd, 9)) {
+        O2N_INFO("ipc %s: aoc:u command %u answered here (%u add-on(s)): 0x%x", c->name, cmd,
+                 g_aoc_count, result);
+    }
+    if (!write_plain_reply_h(msg, cap, result, out, out_size, &copy_h, n_copies, 0)) {
+        return false;
+    }
+    c->local = true;
+    return true;
+}
+
 /* IStorage of the RomFS. Reads go to the image's read function, which may
    use the thread's message buffer: everything needed from the request is
    copied out first. */
 static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcMsg *m,
                                 uint8_t *out, uint32_t *out_size, uint32_t *result)
 {
-    const O2nIpcRomStorage *rs = __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE);
+    uint8_t tag = obj_tag(c->handle, c->req.object_id);
+    const O2nIpcRomStorage *rs = tag == 0
+                                     ? __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE)
+                                     : (tag <= g_aoc_count ? g_aoc_stores[tag - 1] : NULL);
     if (!rs) {
         return false;
     }
@@ -2233,7 +2409,7 @@ static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcM
     } else if (off > rs->size || size > rs->size - off) {
         *result = O2N_FS_RC_OUT_OF_RANGE;
     } else {
-        *result = size ? rs->read(off, addr, size) : 0;
+        *result = size ? rs->read(rs->slot, off, addr, size) : 0;
     }
     if (__atomic_fetch_add(&g_rom_reads_logged, 1, __ATOMIC_RELAXED) < 16 || *result) {
         O2N_INFO("ipc %s.%u IStorage (RomFS) Read(0x%lx, 0x%lx) into 0x%lx (buffer 0x%lx, "
@@ -2438,6 +2614,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     if (kind == SESS_PL && !c->req.control && !c->req.domain && c->req.cmd >= 2000) {
         return pl_command(c, msg, cap);
     }
+    if (kind == SESS_AOC && !c->req.control && !c->req.domain) {
+        return aoc_command(c, msg, cap);
+    }
     if (kind == SESS_AUD) {
         if (c->req.control) {
             if (c->req.cmd == 0 && first_seen(O2N_IF_NONE, 0, 6)) {
@@ -2462,6 +2641,7 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     uint32_t cmd = c->sent_as >= 0 ? (uint32_t)c->sent_as : c->req.cmd;
     uint32_t result = O2N_IPC_RC_UNKNOWN_COMMAND;
     uint32_t out_obj = 0;
+    uint8_t out_tag = 0;
     uint8_t out_data[16];
     uint32_t out_size = 0;
 
@@ -2481,6 +2661,18 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
             passes_local |= is_local_id(c->req.in_objects[k]);
         }
         O2nIface iface = c->iface;
+        /* Which fs open commands the game uses for its data (add-on content
+           among them), with the first argument words: once each. */
+        if (iface == O2N_IF_FS_PROXY && cmd >= 200 && cmd < 300 && first_seen(iface, cmd, 7)) {
+            O2nIpcMsg pm;
+            if (o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &pm) == 0 && pm.payload &&
+                pm.payload_size >= 16) {
+                O2N_INFO("ipc %s.%u fsp-srv command %u, arguments 0x%lx 0x%lx", c->name, id, cmd,
+                         (unsigned long)o2n_rd64(pm.payload), (unsigned long)o2n_rd64(pm.payload + 8));
+            } else {
+                O2N_INFO("ipc %s.%u fsp-srv command %u", c->name, id, cmd);
+            }
+        }
         if (passes_local && !local_target) {
             if (first_seen(iface, cmd, 3)) {
                 O2N_ERR("ipc %s.%u %s command %u passes a runtime-local object to the service; "
@@ -2503,8 +2695,27 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
             }
             if (cls == O2N_CMD_RUNTIME) {
                 O2nIface child = o2n_iface_child(iface, cmd);
-                bool ready = child == O2N_IF_FS_ROM_STORAGE &&
-                             __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE) != NULL;
+                bool ready = false;
+                if (child == O2N_IF_FS_ROM_STORAGE && cmd == 200) {
+                    ready = __atomic_load_n(&g_rom, __ATOMIC_ACQUIRE) != NULL;
+                } else if (child == O2N_IF_FS_ROM_STORAGE && cmd == 202 && g_aoc_count > 0) {
+                    O2nIpcMsg m;
+                    if (o2n_ipc_parse(msg, cap, O2N_IPC_REQUEST, &m) == 0 && m.cmif &&
+                        m.payload && m.payload_size >= 16) {
+                        uint64_t data_id = o2n_rd64(m.payload + 8);
+                        for (uint32_t k = 0; k < g_aoc_count; k++) {
+                            if (g_aoc_ids[k] == data_id) {
+                                ready = true;
+                                out_tag = (uint8_t)(k + 1);
+                                break;
+                            }
+                        }
+                        if (!ready) {
+                            result = O2N_FS_RC_TARGET_NOT_FOUND;
+                            goto reply;
+                        }
+                    }
+                }
                 if (!ready) {
                     if (first_seen(iface, cmd, 5)) {
                         O2N_INFO("ipc %s.%u %s command %u: the runtime has nothing to serve "
@@ -2547,7 +2758,7 @@ reply:
         return false;
     }
     if (out_obj) {
-        obj_set(c->handle, out_obj, o2n_iface_child(c->iface, cmd));
+        obj_set_tag(c->handle, out_obj, o2n_iface_child(c->iface, cmd), out_tag);
     }
     /* A real send moves these handles to the service; here they are closed. */
     for (uint32_t k = c->req.num_copy; k < c->req.num_copy + c->req.num_move &&
@@ -2662,6 +2873,8 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
                 sess_set_kind(h, SESS_PL);
             } else if (o2n_strcmp(c->sm_name, "fsp-srv") == 0) {
                 sess_set_kind(h, SESS_FS);
+            } else if (o2n_strcmp(c->sm_name, "aoc:u") == 0 && g_aoc_count > 0) {
+                sess_set_kind(h, SESS_AOC);
             }
         } else if (!resp.domain) {
             char sub[O2N_IPC_NAME_MAX];

@@ -154,16 +154,24 @@ bool o2n_ipc_fs_enter(void);
 void o2n_ipc_fs_leave(uint32_t waited_us);
 void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us);
 
-/* The RomFS image the runtime serves for fsp-srv command 200 (romfs_io.c).
-   read copies size bytes at offset (both within size) to addr, a buffer of
-   the game, and returns 0 or a result. Runs on game threads. */
+/* The RomFS image the runtime serves for fsp-srv command 200 and AOC command
+   202 (romfs_io.c). read copies size bytes at offset (both within size) to
+   addr, a buffer of the game, and returns 0 or a result. Runs on game
+   threads. */
+#define O2N_IPC_AOC_MAX 16
 typedef struct {
     uint64_t size;
-    uint32_t (*read)(uint64_t offset, uint64_t addr, uint64_t size);
+    uint32_t (*read)(uint32_t slot, uint64_t offset, uint64_t addr, uint64_t size);
+    uint32_t slot;
 } O2nIpcRomStorage;
 
 /* Before game entry. NULL (the default): command 200 goes to the service. */
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs);
+void o2n_ipc_set_aoc_info(uint64_t app_id, uint64_t base_id);
+void o2n_ipc_add_aoc(uint64_t data_id, const O2nIpcRomStorage *rs);
+/* How local replies get a kernel event to hand the game (boot.c): a new
+   one per call, signaled or not; 0 if none could be made. */
+void o2n_ipc_set_event_maker(uint32_t (*make)(bool signaled));
 
 /* ldr:ro, answered by the runtime (src/runtime/ro.c). The game's session is
    a real one (sm GetServiceHandle("ldr:ro")), so its lifetime is the
@@ -236,6 +244,7 @@ void o2n_ipc_set_focus_hook(void (*fn)(int focus));
 
 /* fs results (module 2) the RomFS storage answers with. */
 #define O2N_FS_RC(desc) (2u | ((uint32_t)(desc) << 9))
+#define O2N_FS_RC_TARGET_NOT_FOUND O2N_FS_RC(1002)
 #define O2N_FS_RC_OUT_OF_RANGE O2N_FS_RC(3005)
 #define O2N_FS_RC_INVALID_OFFSET O2N_FS_RC(6061)
 #define O2N_FS_RC_NULLPTR_ARGUMENT O2N_FS_RC(6063)

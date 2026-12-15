@@ -1374,6 +1374,23 @@ static void focus_changed(int focus)
     }
 }
 
+/* A new kernel event for a local IPC reply that hands the game one
+   (o2n_ipc_set_event_maker): its readable end, signaled or not, or 0. The
+   writable end is closed, so it never changes; the game owns and closes
+   the readable end. */
+static uint32_t local_event(bool signaled)
+{
+    Handle w = 0, r = 0;
+    if (R_FAILED(svcCreateEvent(&w, &r))) {
+        return 0;
+    }
+    if (signaled) {
+        svcSignalEvent(w);
+    }
+    svcCloseHandle(w);
+    return r;
+}
+
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              const O2nBootHooks *hooks, char *err, size_t errsz)
 {
@@ -2718,6 +2735,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (snprintf(ovl, sizeof(ovl), "%s/%s/%s", O2N_GAMES_DIR, game, O2N_ROVL_NAME) <
             (int)sizeof(ovl)) {
             o2n_romfs_overlay_start(ovl);
+        }
+    }
+    o2n_ipc_set_event_maker(local_event);
+    /* Add-on content (DLC): games/<folder>/aoc/<16hex>/romfs/. */
+    {
+        char aoc_dir[O2N_PATH_MAX];
+        if (snprintf(aoc_dir, sizeof(aoc_dir), "%s/%s/aoc", O2N_GAMES_DIR, game) <
+            (int)sizeof(aoc_dir)) {
+            o2n_aoc_start(aoc_dir, np->program_id);
         }
     }
     o2n_logfile_pump();
