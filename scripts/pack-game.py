@@ -317,6 +317,28 @@ def check_runtime_uam(nso):
             "'make' again (O2N_STOCK_UAM=1 packs it anyway)" % nso)
 
 
+def filter_keys_for_hacbrewpack(src, dst):
+    """Writes a Switch-1-compatible copy at `dst` if `src` carries 34-hex-digit
+    entries (modern Lockpick/Switch 2 kek_source lines with a trailing flag byte)
+    that hacBrewPack v3.05 rejects; returns `dst` or `src`."""
+    with open(src, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    keep, stripped = [], False
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            val = s.split("=", 1)[1].strip()
+            if len(val) == 34 and all(c in "0123456789abcdefABCDEF" for c in val):
+                stripped = True
+                continue
+        keep.append(line)
+    if not stripped:
+        return src
+    with open(dst, "w", encoding="utf-8") as f:
+        f.writelines(keep)
+    return dst
+
+
 def cmd_pack(args):
     if len(args) != 1:
         die("usage: pack <profile>")
@@ -377,7 +399,8 @@ def cmd_pack(args):
         shutil.copyfile(icon, os.path.join(work, "control", "icon_AmericanEnglish.dat"))
 
     print("pack-game: packing %s (title %016x)" % (prof["name"], tid))
-    run([hac, "-k", keys, "--titleid", "%016x" % tid,
+    hac_keys = filter_keys_for_hacbrewpack(keys, os.path.join(work, "prod.keys"))
+    run([hac, "-k", hac_keys, "--titleid", "%016x" % tid,
          "--exefsdir", os.path.join(work, "exefs"),
          "--controldir", os.path.join(work, "control"),
          "--noromfs", "--nologo",
