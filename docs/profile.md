@@ -66,6 +66,7 @@ These go into the title (NSP). After a change, build and install it again.
 | `experimental = 1` | a profile still being made: the desktop app lists it only when asked |
 | `overclocking = required` | the game needs the console overclocked to play well; the desktop app lists it apart (default `not_required`) |
 | `save_size`, `save_journal_size` | save data sizes in bytes |
+| `temporary_storage_size` | nn::fs temporary storage size in bytes, for a game that mounts it (see below) |
 
 ## Game keys
 
@@ -164,6 +165,23 @@ old behaviour:
 ```
 caller_priority = current
 ```
+
+## Temporary storage
+
+Some games mount nn::fs temporary storage, a scratch save the console wipes
+at each start of the system (Zelda: Ocarina of Time keeps a small file there
+from its boot on). The console did not make it for an Ounce2NX title, and
+such a game stops when its mount fails (error 2002-1002). The profile gives
+its size, in bytes, a multiple of 0x4000:
+
+```
+temporary_storage_size = 0x1000000
+```
+
+It goes into the title's NACP, and `sdftp.py` writes it to `game.ini` as
+`temporary_storage`; the runtime then makes the storage before the game
+starts, if it is not there yet (Zelda writes about 144 KiB there, in a
+storage of 0x1000000). Without the line nothing is made, as before.
 
 ## Several updates
 
