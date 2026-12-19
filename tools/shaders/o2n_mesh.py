@@ -1,0 +1,912 @@
+"""NVN2 mesh shaders on the Switch 1: a compute shader and a pass-through vertex shader.
+
+The Switch 1's Maxwell has no mesh shaders. A mesh shader (NVN2 control section +0x56 = 7) is
+translated as a compute shader with its stage memory in shared memory (the translator's
+QueryAmpereStageMemory, as nxnative's dmsh_meshstage.py lays it out), and wrapped here: after
+its body, the workgroup copies its vertices to a vertex buffer and its primitives' indices to an
+index buffer. The runtime (src/runtime/nvn_dk.c, mesh draws) dispatches it, then draws the
+indices with the pass-through vertex shader written here, which reads each index and then that
+vertex's attributes, with the game's pixel shader.
+
+Layout and control section fields are those of nxnative's dm/gfx/tools/dmsh_meshstage.py
+(MIT, Copyright (c) 2026 seedds; see LICENSE-nxnative.txt here):
+  control +0x56 stage (6 task, 7 mesh), +0x58 u16 threads, +0x5a u16 payload bytes, +0x5c u16
+  non-skew (0xb8) ISBE bytes, +0x5e has a task, +0x5f vertices per primitive (0: 3), +0x60 u16
+  most vertices, +0x62 u16 most primitives, +0x64 u32 the per-primitive SPH's offset in the code
+  area when +0x68 bit 7.
+  stage memory (all zero at the start): word 0 the workgroup's number; 0x10 the input (a task's
+  payload); then the attributes, in blocks of 32 vertices (a component 0x80 bytes, a word per
+  vertex), then blocks of 32 primitives; the primitive count in the top byte of the word at
+  prim, index bytes from prim + 4.
+
+Per-primitive outputs (generic attributes only; Ocarina of Time has four such shaders) reach the
+pixel shader with no change to the runtime: a vertex in the vertex buffer gets spare words after
+its own (prim_spare, counted in words_of, so in the pack's mesh_words), and primitive p's word c is
+word p * words + c of those spare words, taken vertex after vertex (prim_word). The vertex shader
+takes the primitive from gl_VertexID / verts (the draw is not indexed), so each of its vertices
+carries the primitive's values, whatever vertices it shares with others and whichever of them
+provokes a flat attribute. No vsi_key entry is built for them, which leaves their draws unindexed
+with gpu_mesh_indexed on.
+
+Shaders with per-primitive system values (layer, viewport) or shared memory of their own are not
+taken (mesh_info says why).
+
+The runtime's side, mirrored in src/runtime/nvn_dk.c (MESH_*):
+  compute bindings: storage buffer MESH_SB_PARAM {first workgroup, groups, index base}, then
+  MESH_SB_VTX the vertex words, MESH_SB_IDX the index words; the dispatch's workgroup g writes
+  vertex (g * max_v + v) at (g * max_v + v) * words, and its max_p * verts indices at
+  g * max_p * verts, each g * max_v + the vertex's number (0xffffffff for a primitive the
+  workgroup did not output: the vertex shader puts it outside the clip volume).
+  vertex shader: the same two buffers at the same bindings; vertex i reads index i.
+
+Task shaders (+0x56 = 6; NVN2 BNSH programs hold them at stage pointer 7, the mesh shader at 8)
+run first, as compute shaders of their own (wrap_task). A task's output area is its payload
+(+0x5a bytes, the mesh shader's +0x5a too): a 16-byte header whose word at +4 is the number of
+mesh workgroups it launches, then the data the mesh shader reads (it reads the same bytes as its
+input, at INPUT; the header's word at +0 is its own number among the task's mesh workgroups). Each
+task workgroup t copies its payload to SB_PARAM's neighbour MESH_SB_VTX
+(payload words a task apart: parameter 15), reserves its mesh workgroups with an atomic add to
+parameter 12 and writes {t, k} for each, k its number among them, to MESH_SB_IDX. A mesh shader
+with a task (+0x5e) reads them back (bindings SB_TPAY, SB_TMAP): its workgroup's {t, k}, then
+t's payload into its input, k as its workgroup number. Task parameters: 0 first task workgroup,
+2 most tasks, 3 the tasks of the draw (past the first), 12 mesh workgroups reserved (from 0),
+13 zero, 14 most mesh workgroups, 15 payload words a task; words 12 and 13 are the mesh dispatch's
+{count, first} (src/runtime/shaders/meshfix_csh.glsl). Mesh parameters, besides those above:
+13 payload words a task, 14 tasks.
+
+gpu_mesh_task_args (src/runtime/nvn_dk.c): with task parameter 1 set, the task wrapper also counts
+its finished workgroups in task parameter 7 (from 0) against task parameter 4 (the workgroups
+dispatched), and the last one writes what meshfix_csh.glsl would into the mesh parameter block,
+bound at SB_TARGS: the runtime then runs no meshfix between the task and mesh dispatches. With
+parameter 1 clear (the runtime's default) the wrapper does what it did before and never touches
+SB_TARGS.
+
+A dispatch of no mesh workgroups runs one (meshfix_csh.glsl; the draw takes none of its outputs): in
+a task-fed mesh shader that one only writes its primitives' indices as unused ones, without running
+the body on a payload no task wrote.
+
+gpu_mesh_indexed: with mesh parameter 7 bit 0 set, a mesh shader of 3 vertices a primitive writes
+an unused primitive's indices as its workgroup's vertex 0 (a triangle of no area) instead of
+0xffffffff, so the index words can be drawn as an index buffer with vertex_shader(i, indexed=True)
+(o2n_meshbuild.py --indexed-vs; pack key vsi_key). The GPU's vertex cache then runs the vertex
+shader about once a vertex, not once an index. With the bit clear (the runtime's default) the
+wrapper writes what it wrote before.
+
+Direct output (wrap_compute(direct=True), o2n_meshbuild.py --direct-out, the profile's
+shader_mesh_direct = on): the body's stores of vertex components and index bytes go straight to the
+vertex and index buffers, at the places the copies at the end of the older wrapper give them,
+instead of through shared memory. Same buffers, same layout, same pass-through vertex shaders: the
+runtime does not know the difference. What goes: zeroing and reading back the whole stage memory, a
+compare-and-swap loop for each index byte (12 a thread in a meshlet shader of Ocarina of Time), and
+1 to 17 KiB of shared memory a workgroup, which leaves only the task's payload there. What the
+zeroed stage memory gave what a body leaves out stays: an index byte is vertex 0's, a vertex's
+position zero (its other words are then whatever the buffer held, where they were zero; the
+position is what gpu_mesh_cull reads). The unused primitives are written last, as before. With so
+little shared memory left, a payload read by a workgroup number past the payload (a task's count
+gone wrong) would leave it, which the GPU stops on, where the older wrapper's had room for it: such
+reads are kept inside, and take a zeroed word. The same bodies get their 64-bit shifts without
+branches (short_shifts). A shader of another form (a store the two forms direct_out takes do not
+cover, per-primitive outputs, other than 32 threads) keeps the older wrapper. The order of the
+stores to one address (cleared, then the body's, then an unused primitive's) is the program's: a
+workgroup of 32 threads is one warp, and a barrier stands between the steps.
+
+Raw global memory goes through the translator's window binding (QueryHostRawWindow), as in the other
+shaders. The wrapper's own storage buffers are bindings 11 to 15 (SB_*): o2n_meshbuild.py refuses a
+shader whose own bindings reach them.
+"""
+import re
+import struct
+
+BLOCK = 32
+INPUT = 0x10
+C0_SSBO = {"ts": 0x670, "ms": 0x770}
+STAGE_BANK = {"ts": 26, "ms": 26}  # c[25 + 1]: NVN2's second graphics stage (hull or mesh)
+# Storage buffer bindings of the wrapper's own buffers (the translator numbers the game's from 0).
+SB_PARAM, SB_VTX, SB_IDX = 13, 14, 15
+SB_TPAY, SB_TMAP = 11, 12  # a task-fed mesh shader's: the tasks' payloads, each workgroup's {task, number}
+SB_TARGS = 12  # a task shader's: the mesh parameter block, for gpu_mesh_task_args
+TASK_COUNT_AT = 4  # the payload header word that holds the mesh workgroups a task launches
+TASK_MAX_LAUNCH = 1024  # more from one task are taken as this many
+SPH = 0x80
+
+
+def stage_of(ctl):
+    return {6: "ts", 7: "ms"}.get(ctl[0x56]) if len(ctl) > 0x56 else None
+
+
+def sph_outputs(sph):
+    """The components an SPH's OMAP enables, in the attribute area's order: ('psiz', 0) for the
+    point size (byte 0x35 bit 3), (None, c) for the position's (byte 0x35 bits 4..7), then
+    (n, c) for generic attribute n's (bytes 0x36 on, a nibble an attribute)."""
+    out = ([("psiz", 0)] if sph[0x35] >> 3 & 1 else []) + [(None, c) for c in range(4) if sph[0x35] >> (4 + c) & 1]
+    for n in range(32):
+        out += [(n, c) for c in range(4) if sph[0x36 + n // 2] >> (4 * (n % 2) + c) & 1]
+    return out
+
+
+def prim_spare(i):
+    """The spare words a vertex carries for the workgroup's per-primitive outputs (module docstring)."""
+    n = len(i["primitive"]) * i["max_p"]
+    return (n + i["max_v"] - 1) // i["max_v"] if n else 0
+
+
+def prim_word(i, g, k):
+    """GLSL: where word k of workgroup g's per-primitive outputs is in the vertex buffer."""
+    s = prim_spare(i)
+    return "(%s * %du + (%s) / %du) * %du + %du + (%s) %% %du" % (
+        g, i["max_v"], k, s, words_of(i), len(i["vertex"]), k, s)
+
+
+def blocks_of(n):
+    return (max(n, 1) + BLOCK - 1) // BLOCK
+
+
+def sph_lmem(sph):
+    """Local memory per thread in bytes from an SPH (words 1 and 2, 24 bits each). The translator
+    takes a compute shader's from the job ("lmem"), not from the SPH, and gives 16 bytes without it:
+    13 of Ocarina of Time's mesh shaders use 64 to 9264."""
+    w1, w2 = struct.unpack_from("<II", sph, 4)
+    return (w1 & 0xffffff) | (w2 & 0xffffff) << 24
+
+
+def own_shared(code):
+    """Whether the instructions use shared memory of their own (LDS, STS, ATOMS)."""
+    return any(struct.unpack_from("<H", code, o)[0] & 0xfff in (0x984, 0x388, 0x988, 0x38c, 0x98c, 0xf8c)
+               for o in range(SPH, len(code) - 15, 16))
+
+
+def mesh_info(ctl, area):
+    """The mesh shader's facts, or (None, why) when it is not taken."""
+    if stage_of(ctl) != "ms":
+        return None, "not a mesh shader"
+    threads, payload, isbe = struct.unpack_from("<3H", ctl, 0x58)
+    max_v, max_p = struct.unpack_from("<2H", ctl, 0x60)
+    verts = ctl[0x5f] or 3
+    ilen = struct.unpack_from("<I", ctl, 0x38)[0]
+    at = struct.unpack_from("<I", ctl, 0x64)[0] if ctl[0x68] & 0x80 else 0
+    i = {"threads": threads, "payload": payload, "isbe": isbe, "task": bool(ctl[0x5e]), "verts": verts,
+         "max_v": max_v, "max_p": max_p, "vertex": sph_outputs(area[:SPH]),
+         "primitive": sph_outputs(area[at:at + SPH]) if at else [],
+         "primitive_system": (area[at + 0x34] | (area[at + 0x35] & 0xf) << 8) if at else 0,
+         "ilen": ilen, "lmem": sph_lmem(area[:SPH])}
+    if i["task"] and i["payload"] < 16:
+        return i, "a task's payload of %d bytes" % i["payload"]
+    if i["primitive_system"] or any(not isinstance(n, int) for n, _ in i["primitive"]):
+        return i, "it has per-primitive system values"
+    if i["primitive"]:
+        if isbe:
+            return i, "it has per-primitive outputs and %d bytes of records" % isbe
+        both = set(n for n, _ in i["primitive"]) & set(n for n, _ in i["vertex"])
+        if both:
+            return i, "attribute %d is both a vertex's and a primitive's" % min(both)
+    if verts not in (1, 2, 3):
+        return i, "%d vertices a primitive" % verts
+    if threads == 0 or threads > 1024:
+        return i, "%d threads" % threads
+    if own_shared(area[:ilen]):
+        return i, "it uses shared memory of its own"
+    if not any(n is None for n, _ in i["vertex"]):
+        return i, "its SPH enables no position"
+    return i, None
+
+
+def task_info(ctl, area):
+    """A task shader's facts, or (None, why) when it is not taken. Its stage memory: the workgroup's
+    number at 0, no input, then its output area from INPUT: the payload (+0x5a bytes, its header's
+    word at +4 the mesh workgroups it launches), then 16 bytes for the 0x88 store (a mesh shader's
+    primitive count; none seen in a task) and the wrapper's own word."""
+    if stage_of(ctl) != "ts":
+        return None, "not a task shader"
+    threads, payload = struct.unpack_from("<2H", ctl, 0x58)
+    ilen = struct.unpack_from("<I", ctl, 0x38)[0]
+    i = {"threads": threads, "payload": payload, "ilen": ilen, "lmem": sph_lmem(area[:SPH])}
+    if threads == 0 or threads > 1024:
+        return i, "%d threads" % threads
+    if payload < 16 or payload & 3:
+        return i, "a payload of %d bytes" % payload
+    if own_shared(area[:ilen]):
+        return i, "it uses shared memory of its own"
+    return i, None
+
+
+def task_memory(i):
+    """([workgroup, input, outputs, count word], shared memory bytes) of a task shader."""
+    out = INPUT
+    count = out + (i["payload"] + 15 & ~15)
+    return [0, INPUT, out, count], count + 16
+
+
+def wrap_task(glsl, i):
+    """The translated task shader with the wrapper's main (module docstring): its workgroup's number
+    set, the body, then its payload and launched mesh workgroups written out."""
+    lay, size = task_memory(i)
+    m = _SHARED.search(glsl)
+    if not m:
+        raise ValueError("no shared_memory array in the translated body")
+    words = int(m[1])
+    if words * 4 < size:
+        raise ValueError("shared_memory holds %d words, the stage memory needs %d bytes" % (words, size))
+    if len(_MAIN.findall(glsl)) != 1:
+        raise ValueError("not one main() in the translated body")
+    body = bound_loops(_MAIN.sub("void o2n_task_body()", glsl))
+    threads, pw = i["threads"], i["payload"] // 4
+    out, base_at = lay[2] >> 2, (lay[3] >> 2) + 2
+    return body + f"""
+// Ounce2NX task wrapper (tools/shaders/o2n_mesh.py): a payload of {pw} words.
+layout (binding = {SB_PARAM}, std430) buffer _o2n_tp {{ uint o2n_tp[]; }};
+layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};
+layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};
+layout (binding = {SB_TARGS}, std430) buffer _o2n_ta {{ uint o2n_ta[]; }};
+
+void main()
+{{
+    uint lid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    // A dispatch of no tasks runs one workgroup (meshfix_csh.glsl): it launches nothing.
+    bool live = t < min(o2n_tp[3], o2n_tp[2]);
+    for (uint i = lid; i < {words}u; i += {threads}u)
+    {{
+        shared_memory[i] = 0u;
+    }}
+    memoryBarrierShared();
+    barrier();
+    if (lid == 0u)
+    {{
+        shared_memory[0] = o2n_tp[0] + t;
+    }}
+    memoryBarrierShared();
+    barrier();
+    if (live)
+    {{
+        o2n_task_body();
+    }}
+    memoryBarrierShared();
+    barrier();
+    uint n = live ? min(shared_memory[{out + TASK_COUNT_AT // 4}], {TASK_MAX_LAUNCH}u) : 0u;
+    if (lid == 0u)
+    {{
+        shared_memory[{base_at}] = n != 0u ? atomicAdd(o2n_tp[12], n) : 0u;
+    }}
+    memoryBarrierShared();
+    barrier();
+    if (n != 0u)
+    {{
+        uint base = shared_memory[{base_at}];
+        uint stride = o2n_tp[15];
+        for (uint w = lid; w < {pw}u; w += {threads}u)
+        {{
+            o2n_tpay[t * stride + w] = shared_memory[{out}u + w];
+        }}
+        uint cap = o2n_tp[14];
+        for (uint k = lid; k < n; k += {threads}u)
+        {{
+            if (base + k < cap)
+            {{
+                o2n_tmap[2u * (base + k)] = t;
+                o2n_tmap[2u * (base + k) + 1u] = k;
+            }}
+        }}
+    }}
+    // gpu_mesh_task_args: the last workgroup to finish writes the mesh dispatch's and draw's
+    // arguments (meshfix_csh.glsl's). Its reservation came before its count (the barrier).
+    if (o2n_tp[1] != 0u && lid == 0u)
+    {{
+        memoryBarrierBuffer();
+        if (atomicAdd(o2n_tp[7], 1u) + 1u == max(o2n_tp[4], 1u))
+        {{
+            uint count = atomicAdd(o2n_tp[12], 0u);
+            uint m = min(count, o2n_ta[2]);
+            o2n_ta[0] = o2n_tp[13];
+            o2n_ta[3] = count;
+            o2n_ta[4] = max(m, 1u);
+            o2n_ta[5] = 1u;
+            o2n_ta[6] = 1u;
+            o2n_ta[8] = m * o2n_ta[1];
+            o2n_ta[9] = 1u;
+            o2n_ta[10] = 0u;
+            o2n_ta[11] = 0u;
+            o2n_ta[12] = 0u;
+            memoryBarrierBuffer();
+        }}
+    }}
+}}
+"""
+
+
+def task_job(key, i, code_path, c1_path=None):
+    """The translator job for a task shader's compute body."""
+    lay, size = task_memory(i)
+    j = {"key": key, "stage": "ts", "code": code_path, "local": [i["threads"], 1, 1], "shared": size,
+         "lmem": i["lmem"], "stage_memory": lay, "c0_ssbo": C0_SSBO["ts"], "stage_bank": STAGE_BANK["ts"]}
+    if c1_path:
+        j["c1"] = c1_path
+    return j
+
+
+def memory(i):
+    """([workgroup, input, outputs, primitive bytes, AoS start, components, AoS bytes], shared memory bytes)."""
+    out = INPUT + (i["payload"] + 15 & ~15)
+    nv = len(i["vertex"])
+    vb, pb = blocks_of(i["max_v"]), blocks_of(i["max_p"])
+    soa = max(vb * nv + pb * len(i["primitive"]), 1) * BLOCK * 4
+    prim = out + soa + (i["isbe"] + 3 & ~3)
+    size = prim + (4 + i["verts"] * pb * BLOCK + 3 & ~3)
+    return [0, INPUT, out, prim, out + soa, nv, i["max_v"] * 4 * nv], size + 15 & ~15
+
+
+def job(key, i, code_path, c1_path=None):
+    """The translator job for the mesh shader's compute body (code_path: the code area's instructions after the SPH)."""
+    lay, size = memory(i)
+    j = {"key": key, "stage": "ms", "code": code_path, "local": [i["threads"], 1, 1], "shared": size,
+         "lmem": i["lmem"], "stage_memory": lay, "c0_ssbo": C0_SSBO["ms"], "stage_bank": STAGE_BANK["ms"]}
+    if c1_path:
+        j["c1"] = c1_path
+    return j
+
+
+def words_of(i):
+    """Words of one vertex in the vertex buffer: the SPH's components, in its order, then the spare
+    ones that hold the per-primitive outputs (prim_word)."""
+    return len(i["vertex"]) + prim_spare(i)
+
+
+_MAIN = re.compile(r"^void main\(\)\s*$", re.M)
+_SHARED = re.compile(r"^shared uint shared_memory\[(\d+)\];\s*$", re.M)
+_LOCAL_SIZE = re.compile(r"^layout \(local_size_x = .*\) in;\s*$", re.M)
+_DO_WHILE_END = re.compile(r"^(\s*)while \((.*)\);\s*$", re.M)
+# The most loop iterations one invocation of a wrapped body runs, all its loops together. The
+# translator writes every loop as do { } while (cond); the task shaders' longest walk a grid of at
+# most 4096 cells (a 64 KiB uniform buffer of vec4s), the mesh shaders' are the 8-bit shared store's
+# compare-and-swap retries. A loop bound read from memory that holds something else (a wrong
+# binding, data not written yet) then ends there instead of running on and stopping the GPU (EVT97:
+# the first task-fed mesh draw stopped it, no channel error, the command ring full behind it).
+LOOP_MAX = 1 << 16
+
+
+def bound_loops(glsl):
+    """The translated body with every do-while loop bounded by LOOP_MAX iterations in all."""
+    if len(_LOCAL_SIZE.findall(glsl)) != 1:
+        raise ValueError("not one local_size layout in the translated body")
+    glsl = _LOCAL_SIZE.sub(lambda m: m[0].rstrip() + "\n\nuint o2n_iters = 0u;", glsl)
+    return _DO_WHILE_END.sub(lambda m: "%swhile ((%s) && ++o2n_iters < %du);" % (m[1], m[2], LOOP_MAX), glsl)
+
+
+# The translator writes a 64-bit shift (the game's bit field reads: SHF) as nested conditions on the
+# amount, which uam compiles to 2 or 3 branches of some 13 clocks a step each; a meshlet shader has 20
+# to 120 of them. short_shifts writes the same values without branches:
+#   t < 32u ? (int(t) == 0 ? lo : int(lo >> int(t)) | hi << 32 - int(t)) : (uint(u) < 32u ? int(hi >> u) : 0)
+#     the low word of hi:lo >> t, with u = t - 32                         -> o2n_shr64(lo, hi, t)
+#   t < 32u ? (int(t) == 0 ? C : C << int(t) | int(0u >> 32 - int(t))) : (uint(u) < 32u ? 0 << u : 0)
+#     the low word of C << t, C 1 or -1                                   -> o2n_shl(C, t)
+#   t < 32u ? int(uint(a) >> int(t)) : 0, and a << t                      -> o2n_shr, o2n_shl
+# and, for an amount known to be under 32 (x & 31), the same without the last choice (o2n_*w).
+_SS_T = r"temp_\d+"
+_SS_A = r"(?:floatBitsToInt\(%s\)|int\(%s\)|%s)" % (_SS_T, _SS_T, _SS_T)
+_SS_U = r"(?:floatBitsToUint\(%s\)|uint\(%s\)|%s)" % (_SS_T, _SS_T, _SS_T)
+_SS_N = r"(?P<c>(?P<t>%s)|uint\((?P<s>%s)\)) < 32u" % (_SS_T, _SS_T)  # a uint amount, or an int one
+_SS_I = r"(?:int\((?P=t)\)|(?P=s))"
+_SS_SHR64 = re.compile(
+    _SS_N + r" \? \(%s == 0 \? (?P<lo>%s) : int\((?P<ul>%s) >> %s\) \| (?P<hi>%s) << 32 - %s\)"
+    r" : \(uint\((?P<u>%s)\) < 32u \? int\((?P<uh>%s) >> (?P=u)\) : 0\)" % (_SS_I, _SS_A, _SS_U, _SS_I, _SS_A, _SS_I, _SS_T, _SS_U))
+_SS_SHLC = re.compile(
+    _SS_N + r" \? \(%s == 0 \? (?P<k>-?1) : (?P=k) << %s \| int\(0u >> 32 - %s\)\)"
+    r" : \(uint\((?P<u>%s)\) < 32u \? 0 << (?P=u) : 0\)" % (_SS_I, _SS_I, _SS_I, _SS_T))
+_SS_SHR = re.compile(_SS_N + r" \? int\((?P<a>%s) >> %s\) : 0(?![\w.])" % (_SS_U, _SS_I))
+_SS_SHL = re.compile(_SS_N + r" \? (?P<a>%s) << %s : 0(?![\w.])" % (_SS_A, _SS_I))
+_SS_MASK = re.compile(r"!\(uint\((%s)\) > 31u\) \? ~\((o2n_shlw?\(-?1, uint\(%s\)\))\) : -1(?![\w.])" % (_SS_T, _SS_T))
+_SS_DEF = re.compile(r"^\s*(temp_\d+) = (.*);$", re.M)
+SHORT_SHIFTS = """
+int o2n_shr64w(int lo, int hi, uint t) { return int(uint(lo) >> t) | (hi << 1) << (t ^ 31u); }
+int o2n_shr64(int lo, int hi, uint t)
+{
+    uint s = t & 31u;
+    int high = mix(0, int(uint(hi) >> s), t < 64u);
+    return mix(high, int(uint(lo) >> s) | (hi << 1) << (s ^ 31u), t < 32u);
+}
+int o2n_shlw(int a, uint t) { return a << t; }
+int o2n_shl(int a, uint t) { return mix(0, a << (t & 31u), t < 32u); }
+int o2n_shrw(int a, uint t) { return int(uint(a) >> t); }
+int o2n_shr(int a, uint t) { return mix(0, int(uint(a) >> (t & 31u)), t < 32u); }
+"""
+
+
+def short_shifts(body):
+    """(the body with those shifts written shorter, how many): for an amount whose definition is not
+    the one above, the text stays."""
+    defs = {}
+    for m in _SS_DEF.finditer(body):
+        defs.setdefault(m[1], []).append(m[2])
+
+    def one(t):
+        d = defs.get(t)
+        return d[0] if d and len(d) == 1 else ""
+
+    def under32(t, deep=0):
+        """Whether t's only definition keeps it under 32."""
+        d = one(t)
+        m = re.match(r"^min\(uint\((.*)\), (?:32|64)u\)$", d)
+        if m:
+            d = m[1]
+            if _DO_TEMP.match(d):
+                return deep < 4 and under32(d, deep + 1)
+        return bool(re.match(r"^(?:temp_\d+|int\(uint\(temp_\d+\) >> \d+\)|int\(temp_\d+ >> \d+\)) & 31$", d))
+
+    def high_of(m):
+        t = m["t"] or m["s"]
+        return one(m["u"]) in ("int(%s) - 32" % t, "%s - 32" % t)
+
+    count = [0]
+
+    def call(m, name, args):
+        count[0] += 1
+        t = m["t"] or m["s"]
+        return "o2n_%s%s(%s, uint(%s))" % (name, "w" if under32(t) else "", args, t)
+
+    uints = set(re.findall(r"^    uint (temp_\d+);$", body, re.M))
+
+    def logical(u):
+        """Whether u >> n is the unsigned shift: a bare temporary is one only when declared uint."""
+        return not _DO_TEMP.match(u) or u in uints
+
+    def same(a, b):
+        """a (an int form) and b (a uint form) are one temporary's bits."""
+        return re.search(_SS_T, a)[0] == re.search(_SS_T, b)[0] and logical(b)
+
+    def as_int(u):
+        m = re.match(r"^(floatBitsToUint|uint)\((temp_\d+)\)$", u)
+        return ("floatBitsToInt(%s)" if m[1] == "floatBitsToUint" else "int(%s)") % m[2] if m else "int(%s)" % u
+
+    body = _SS_SHR64.sub(lambda m: call(m, "shr64", "%s, %s" % (m["lo"], m["hi"]))
+                         if high_of(m) and same(m["lo"], m["ul"]) and same(m["hi"], m["uh"]) else m[0], body)
+    body = _SS_SHLC.sub(lambda m: call(m, "shl", m["k"]) if high_of(m) else m[0], body)
+    body = _SS_SHR.sub(lambda m: call(m, "shr", as_int(m["a"])) if logical(m["a"]) else m[0], body)
+    body = _SS_SHL.sub(lambda m: call(m, "shl", m["a"]), body)
+    body = _SS_MASK.sub(lambda m: "mix(-1, ~%s, uint(%s) <= 31u)" % (m[2], m[1]), body)
+    return body, count[0]
+
+
+# The translator's stores to a mesh shader's output area: a vertex component's word at
+# <vertex base> + <constant>, the base (v >> 5) * <bytes of 32 vertices> + (v & 31) * 4, and an
+# index byte or the primitive count's through its 8-bit store helper.
+_DO_WORD = re.compile(r"^(\s*)shared_memory\[int\(uint\((.+) \+ (0x[0-9A-Fa-f]+|\d+)\) >> 2\)\] = (.*);$")
+_DO_BYTE = re.compile(r"^(\s*)dmsh_shared_store8_\d+\((.*)\);$")
+_DO_HELPER = re.compile(r"^void dmsh_shared_store8_\d+\(int a0, int a1\)(?:;\n|\n\{\n.*?^\}\n)", re.M | re.S)
+_DO_TEMP = re.compile(r"^temp_\d+$")
+_DO_CONST = re.compile(r"(?<![\w.])(0x[0-9A-Fa-f]+|\d+)(?![\w.])")
+# the vertex's number in a base: (int(v >> 5)) * S + (124 & int(v) * 4), and with int(uint(v) >> 5), << 2, << n for * S
+_DO_BASE = re.compile(
+    r"^\((?:\()?int\((?:uint\((?P<a>temp_\d+)\)|(?P<b>temp_\d+)) >> 5\)(?:\) \* (?P<s>0x[0-9A-Fa-f]+|\d+)| << (?P<n>\d+)\))"
+    r" \+ \(124 & (?:int\((?P<c>temp_\d+)\)|(?P<d>temp_\d+)) (?:\* 4|<< 2)\)$")
+
+
+def _first_arg(a):
+    """The text of a call's first argument and of the rest."""
+    depth = 0
+    for n, c in enumerate(a):
+        depth += (c in "([") - (c in ")]")
+        if c == "," and depth == 0:
+            return a[:n], a[n + 1:].strip()
+    return a, ""
+
+
+def _base_vertex(expr, span):
+    """The vertex's number (a uint expression) of a base whose definition is expr, or None."""
+    m = _DO_BASE.match(expr)
+    if not m:
+        return None
+    v, w = m["a"] or m["b"], m["c"] or m["d"]
+    if v != w or (int(m["s"], 0) if m["s"] else 1 << int(m["n"])) != span:
+        return None
+    return "uint(%s)" % v
+
+
+def _payload_reads(line, low):
+    """(line, why not): its shared memory reads by an index that is not a constant kept at or under
+    word low, the zeroed word after the payload."""
+    at = 0
+    while True:
+        s = line.find("shared_memory[", at)
+        if s < 0:
+            return line, None
+        a = e = s + len("shared_memory[")
+        depth = 1
+        while depth and e < len(line):
+            depth += (line[e] == "[") - (line[e] == "]")
+            e += 1
+        x = line[a:e - 1]
+        if depth or line[e:].startswith(" = "):
+            return line, "shared memory used as %s" % line.strip()[:80]
+        if _DO_CONST.fullmatch(x):
+            if int(x, 0) >= low:
+                return line, "a word read at %s" % x
+            at = e
+            continue
+        new = "min(uint(%s), %du)" % (x, low)
+        line = line[:a] + new + line[e - 1:]
+        at = a + len("min(uint(")  # the reads inside its index
+
+
+def direct_out(body, i):
+    """(the translated body with its output stores going to the buffers, the vertex words it never
+    stores), or (None, why not): module docstring. body: after the main's name is changed."""
+    lay, _size = memory(i)
+    out, prim, nw = lay[2], lay[3], words_of(i)
+    span = nw * BLOCK * 4
+    if i["threads"] != BLOCK:
+        return None, "%d threads a workgroup" % i["threads"]
+    if i["primitive"] or i["primitive_system"]:
+        return None, "per-primitive outputs"  # stored after the vertices, in places not told apart here
+    body = _DO_HELPER.sub("", body)
+    lines, res, bases, seen = body.split("\n"), [], set(), set()
+    for l in lines:
+        m = _DO_WORD.match(l)
+        if m and int(m[3], 0) >= out:
+            k, off = divmod(int(m[3], 0) - out, BLOCK * 4)
+            if off or k >= nw:
+                return None, "a word stored at %s" % m[3]
+            seen.add(k)
+            if _DO_TEMP.match(m[2]):
+                bases.add(m[2])
+                at = "o2n_at_" + m[2][5:]
+            else:
+                v = _base_vertex(m[2], span)
+                if v is None:
+                    return None, "a vertex base %s" % m[2]
+                at = "o2n_vertex(%s)" % v
+            res.append("%so2n_mv[%s + %du] = %s;" % (m[1], at, k, m[4]))
+            continue
+        m = _DO_BYTE.match(l)
+        if m:
+            a, v = _first_arg(m[2])
+            if _DO_CONST.fullmatch(a):
+                if int(a, 0) != prim + 3:
+                    return None, "a byte stored at %s" % a
+                res.append("%so2n_np = uint(%s) & 0xffu;" % (m[1], v))
+                continue
+            n = re.match(r"^(.+) \+ (0x[0-9A-Fa-f]+|\d+)$", a)
+            if not n or int(n[2], 0) < prim + 4:
+                return None, "a byte stored at %s" % a
+            res.append("%so2n_index(uint(%s) + %du, uint(%s));" % (m[1], n[1], int(n[2], 0) - prim - 4, v))
+            continue
+        res.append(l)
+    # What is left in shared memory: the workgroup's number and the task's payload, only read.
+    for at, l in enumerate(res):
+        if "shared_memory[" not in l or l.startswith("shared "):
+            continue
+        if any(int(c, 0) >= out for x in re.findall(r"\bshared_memory\[(.*)\]", l) for c in _DO_CONST.findall(x)):
+            return None, "shared memory used as %s" % l.strip()[:80]
+        res[at], why = _payload_reads(l, out >> 2)
+        if why:
+            return None, why
+    # A base's place in the vertex buffer, worked out once, where the base is.
+    done, got = [], set()
+    for l in res:
+        done.append(l)
+        m = re.match(r"^(\s+)(temp_\d+) = (.*);$", l)
+        if m and m[2] in bases:
+            v = _base_vertex(m[3], span)
+            if v is None:
+                v = "o2n_base(uint(%s))" % m[2]
+            done.append("%so2n_at_%s = o2n_vertex(%s);" % (m[1], m[2][5:], v))
+            got.add(m[2])
+    if got != bases:
+        return None, "a vertex base without a definition"
+    text = "\n".join(done)
+    head = re.compile(r"^void o2n_mesh_body\(\)\s*\{\n", re.M)
+    if len(head.findall(text)) != 1:
+        return None, "not one body"
+    decl = "".join("    uint o2n_at_%s = 0u;\n" % b[5:] for b in sorted(bases))
+    return head.sub(lambda m: m[0] + decl, text), sorted(set(range(nw)) - seen)
+
+
+def wrap_direct(body, i, missing):
+    """The wrapper of a body direct_out changed."""
+    lay, _size = memory(i)
+    nw, max_v, max_p, verts, threads = words_of(i), i["max_v"], i["max_p"], i["verts"], i["threads"]
+    low = lay[2] >> 2
+    n_idx = max_p * verts
+    task = i["task"]
+    zero = sorted(set(k for k, (n, _c) in enumerate(i["vertex"]) if n is None) | set(missing))
+    decl = f"""shared uint shared_memory[{low + 1}];  // the last word stays 0: _payload_reads
+// Ounce2NX direct output (tools/shaders/o2n_mesh.py): where the body's vertices and indices go.
+shared uint o2n_np;
+uint o2n_vb = 0u, o2n_ib = 0u;
+layout (binding = {SB_PARAM}, std430) readonly buffer _o2n_mp {{ uint o2n_mp[]; }};
+layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_mv {{ uint o2n_mv[]; }};
+layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_mi {{ uint o2n_mi[]; }};
+{SHORT_SHIFTS.strip()}
+
+uint o2n_vertex(uint v)
+{{
+    return (o2n_vb + min(v, {max_v - 1}u)) * {nw}u;
+}}
+
+uint o2n_base(uint b)
+{{
+    uint q = {" + ".join("(b >= %du ? 1u : 0u)" % (k * nw * BLOCK * 4) for k in range(1, blocks_of(max_v))) or "0u"};
+    return q * {BLOCK}u + ((b - q * {nw * BLOCK * 4}u) >> 2);
+}}
+
+void o2n_index(uint n, uint v)
+{{
+    if (n < {n_idx}u)
+    {{
+        o2n_mi[o2n_ib + n] = o2n_vb + min(v & 0xffu, {max_v - 1}u);
+    }}
+}}"""
+    body = _SHARED.sub(lambda m: decl, body)
+    unused = "%s0xffffffffu" % ("(p7 & 1u) != 0u ? o2n_vb : " if verts == 3 else "")
+    clear = f"""        for (uint v = lid; v < {max_v}u; v += {threads}u)
+        {{
+            uint o = o2n_vertex(v);
+""" + "".join("            o2n_mv[o + %du] = 0u;\n" % k for k in zero) + "        }\n"
+    if task:
+        pw = i["payload"] // 4
+        tdecl = (f"layout (binding = {SB_TPAY}, std430) readonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};\n"
+                 f"layout (binding = {SB_TMAP}, std430) readonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};\n")
+        params = "    uint p0 = o2n_mp[0], p2 = o2n_mp[2], p3 = o2n_mp[3], p7 = o2n_mp[7], stride = o2n_mp[13], p14 = o2n_mp[14];\n"
+        live = "gi < min(p3, p2)"
+        start = f"""        uint tt = o2n_tmap[2u * gi], kk = o2n_tmap[2u * gi + 1u];
+        uint from = min(tt, max(p14, 1u) - 1u) * stride;
+        if (lid < {(INPUT >> 2) + 1}u)
+        {{
+            shared_memory[lid < {INPUT >> 2}u ? lid : {low}u] = lid == 0u ? kk : 0u;
+        }}
+        for (uint w = lid; w < {low - (INPUT >> 2)}u; w += {threads}u)
+        {{
+            // The header's word at +0 is the workgroup's number among its task's (wrap_compute).
+            uint d = 0u;
+            if (w < min({pw}u, stride))
+            {{
+                d = o2n_tpay[from + w];
+            }}
+            shared_memory[{INPUT >> 2}u + w] = w == 0u ? kk : d;
+        }}
+"""
+    else:
+        tdecl = ""
+        params = "    uint p0 = o2n_mp[0], p7 = o2n_mp[7];\n"
+        live = "true"
+        start = f"""        for (uint w = lid; w < {low + 1}u; w += {threads}u)
+        {{
+            shared_memory[w] = w == 0u ? gi : 0u;
+        }}
+"""
+    return body + f"""
+// Ounce2NX mesh wrapper (tools/shaders/o2n_mesh.py): {max_v} vertices of {nw} words, {max_p} primitives of {verts}{", fed by a task" if task else ""}, direct output.
+{tdecl}
+void main()
+{{
+    uint lid = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+{params}    uint gi = p0 + g;
+    o2n_vb = g * {max_v}u;
+    o2n_ib = g * {n_idx}u;
+    // gpu_mesh_indexed (module docstring): an unused triangle as one of no area.
+    uint unused = {unused};
+    uint np = 0u;
+    // A workgroup no task launched (module docstring) writes unused primitives only. The whole
+    // workgroup takes the same way, so that its barriers stay matched.
+    if ({live})
+    {{
+{start}        if (lid == 0u)
+        {{
+            o2n_np = 0u;
+        }}
+{clear}        for (uint n = lid; n < {n_idx}u; n += {threads}u)
+        {{
+            o2n_mi[o2n_ib + n] = o2n_vb;
+        }}
+        memoryBarrierShared();
+        barrier();
+        o2n_mesh_body();
+        memoryBarrierShared();
+        barrier();
+        np = min(o2n_np, {max_p}u) * {verts}u;
+    }}
+    // From this thread's first index at or past the body's primitives.
+    for (uint n = lid + (np > lid ? (np - lid + {threads - 1}u) / {threads}u * {threads}u : 0u); n < {n_idx}u; n += {threads}u)
+    {{
+        o2n_mi[o2n_ib + n] = unused;
+    }}
+}}
+"""
+
+
+def wrap_compute(glsl, i, direct=False):
+    """The translated body (a compute shader whose main is the mesh shader's) with the wrapper's main:
+    the stage memory zeroed and the workgroup's number set, the body, then the vertices and indices
+    copied out (module docstring). direct: the body stores them itself, when it has the form for it
+    (direct output)."""
+    lay, size = memory(i)
+    m = _SHARED.search(glsl)
+    if not m:
+        raise ValueError("no shared_memory array in the translated body")
+    words = int(m[1])
+    if words * 4 < size:
+        raise ValueError("shared_memory holds %d words, the stage memory needs %d bytes" % (words, size))
+    if len(_MAIN.findall(glsl)) != 1:
+        raise ValueError("not one main() in the translated body")
+    body = bound_loops(_MAIN.sub("void o2n_mesh_body()", glsl))
+    if direct:
+        changed, missing = direct_out(short_shifts(body)[0], i)
+        if changed is not None:
+            return wrap_direct(changed, i, missing)
+    nw, max_v, max_p, verts, threads = words_of(i), i["max_v"], i["max_p"], i["verts"], i["threads"]
+    out, prim, sv, pw = lay[2] >> 2, lay[3], len(i["vertex"]), len(i["primitive"])
+    # gpu_mesh_indexed (module docstring): an unused triangle as one of no area.
+    unused = "%s0xffffffffu" % ("(o2n_mp[7] & 1u) != 0u ? g * %du : " % max_v if verts == 3 else "")
+    live_start = live_end = ""
+    copies = "".join("            o2n_mv[o + %du] = shared_memory[b + %du];\n" % (k, k * BLOCK) for k in range(sv))
+    prims = ""
+    if pw:
+        sets = "".join("        o2n_mv[%s] = shared_memory[b + %du];\n" % (prim_word(i, "g", "k + %du" % c), c * BLOCK)
+                       for c in range(pw))
+        prims = f"""    // The per-primitive outputs, in the vertices' spare words (module docstring).
+    for (uint p = lid; p < np; p += {threads}u)
+    {{
+        uint b = {out + blocks_of(max_v) * sv * BLOCK}u + (p >> 5) * {pw * BLOCK}u + (p & 31u);
+        uint k = p * {pw}u;
+{sets}    }}
+"""
+    if i["task"]:
+        # Its task's payload into the input, its number among the task's mesh workgroups as its own.
+        tw = i["payload"] // 4
+        decl = (f"layout (binding = {SB_TPAY}, std430) readonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};\n"
+                f"layout (binding = {SB_TMAP}, std430) readonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};\n")
+        # The whole workgroup takes the same way, so that its barriers stay matched.
+        live_start = f"""    uint gi = o2n_mp[0] + gl_WorkGroupID.x;
+    if (gi >= min(o2n_mp[3], o2n_mp[2]))
+    {{
+        // No task launched this workgroup (module docstring): unused primitives only.
+        uint g = gl_WorkGroupID.x;
+        uint unused = {unused};
+        for (uint n = lid; n < {max_p * verts}u; n += {threads}u)
+        {{
+            o2n_mi[g * {max_p * verts}u + n] = unused;
+        }}
+    }}
+    else
+    {{
+"""
+        live_end = "    }\n"
+        start = f"""    uint tt = min(o2n_tmap[2u * gi], max(o2n_mp[14], 1u) - 1u);
+    uint kk = o2n_tmap[2u * gi + 1u];
+    uint stride = o2n_mp[13];
+    uint pw = min({tw}u, stride);
+    for (uint w = lid; w < pw; w += {threads}u)
+    {{
+        // The header's word at +0 is the workgroup's number among its task's (a task writes +4,
+        // the count, and its data from +0x10; all 360 of Ocarina of Time's task-fed mesh shaders
+        // read +0, none their stage memory's word 0).
+        shared_memory[{INPUT >> 2}u + w] = w == 0u ? kk : o2n_tpay[tt * stride + w];
+    }}
+    if (lid == 0u)
+    {{
+        shared_memory[0] = kk;
+    }}
+"""
+    else:
+        decl = ""
+        start = """    if (lid == 0u)
+    {
+        shared_memory[0] = o2n_mp[0] + gl_WorkGroupID.x;
+    }
+"""
+    return body + f"""
+// Ounce2NX mesh wrapper (tools/shaders/o2n_mesh.py): {max_v} vertices of {nw} words, {max_p} primitives of {verts}{", fed by a task" if i["task"] else ""}{", with %d words a primitive" % pw if pw else ""}.
+layout (binding = {SB_PARAM}, std430) readonly buffer _o2n_mp {{ uint o2n_mp[]; }};
+layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_mv {{ uint o2n_mv[]; }};
+layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_mi {{ uint o2n_mi[]; }};
+{decl}
+void main()
+{{
+    uint lid = gl_LocalInvocationID.x;
+{live_start}    for (uint i = lid; i < {words}u; i += {threads}u)
+    {{
+        shared_memory[i] = 0u;
+    }}
+    memoryBarrierShared();
+    barrier();
+{start}    memoryBarrierShared();
+    barrier();
+    o2n_mesh_body();
+    memoryBarrierShared();
+    barrier();
+    uint g = gl_WorkGroupID.x;
+    for (uint v = lid; v < {max_v}u; v += {threads}u)
+    {{
+        uint o = (g * {max_v}u + v) * {nw}u;
+        uint b = {out}u + (v >> 5) * {sv * BLOCK}u + (v & 31u);
+{copies}    }}
+    uint np = min(shared_memory[{prim >> 2}] >> 24, {max_p}u);
+    uint unused = {unused};
+    for (uint n = lid; n < {max_p * verts}u; n += {threads}u)
+    {{
+        uint idx = unused;
+        if (n < np * {verts}u)
+        {{
+            uint at = {prim + 4}u + n;
+            idx = g * {max_v}u + min((shared_memory[at >> 2] >> ((at & 3u) * 8u)) & 0xffu, {max_v - 1}u);
+        }}
+        o2n_mi[g * {max_p * verts}u + n] = idx;
+    }}
+{prims}{live_end}}}
+"""
+
+
+def vertex_shader(i, indexed=False):
+    """The pass-through vertex shader: vertex gl_VertexID's index, then that vertex's words. Indexed
+    (gpu_mesh_indexed, 3 vertices a primitive only): the draw's index buffer is the index words, so
+    vertex gl_VertexID's words directly; the GPU's vertex cache then runs it once a vertex, not once
+    an index."""
+    if indexed and i["verts"] != 3:
+        raise ValueError("an indexed pass-through vertex shader takes 3 vertices a primitive")
+    if indexed and i["primitive"]:
+        raise ValueError("a primitive with outputs of its own has vertices of its own: no indexed vertex shader")
+    nw = words_of(i)
+    comps = i["vertex"]
+    pos = ["uintBitsToFloat(o2n_mv[b + %du])" % comps.index((None, c)) if (None, c) in comps else ("1.0" if c == 3 else "0.0")
+           for c in range(4)]
+    prims = i["primitive"]
+    attrs = sorted(set(n for n, _ in comps + prims if isinstance(n, int)))
+    decl = "".join("layout (location = %d) out vec4 o2n_a%d;\n" % (n, n) for n in attrs)
+    sets = ""
+    for n in attrs:
+        v = ["uintBitsToFloat(o2n_mv[b + %du])" % comps.index((n, c)) if (n, c) in comps else
+             "uintBitsToFloat(o2n_mv[%s])" % prim_word(i, "pg", "pk + %du" % prims.index((n, c))) if (n, c) in prims else
+             ("1.0" if c == 3 else "0.0") for c in range(4)]
+        sets += "    o2n_a%d = vec4(%s);\n" % (n, ", ".join(v))
+    psiz = ("    gl_PointSize = uintBitsToFloat(o2n_mv[b + %du]);\n" % comps.index(("psiz", 0))) if ("psiz", 0) in comps else ""
+    prim = f"""    // Its primitive, and where the workgroup's words hold that primitive's outputs.
+    uint p = uint(gl_VertexID) / {i["verts"]}u;
+    uint pg = p / {i["max_p"]}u;
+    uint pk = (p % {i["max_p"]}u) * {len(prims)}u;
+""" if prims else ""
+    if indexed:
+        return f"""#version 450 core
+// Ounce2NX mesh pass-through vertex shader, indexed (tools/shaders/o2n_mesh.py): {nw} words a vertex.
+layout (binding = {SB_VTX}, std430) readonly buffer _o2n_mv {{ uint o2n_mv[]; }};
+{decl}
+void main()
+{{
+    uint b = uint(gl_VertexID) * {nw}u;
+    gl_Position = vec4({", ".join(pos)});
+{psiz}{sets}}}
+"""
+    return f"""#version 450 core
+// Ounce2NX mesh pass-through vertex shader (tools/shaders/o2n_mesh.py): {nw} words a vertex.
+layout (binding = {SB_VTX}, std430) readonly buffer _o2n_mv {{ uint o2n_mv[]; }};
+layout (binding = {SB_IDX}, std430) readonly buffer _o2n_mi {{ uint o2n_mi[]; }};
+{decl}
+void main()
+{{
+    uint i = o2n_mi[gl_VertexID];
+    if (i == 0xffffffffu)
+    {{
+        // a primitive the workgroup did not output: outside the clip volume (a triangle of it has no area)
+        gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+        return;
+    }}
+    uint b = i * {nw}u;
+{prim}    gl_Position = vec4({", ".join(pos)});
+{psiz}{sets}}}
+"""
+
+
+def vs_key(key):
+    """The pack key of a mesh shader's pass-through vertex shader (include/o2n/nvn_pack.h
+    O2N_PACK_MESH_VS_XOR)."""
+    return "%016x" % (int(key, 16) ^ MESH_VS_XOR)
+
+
+MESH_VS_XOR = 0x6f326e6d65736876  # "o2nmeshv"
+
+
+def vsi_key(key):
+    """The pack key of a mesh shader's indexed pass-through vertex shader (include/o2n/nvn_pack.h
+    O2N_PACK_MESH_VSI_XOR)."""
+    return "%016x" % (int(key, 16) ^ MESH_VSI_XOR)
+
+
+MESH_VSI_XOR = 0x6f326e6d65736869  # "o2nmeshi"
