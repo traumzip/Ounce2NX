@@ -2145,6 +2145,26 @@ def ini_text(profile, exefs=None):
         info += "# A diagnostic: a GPU timestamp before each draw and dispatch (docs/profile.md).\n"
         info += "gpu_marks = %s\n" % marks
         print("game.ini: gpu_marks = %s" % marks)
+    mi = read_choice(profile, "gpu_mesh_indexed", ("off", "on"))
+    if mi:
+        info += ("# Whether mesh draws of triangles are indexed where the shader pack\n"
+                 "# allows (docs/profile.md).\ngpu_mesh_indexed = %s\n" % mi)
+        print("game.ini: gpu_mesh_indexed = %s" % mi)
+    mt = read_choice(profile, "gpu_mesh_task_args", ("off", "on"))
+    if mt:
+        info += ("# Whether task shaders write their mesh draw's arguments\n"
+                 "# (docs/profile.md).\ngpu_mesh_task_args = %s\n" % mt)
+        print("game.ini: gpu_mesh_task_args = %s" % mt)
+    mc = read_choice(profile, "gpu_mesh_cull", ("off", "on"))
+    if mc:
+        info += ("# Whether mesh primitives with a vertex at a zero or not finite position\n"
+                 "# are dropped (docs/profile.md).\ngpu_mesh_cull = %s\n" % mc)
+        print("game.ini: gpu_mesh_cull = %s" % mc)
+    mco = read_choice(profile, "gpu_mesh_cond", ("off", "on"))
+    if mco:
+        info += ("# Whether a mesh draw the game's condition rejects launches no mesh\n"
+                 "# workgroups (docs/profile.md).\ngpu_mesh_cond = %s\n" % mco)
+        print("game.ini: gpu_mesh_cond = %s" % mco)
     for key, choices in CHOICE_KEYS:
         v = read_choice(profile, key, choices)
         if v:
