@@ -13,3 +13,6 @@
 *.nsp binary
 *.nup binary
 *.bin binary
+
+# Unified-diff context lines start with a space by design (blank ones, tab-indented ones, the last one).
+*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
