@@ -974,6 +974,11 @@ typedef struct {
        0), the last list sent did (bit 1). Another queue's later list may
        signal it, so the service thread does not wait for this queue. */
     uint8_t ev_wait;
+    /* gpu_copy_sync (nvn_dk.c ce_sync): the queue's 16 bytes of semaphores
+       for the copy engine fences, made at its first run of copies, and the
+       last payload. Service thread. */
+    DkMemBlock ce_sync_mem;
+    uint32_t ce_sync_seq;
 } NvnQueueHost;
 
 /* Swapchain images at most: as many as the game's window has textures

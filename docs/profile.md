@@ -165,6 +165,38 @@ old behaviour:
 caller_priority = current
 ```
 
+## Copies and the 3D work around them
+
+On the Switch 1 the runtime's graphics library sends a game's buffer and
+texture copies to the GPU's copy engine, which runs beside the draws of the
+same queue. Nothing orders the two, while a game written for Nintendo's
+driver expects each copy to come after the draws recorded before it. If a game copies a target it has just
+drawn or cleared (a depth prepass copied into the colour pass's depth
+target, say) and the picture then shows missing geometry, flat silhouettes
+or blocks that keep an older frame, this line puts a full GPU barrier before
+each run of copies and another after it:
+
+```
+gpu_copy_barrier = on
+```
+
+Each run then costs two waits for the GPU to go idle, so leave it out for a
+game that draws right without it. Without the line, or with
+`gpu_copy_barrier = off`, copies are sent as before.
+
+Those barriers order the draws and compute work only: the copy engine can
+still finish a copy after the draws that read it. If blocks of the picture
+still show an older frame (often while the camera moves, and right after a
+camera cut), this line also fences each run of copies between the 3D engine
+and the copy engine, and turns the barriers on with it:
+
+```
+gpu_copy_sync = on
+```
+
+It adds a wait for the GPU at both ends of every run, on top of the
+barriers. Without the line, or with `gpu_copy_sync = off`, no fence is sent.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a
