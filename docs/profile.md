@@ -116,6 +116,24 @@ that the two match.
 python3 -I scripts/o2n_cave.py games/<folder>/asm/<name>.s
 ```
 
+## The environment map's faces
+
+A game that draws the scene around the camera into a small cube map, one face
+a frame (for reflections and ambient light), pays a whole scene pass for each
+face. `cube_faces` names an instruction that runs once a frame for each map
+being made, after the game read how many more faces to draw now (`w<a>`) and
+how many are drawn (`w<b>`); `w<c>` is the map's place in the list and
+`x<d>` the list's address (a game can have a list for each of its scenes).
+The four registers must differ.
+
+```
+cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]
+```
+
+The game's answer is left as it is. The frame pacing summaries then say how
+many faces the game draws a frame and what a face costs in GPU time, measured
+against the frame next to it. Without the line nothing is hooked.
+
 ## Options
 
 An option is a row in the settings app that turns patches on or off:

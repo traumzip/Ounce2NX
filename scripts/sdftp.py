@@ -1366,6 +1366,28 @@ def read_present_gate_keep(path, gate):
     return keys
 
 
+CUBE_REG = r"([0-9]|1[0-9]|2[0-8])"
+CUBE_FACES_RE = re.compile(
+    r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,8} w([0-9]|1[0-5]) w" + CUBE_REG +
+    " w" + CUBE_REG + " x" + CUBE_REG + r"( .*)?")
+
+
+def read_cube_faces(path):
+    """The profile's 'cube_faces = ...' line (include/o2n/cubefaces.h and
+    include/o2n/config.h), or None."""
+    lines = read_key_lines(path, "cube_faces")
+    if len(lines) > 1:
+        die("%s: a second cube_faces line; the runtime takes one" % lines[1][0])
+    for at, v in lines:
+        m = CUBE_FACES_RE.fullmatch(v)
+        if not m or int(m.group(1), 16) % 4 or len(set(m.groups()[1:5])) != 4:
+            die("%s: cube_faces must be '<module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> "
+                "[note]' with a 4-aligned offset and four different registers, 0 to 15 for "
+                "the first and 0 to 28 for the others" % at)
+        return v
+    return None
+
+
 HOLD_PCT = r"([0-9]{1,4})(?:\.([0-9]))?"
 SCENE_GPU_TIME_RE = re.compile(
     r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,8} x([0-9]|1[0-5])"
@@ -1988,6 +2010,11 @@ def ini_text(profile, exefs=None):
                  "(include/o2n/gfx.h).\n")
         info += "scene_gpu_time = %s\n" % sgt
         print("game.ini: scene GPU time at %s" % sgt.split()[0])
+    cube = read_cube_faces(profile)
+    if cube:
+        info += "# Where the game picks the environment map's faces (include/o2n/cubefaces.h).\n"
+        info += "cube_faces = %s\n" % cube
+        print("game.ini: environment map at %s" % cube.split()[0])
     samples = read_stall_samples(profile)
     if samples:
         info += "# When the stall report samples a presenting game (docs/profile.md).\n"

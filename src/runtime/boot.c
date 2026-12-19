@@ -114,10 +114,12 @@ typedef struct {
 
 static Boot g_b;
 /* The probe veneers' entries: game.ini's probes, then its present gate at
-   g_gate_slot, its scene GPU time hook at g_load_slot and its frame steps
-   hook at g_steps_slot (O2N_PROBE_SLOTS: none). */
+   g_gate_slot, its scene GPU time hook at g_load_slot, its environment map
+   hook at g_cube_slot and its frame steps hook at g_steps_slot
+   (O2N_PROBE_SLOTS: none). */
 static O2nPatch g_probes[O2N_PROBE_SLOTS];
 static uint32_t g_probe_n, g_gate_slot = O2N_PROBE_SLOTS, g_load_slot = O2N_PROBE_SLOTS;
+static uint32_t g_cube_slot = O2N_PROBE_SLOTS;
 static uint32_t g_steps_slot = O2N_PROBE_SLOTS;
 /* Runtime address of the SDK's vibration "Nx compatible" flag, 0 if none. */
 static uint64_t g_vib_flag;
@@ -1596,12 +1598,19 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "over (one line)",
              O2N_GAME_INFO_NAME, gi->scene_gpu_time_bad_line);
     }
+    if (gi->cube_faces_bad_line) {
+        FAIL("%s line %u: cube_faces must be '<module>+0x<offset> 0x<word there> w<a> w<b> w<c> "
+             "x<d> [note]' with four different registers, w0 to w15 first and 0 to 28 for the "
+             "others (one line)",
+             O2N_GAME_INFO_NAME, gi->cube_faces_bad_line);
+    }
     /* The probe veneers: the probes, then the present gate, the scene GPU
-       time hook and the frame steps hook. */
+       time hook, the environment map's and the frame steps hook. */
     memcpy(g_probes, gi->probe, gi->probe_count * sizeof(g_probes[0]));
     g_probe_n = gi->probe_count;
     g_gate_slot = O2N_PROBE_SLOTS;
     g_load_slot = O2N_PROBE_SLOTS;
+    g_cube_slot = O2N_PROBE_SLOTS;
     g_steps_slot = O2N_PROBE_SLOTS;
     if (gi->has_present_gate) {
         g_probes[g_probe_n] = gi->present_gate;
@@ -1610,6 +1619,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->has_scene_gpu_time) {
         g_probes[g_probe_n] = gi->scene_gpu_time;
         g_load_slot = g_probe_n++;
+    }
+    if (gi->has_cube_faces) {
+        g_probes[g_probe_n] = gi->cube_faces;
+        g_cube_slot = g_probe_n++;
     }
     if (gi->has_frame_steps) {
         g_probes[g_probe_n] = gi->frame_steps;
@@ -2178,6 +2191,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             }
             const char *what = i == g_gate_slot    ? "present_gate"
                                : i == g_load_slot  ? "scene_gpu_time"
+                               : i == g_cube_slot  ? "cube_faces"
                                : i == g_steps_slot ? "frame_steps"
                                                    : "probe";
             wrc = install_at_entry(what, g, i, (uint64_t)(uintptr_t)o2n_probe_entry, true, gi,
@@ -2407,6 +2421,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_probe_set_values(gi->probe_values, gi->probe_values_count);
     o2n_probe_set_gate(g_gate_slot, gi->present_gate_reg);
     o2n_probe_set_load(g_load_slot, gi->scene_gpu_time_reg);
+    if (gi->has_cube_faces) {
+        o2n_probe_set_cube(g_cube_slot, gi->cube_faces_reg, 1);
+        O2N_INFO("%s: the environment map's faces are counted and drawn as the game does; the "
+                 "frame pacing summaries say what a face costs (cube_faces)",
+                 O2N_GAME_INFO_NAME);
+    }
     o2n_probe_set_steps(g_steps_slot, gi->frame_steps_reg);
     if (gi->has_scene_gpu_time) {
         O2nSceneChoice dc;

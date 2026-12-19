@@ -4,6 +4,8 @@
    survive; a probe's entry (hook_asm.s) keeps every register and the flags. */
 #include "o2n/gamelog.h"
 
+#include <switch/types.h>
+#include <switch/arm/counter.h>
 #include <switch/kernel/svc.h>
 
 #include "o2n/codec.h"
@@ -32,6 +34,9 @@ static bool g_seen_lock[O2N_PROBE_SLOTS];
 /* The present gate's veneer (O2N_PROBE_SLOTS: none) and its register. */
 static uint32_t g_gate_slot = O2N_PROBE_SLOTS, g_gate_reg;
 static uint32_t g_load_slot = O2N_PROBE_SLOTS, g_load_reg;
+static uint32_t g_cube_slot = O2N_PROBE_SLOTS;
+static uint8_t g_cube_reg[4];
+static O2nCubeFaces g_cube; /* the environment map's faces (o2n/cubefaces.h) */
 static uint32_t g_steps_slot = O2N_PROBE_SLOTS, g_steps_reg;
 
 uint32_t o2n_game_log_count(void)
@@ -266,6 +271,30 @@ void o2n_probe_set_load(uint32_t slot, uint32_t reg)
     __atomic_store_n(&g_load_slot, slot, __ATOMIC_RELEASE);
 }
 
+void o2n_probe_set_cube(uint32_t slot, const uint8_t reg[4], uint32_t every)
+{
+    for (uint32_t i = 0; i < 4; i++) {
+        g_cube_reg[i] = reg[i];
+    }
+    o2n_cube_faces_init(&g_cube, every);
+    __atomic_store_n(&g_cube_slot, slot, __ATOMIC_RELEASE);
+}
+
+bool o2n_probe_cube_counts(O2nCubeCounts *out)
+{
+    if (__atomic_load_n(&g_cube_slot, __ATOMIC_ACQUIRE) >= O2N_PROBE_SLOTS) {
+        return false;
+    }
+    out->updates = __atomic_load_n(&g_cube.n.updates, __ATOMIC_RELAXED);
+    out->pending = __atomic_load_n(&g_cube.n.pending, __ATOMIC_RELAXED);
+    out->skipped = __atomic_load_n(&g_cube.n.skipped, __ATOMIC_RELAXED);
+    out->faces = __atomic_load_n(&g_cube.n.faces, __ATOMIC_RELAXED);
+    out->bursts = __atomic_load_n(&g_cube.n.bursts, __ATOMIC_RELAXED);
+    out->whole = __atomic_load_n(&g_cube.n.whole, __ATOMIC_RELAXED);
+    out->fresh = __atomic_load_n(&g_cube.n.fresh, __ATOMIC_RELAXED);
+    return true;
+}
+
 void o2n_probe_set_steps(uint32_t slot, uint32_t reg)
 {
     g_steps_reg = reg <= 15 ? reg : 0;
@@ -311,6 +340,14 @@ void o2n_probe_frame(uint32_t index, uint64_t *regs)
     }
     if (index == __atomic_load_n(&g_load_slot, __ATOMIC_ACQUIRE)) {
         o2n_nvn_scene_gpu_time(&regs[g_load_reg]);
+        return;
+    }
+    if (index == __atomic_load_n(&g_cube_slot, __ATOMIC_ACQUIRE)) {
+        /* As with the gate: the game goes on with the answer. */
+        uint64_t *more = &regs[g_cube_reg[0]];
+        *more = o2n_cube_faces_ask(&g_cube, regs[g_cube_reg[3]], (uint32_t)regs[g_cube_reg[2]],
+                                   (int32_t)(uint32_t)regs[g_cube_reg[1]], (uint32_t)*more,
+                                   armGetSystemTick());
         return;
     }
     if (index == __atomic_load_n(&g_steps_slot, __ATOMIC_ACQUIRE)) {

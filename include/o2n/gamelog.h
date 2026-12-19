@@ -51,6 +51,7 @@
 #include <stdint.h>
 
 #include "o2n/config.h"
+#include "o2n/cubefaces.h"
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 
@@ -76,7 +77,8 @@ void o2n_game_log_set_peeks(const O2nPeek *p, uint32_t n);
 /* For the frame pacing report: each probe slot's hits so far, all of them,
    not only the logged ones (where its probe_if test held, if it has one).
    Copies up to max counts and returns how many slots there are. The slots of
-   present_gate, scene_gpu_time and frame_steps count none. Any thread. */
+   present_gate, scene_gpu_time, cube_faces and frame_steps count none. Any
+   thread. */
 uint32_t o2n_probe_hits(uint32_t *out, uint32_t max);
 /* Probe slot i's note, or its place when it has none. */
 void o2n_probe_name(uint32_t i, char *out, size_t size);
@@ -98,6 +100,13 @@ void o2n_probe_set_gate(uint32_t slot, uint32_t reg);
    the register its instruction reads. Its hits go to o2n_nvn_scene_gpu_time
    (o2n/gfx.h), which may set that register; they are not logged. */
 void o2n_probe_set_load(uint32_t slot, uint32_t reg);
+/* Boot: the veneer of game.ini's cube_faces (O2N_PROBE_SLOTS: none), its
+   registers (more, done, place, list) and o2n_cube_faces_init's every (1:
+   as the game asks). Its hits go to o2n_cube_faces_ask (o2n/cubefaces.h);
+   they are not logged. */
+void o2n_probe_set_cube(uint32_t slot, const uint8_t reg[4], uint32_t every);
+/* The counts so far; false when there is no hook. Any thread. */
+bool o2n_probe_cube_counts(O2nCubeCounts *out);
 /* Boot: the veneer of game.ini's frame_steps (O2N_PROBE_SLOTS: none) and the
    register its instruction's frame reads. Its hits go to
    o2n_nvn_frame_steps (o2n/gfx.h), which sets that register; they are not

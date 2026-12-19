@@ -776,6 +776,44 @@ static bool hook_reg_parse(const char *n, const char *kinds, uint32_t *reg, uint
     return true;
 }
 
+/* cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]:
+   the entry form of a patch line, the register the runtime may set (w0..w15)
+   and three it reads (0..28), four different ones (o2n/config.h). */
+static bool cube_faces_parse(const char *val, O2nGameInfo *gi)
+{
+    O2nPatch p;
+    uint32_t reg[4], used;
+    if (!o2n_patch_parse_entry(val, &p) || !hook_reg_parse(p.note, "w", &reg[0], &used)) {
+        return false;
+    }
+    const char *q = p.note + used;
+    for (uint32_t i = 1; i < 4; i++) {
+        char *end;
+        if (q[0] != (i < 3 ? 'w' : 'x') || q[1] < '0' || q[1] > '9') {
+            return false;
+        }
+        unsigned long r = strtoul(q + 1, &end, 10);
+        if (r > 28 || (*end && *end != ' ' && *end != '\t')) {
+            return false;
+        }
+        reg[i] = (uint32_t)r;
+        for (uint32_t k = 0; k < i; k++) {
+            if (reg[k] == reg[i]) {
+                return false;
+            }
+        }
+        q = end + strspn(end, " \t");
+    }
+    char rest[O2N_PATCH_NOTE_MAX];
+    o2n_strlcpy(rest, q, sizeof(rest));
+    o2n_strlcpy(p.note, rest, sizeof(p.note));
+    gi->cube_faces = p;
+    for (uint32_t i = 0; i < 4; i++) {
+        gi->cube_faces_reg[i] = (uint8_t)reg[i];
+    }
+    return true;
+}
+
 /* The line of a hook with a register and a most: the entry form, the
    register (one of kinds) and max<k> (1 to O2N_PGATE_KMAX; 0 when not
    given) at the start of what would be the note. */
@@ -1239,6 +1277,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                  !*val) &&
                 !gi->present_gate_keep_bad_line) {
                 gi->present_gate_keep_bad_line = lineno;
+            }
+        } else if (strcmp(key, "cube_faces") == 0) {
+            if (!gi->has_cube_faces && cube_faces_parse(val, gi)) {
+                gi->has_cube_faces = true;
+            } else if (!gi->cube_faces_bad_line) {
+                gi->cube_faces_bad_line = lineno;
             }
         } else if (strcmp(key, "scene_gpu_time") == 0) {
             if (!gi->has_scene_gpu_time && scene_gpu_time_parse(val, gi)) {
