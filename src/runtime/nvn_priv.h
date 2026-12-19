@@ -37,8 +37,13 @@
 #define NVN_PROG_BLOCK 1024
 #define NVN_PROG_BLOCKS 32 /* 32768 programs */
 
-/* RPC deadline for ordinary service-thread work; waits poll in slices. */
-#define NVN_RPC_MS 20000u
+/* RPC deadline for ordinary service-thread work; waits poll in slices.
+   Past it the graphics service is taken as stuck for good and every later
+   call fails (gfx.c), so it must outlast the slowest frame a GPU still
+   moving through can take. 20 s was too short: one game's GPU crawled
+   through a frame for over 20 s, then went on, but graphics had already
+   stopped and the game never drew again. */
+#define NVN_RPC_MS 90000u
 #define NVN_WAIT_SLICE_NS 2000000ull
 
 /* --- recorded commands (nvn_cmd.h records) -------------------------------- */

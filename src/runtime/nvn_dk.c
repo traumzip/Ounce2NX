@@ -10792,7 +10792,7 @@ enum {
 };
 #define DD_SEEN 4096u /* power of two */
 /* One present's dumping longer than this stops the dump: the game's present
-   waits for the service thread and gives up after 20 s (a frame whose
+   waits for the service thread and gives up after NVN_RPC_MS (a frame whose
    buffers are CPU-uncached can take longer). */
 #define DD_PRESENT_TICKS (8ull * 19200 * 1000)
 
@@ -11487,7 +11487,7 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
     }
     if (armGetSystemTick() - g_dd.t0 > DD_PRESENT_TICKS) {
         O2N_ERR("NVN draw dump: present %lu took over %llu s of dumping; the dump stops here "
-                "without its texture read-back (the game's present gives up after 20 s)",
+                "without its texture read-back (the game's present gives up after 90 s)",
                 (unsigned long)g_presents_seen,
                 DD_PRESENT_TICKS / (19200ull * 1000));
         g_dd.ntex = 0;
