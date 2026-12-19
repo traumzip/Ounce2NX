@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "nvn_priv.h"
+#include "o2n/fg.h"
 #include "o2n/rpace.h"
 #include "o2n/arena.h"
 #include "o2n/boot.h"
@@ -11173,7 +11174,7 @@ static bool prog_has(const NvnReplayState *rs, uint64_t k)
    memory, or no lifo has a newest entry that stayed the same while it was
    read (its sampling number read before and after; libnx HidSharedMemory
    layout). */
-static int dd_sticks_in(void)
+static int hid_held(uint64_t mask)
 {
     uint64_t a = __atomic_load_n(&g_o2n_hid_shmem, __ATOMIC_ACQUIRE);
     if (!a) {
@@ -11181,7 +11182,7 @@ static int dd_sticks_in(void)
     }
     _Static_assert(sizeof(HidSharedMemory) == O2N_HID_SHMEM_SIZE, "HID shared memory size");
     const HidSharedMemory *m = (const HidSharedMemory *)(uintptr_t)a;
-    const uint64_t both = HidNpadButton_StickL | HidNpadButton_StickR;
+    const uint64_t both = mask;
     int got = -1;
     for (uint32_t p = 0; p <= 8; p++) {
         const HidNpadInternalState *s = &m->npad.entries[p].internal_state;
@@ -11215,6 +11216,11 @@ static int dd_sticks_in(void)
         }
     }
     return got;
+}
+
+static int dd_sticks_in(void)
+{
+    return hid_held(HidNpadButton_StickL | HidNpadButton_StickR);
 }
 
 static void dd_present_step(uint64_t n);
@@ -16808,6 +16814,10 @@ static uint32_t win_init(uint32_t slot)
        back to it when the system refuses that number. */
     uint32_t game_n = w->ntex < 2 ? 2 : w->ntex > 3 ? 3 : (uint32_t)w->ntex;
     w->nimg = g_sc_images ? g_sc_images : game_n;
+    /* Frame generation presents two images per frame: three while it is on. */
+    if (g_o2n_gfx.frame_gen) {
+        w->nimg = 3;
+    }
     uint32_t room = w->nimg > game_n ? w->nimg : game_n;
     DkMemBlockMaker mm;
     dkMemBlockMakerDefaults(&mm, g_nvn.dev,
@@ -17581,12 +17591,12 @@ static void ovl_fini(void)
    present; the game queue's own state is not touched. False: nothing done,
    the caller blits. */
 static bool present_upscale(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
-                            const DkImageRect *sr, int img)
+                            const DkImageRect *sr, const DkImage *target)
 {
     uint32_t mode = g_o2n_gfx.upscale;
     O2nUpRect src = {sr->x, sr->y, sr->width, sr->height};
     O2nUpRect dst = {0, 0, w->width, w->height};
-    if (!mode || img < 0 || (uint32_t)img >= w->nimg || !o2n_up_wants(mode, src, dst, t->format)) {
+    if (!mode || !o2n_up_wants(mode, src, dst, t->format)) {
         return false;
     }
     static DkFence before, done;
@@ -17601,7 +17611,7 @@ static bool present_upscale(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
         o2n_up_failed();
     } else {
         ok = o2n_up_present(mode, &before, &t->img, t->format, t->width, t->height, src,
-                            &w->images[img], w->img_w, w->img_h, dst, &done);
+                            target, w->img_w, w->img_h, dst, &done);
         GUARD_END(&g);
     }
     ring_begin(q);
@@ -17609,6 +17619,227 @@ static bool present_upscale(NvnQueueHost *q, NvnWinHost *w, const NvnTexHost *t,
         dkCmdBufWaitFence(q->cb, &done);
     }
     return ok;
+}
+
+/* --- frame generation (o2n/fg.h, nvn_fg.cpp) ------------------------------------------
+ *
+ * The frame_gen setting (o2n/config.h) picks the mode: 30 (30 real frames shown as 60), 25 (25 as
+ * 50) or 20 (20 as 40); off leaves every present as it was. ZL + ZR + left stick pressed shows or
+ * hides a frame counter (shown and real frames a second, one to three marks for the mode). The
+ * picture is drawn into an image of our own, frame generation fills a second one from it and the
+ * frame before, and both are copied into swapchain images and presented, the generated one
+ * first. The swap interval does the pacing. */
+void o2n_fg_log(const char *line)
+{
+    O2N_INFO("NVN: lsfg: %s", line);
+}
+
+static struct {
+    int mode;
+    bool started, held, was_on, off, counter;
+    uint64_t last, report, real, shown;
+    double period_ms;
+    /* The on-screen counter's last second, and the service thread's time here. */
+    uint64_t sec_start, sec_real, sec_shown, ticks;
+    int fps_real, fps_shown;
+    uint32_t acc; /* mode 25: refreshes not yet given out, in fifths */
+} g_fg;
+
+static void fg_mode_poll(void)
+{
+    if (!g_fg.started) {
+        g_fg.started = true;
+        g_fg.mode = (int)g_o2n_gfx.frame_gen;
+        O2N_INFO("NVN: lsfg: mode %d (ZL + ZR + left stick shows the frame counter)", g_fg.mode);
+    }
+    const uint64_t combo = HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_StickL;
+    bool down = hid_held(combo) == 1;
+    if (down && !g_fg.held) {
+        g_fg.counter = !g_fg.counter;
+    }
+    g_fg.held = down;
+}
+
+/* Waits for a swapchain image as present_frame does, then copies src into it and presents it. */
+static void fg_show(NvnQueueHost *q, NvnWinHost *w, const DkImage *src, int interval)
+{
+    uint64_t t0 = armGetSystemTick();
+    for (uint32_t i = 0; i < 200 && !o2n_gfx_image_wait(500000); i++) {
+        (void)o2n_nvn_serve_early();
+    }
+    int img = dkQueueAcquireImage(q->q, w->sc);
+    queue_sent(q->q);
+    const uint64_t waited = armGetSystemTick() - t0;
+    g_acquire_ticks += waited;
+    ring_begin(q);
+    DkImageView sv, dv;
+    dkImageViewDefaults(&sv, src);
+    dkImageViewDefaults(&dv, &w->images[img]);
+    DkImageRect r = {0, 0, 0, w->width, w->height, 1};
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    tc_flush(q->cb, &q->rs);
+    dkCmdBufBlitImage(q->cb, &sv, &r, &dv, &r, 0, 0);
+    ring_submit(q);
+    dkSwapchainSetSwapInterval(w->sc, (uint32_t)interval);
+    t0 = armGetSystemTick();
+    dkQueuePresentImage(q->q, w->sc, img);
+    queue_sent(q->q);
+    g_qpresent_ticks += armGetSystemTick() - t0;
+}
+
+/* The present with frame generation; false: nothing done, the caller presents as ever. */
+static bool fg_present(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint32_t hold,
+                       uint32_t *tslot_out, bool *copied)
+{
+    if (!g_o2n_gfx.frame_gen) {
+        return false; /* off: the present as it ever was */
+    }
+    fg_mode_poll();
+    uint32_t tslot = idx < NVN_WINDOW_TEXTURES ? w->tex[idx] : 0;
+    NvnTexHost *t = nvn_tex_host(tslot);
+    const DkImage *real = NULL, *made = NULL;
+    bool on = g_fg.mode && !g_fg.off && w->nimg >= 3 && t && t->ok;
+    if (on) {
+        NvnGuard g;
+        if (GUARD_TRY(&g)) {
+            guard_log("frame generation's images");
+            g_fg.off = true;
+            on = false;
+        } else {
+            output_follow(w, false);
+            on = o2n_fg_images(g_nvn.dev, w->img_w, w->img_h, &real, &made);
+            GUARD_END(&g);
+        }
+    }
+    if (!on) {
+        if (g_fg.was_on) {
+            g_fg.was_on = false;
+            w->sc_interval = 0; /* set again by the plain present */
+            o2n_fg_reset();
+        }
+        return false;
+    }
+    g_fg.was_on = true;
+    const uint64_t now = armGetSystemTick();
+    const double ms = g_fg.last ? (double)armTicksToNs(now - g_fg.last) / 1e6 : 33.3;
+    g_fg.last = now;
+    if (ms > 250.0) {
+        o2n_fg_reset();
+    } else {
+        g_fg.period_ms = g_fg.period_ms > 0 ? g_fg.period_ms * 0.85 + ms * 0.15 : ms;
+    }
+    int want = w->shown_interval > 0 ? w->shown_interval : 1;
+    if (hold > (uint32_t)want && hold < 2u * O2N_PGATE_KMAX) {
+        want = (int)hold;
+    }
+
+    ring_begin(q);
+    DkImageView sv, dv;
+    dkImageViewDefaults(&sv, &t->img);
+    sv.format = nvn_window_raw_format(t->format);
+    dkImageViewDefaults(&dv, real);
+    const int32_t *crop = w->shown_crop;
+    uint32_t sw = crop[2] > 0 ? (uint32_t)crop[2] : 0;
+    uint32_t sh = crop[3] > 0 ? (uint32_t)crop[3] : 0;
+    if (!sw || !sh) {
+        sw = t->width;
+        sh = t->height;
+    }
+    DkImageRect sr = {(uint32_t)(crop[0] > 0 ? crop[0] : 0),
+                      (uint32_t)(crop[1] > 0 ? crop[1] : 0), 0, sw, sh, 1};
+    DkImageRect dr = {0, 0, 0, w->width, w->height, 1};
+    mk_present(q, 1);
+    if (!present_upscale(q, w, t, &sr, real)) {
+        tc_flush(q->cb, &q->rs);
+        dkCmdBufBlitImage(q->cb, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+    }
+    mk_present(q, 2);
+    ovl_record(q, &dv, w, 0);
+    static DkFence before, done;
+    tc_flush(q->cb, &q->rs);
+    dkCmdBufSignalFence(q->cb, &before, true);
+    mk_present(q, 3);
+    ring_submit(q);
+
+    int r = -1;
+    NvnGuard g;
+    if (GUARD_TRY(&g)) {
+        guard_log("frame generation");
+        O2N_ERR("NVN: lsfg: off after that error");
+        o2n_fg_failed();
+        r = -1;
+    } else {
+        r = o2n_fg_run(g_nvn.dev, w->width, w->height,
+                       !g_fg.counter ? 0 : g_fg.mode == 30 ? 1 : g_fg.mode == 25 ? 2 : 3, g_fg.fps_shown,
+                       g_fg.fps_real, &before, &done);
+        GUARD_END(&g);
+    }
+    if (r >= 0) {
+        ring_begin(q);
+        dkCmdBufWaitFence(q->cb, &done);
+        ring_submit(q);
+    } else {
+        g_fg.off = true;
+    }
+
+    if (r == 1) {
+        /* The game's frame is on screen for total refreshes at least: that caps its rate. */
+        int total = g_fg.mode == 20 ? 3 : 2;
+        if (g_fg.mode == 25) {
+            /* 12 refreshes over 5 frames: 2, 2, 3, 2, 3. */
+            g_fg.acc += 12;
+            total = (int)(g_fg.acc / 5);
+            g_fg.acc %= 5;
+        }
+        if (want > total) {
+            total = want;
+        }
+        int first = g_fg.period_ms >= (g_fg.mode == 20 ? 45.0 : 58.0) ? 2 : 1;
+        int second = total - first > 0 ? total - first : 1;
+        fg_show(q, w, made, first);
+        fg_show(q, w, real, second);
+        g_fg.shown += 2;
+    } else {
+        fg_show(q, w, real, want);
+        g_fg.shown++;
+    }
+    w->sc_interval = 0;
+    g_fg.real++;
+    const uint64_t end = armGetSystemTick();
+    g_fg.ticks += end - now;
+    g_fg.sec_real++;
+    g_fg.sec_shown += r == 1 ? 2 : 1;
+    if (!g_fg.sec_start) {
+        g_fg.sec_start = now;
+        g_fg.sec_real = g_fg.sec_shown = 0;
+    }
+    const uint64_t sec_ns = armTicksToNs(now - g_fg.sec_start);
+    if (sec_ns >= 1000000000ull) {
+        g_fg.fps_real = (int)((g_fg.sec_real * 1000000000ull + sec_ns / 2) / sec_ns);
+        g_fg.fps_shown = (int)((g_fg.sec_shown * 1000000000ull + sec_ns / 2) / sec_ns);
+        g_fg.sec_start = now;
+        g_fg.sec_real = g_fg.sec_shown = 0;
+    }
+    if (!g_fg.report) {
+        g_fg.report = now;
+        g_fg.real = g_fg.shown = g_fg.ticks = 0;
+    }
+    const uint64_t ns = armTicksToNs(now - g_fg.report);
+    if (ns >= 5000000000ull && g_fg.real) {
+        const uint64_t real10 = g_fg.real * 10000000000ull / ns;
+        const uint64_t shown10 = g_fg.shown * 10000000000ull / ns;
+        const uint64_t us = armTicksToNs(g_fg.ticks) / 1000u / g_fg.real;
+        O2N_INFO("NVN: lsfg: mode %d, %lu.%lu real fps, %lu.%lu shown, generation %u us of GPU "
+                 "time, present %lu us of the service thread",
+                 g_fg.mode, (unsigned long)(real10 / 10), (unsigned long)(real10 % 10),
+                 (unsigned long)(shown10 / 10), (unsigned long)(shown10 % 10), o2n_fg_gpu_us(),
+                 (unsigned long)us);
+        g_fg.real = g_fg.shown = g_fg.ticks = 0;
+        g_fg.report = now;
+    }
+    *tslot_out = tslot;
+    *copied = true;
+    return true;
 }
 
 /* Presents by the present interval they set (1, 2, 3, 4 or more) and the
@@ -17628,6 +17859,9 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
        1 while its skip mode leaves frames out would otherwise show each
        frame as soon as it is done and run k steps in fewer refreshes, too
        fast. */
+    if (!stall_ms && fg_present(q, w, idx, hold, tslot_out, copied)) {
+        return;
+    }
     int32_t want = w->shown_interval > 0 ? w->shown_interval : 1;
     if (hold > (uint32_t)want && hold < 2u * O2N_PGATE_KMAX) {
         want = (int32_t)hold;
@@ -17691,7 +17925,7 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
            rasterizing (deko3d's OriginLowerLeft), so memory is already top
            down for scanout. */
         mk_present(q, 1);
-        if (!present_upscale(q, w, t, &sr, img)) {
+        if (img < 0 || (uint32_t)img >= w->nimg || !present_upscale(q, w, t, &sr, &w->images[img])) {
             uint32_t flags = DkBlitFlag_FilterLinear;
             tc_flush(q->cb, &q->rs);
             dkCmdBufBlitImage(q->cb, &sv, &sr, &dv, &dr, flags, 0);

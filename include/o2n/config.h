@@ -39,6 +39,11 @@
 
 #define O2N_SD_ROOT "sdmc:/switch/ounce2nx"
 #define O2N_GAMES_DIR O2N_SD_ROOT "/games"
+/* Frame generation: the player's own Lossless.dll goes in O2N_LSFG_DIR,
+   and the settings app makes the shaders from it in O2N_LSFG_CACHE_DIR
+   (Performance/ in it), one set for every game (src/settings/lsfg). */
+#define O2N_LSFG_DIR O2N_SD_ROOT "/lsfg"
+#define O2N_LSFG_CACHE_DIR O2N_LSFG_DIR "/cache"
 /* Shared logs: a title that did not find its folder, and titles built
    before each game had its own (O2N_GAME_LOG_DIR). */
 #define O2N_LOG_DIR O2N_SD_ROOT "/logs"
@@ -177,6 +182,11 @@ typedef struct {
     /* Both sticks pressed in at once start a draw dump of 2 frames (nvn_dk.c,
        "on sticks frames N"; once per start). Off unless turned on. */
     bool draw_dump_sticks;
+    /* Frame generation (LSFG, o2n/fg.h): 0 off, or the real frames a second
+       it holds, 30, 25 or 20, each shown with a generated one between. While
+       on it is the frame rate limit (fps_limit is not read). Off unless set;
+       needs the shader cache under O2N_LSFG_CACHE_DIR. */
+    uint32_t frame_gen;
     /* The player's choice for the game's option sets (O2nGameInfo option),
        by name: "option = <name> on|off" lines. An option without a line
        here takes its default from game.ini. */

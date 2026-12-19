@@ -81,7 +81,7 @@ export VPATH        := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 export DEPSDIR      := $(CURDIR)/$(BUILD)
 
 CFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-CPPFILES    := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+CPPFILES    := $(filter-out nvn_fg.cpp,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp))))
 SFILES      := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES    := $(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
 GLSLFILES   := $(foreach dir,$(SHADERS),$(notdir $(wildcard $(dir)/*.glsl)))
@@ -91,7 +91,7 @@ BINFILES    += $(GLSLFILES:.glsl=.dksh)
 BINFILES    += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(filter up%_fsh.glsl,$(GLSLFILES)))
 
 ifeq ($(strip $(CPPFILES)),)
-    export LD := $(CC)
+    export LD := $(CXX)
 else
     export LD := $(CXX)
 endif
@@ -240,6 +240,26 @@ o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
 OFILES      += o2n_dk_fence.o
 $(OUTPUT).elf: o2n_dk_fence.o
 -include o2n_dk_fence.d
+endif
+
+# Frame generation: third_party/lsfg-deko3d (GPL-3.0-or-later) and src/runtime/nvn_fg.cpp.
+ifeq ($(FRONT),game)
+FG_DIR      := $(TOPDIR)/../third_party/lsfg-deko3d
+FG_CXXFLAGS := -g -O2 $(ARCH) -ffunction-sections -fdata-sections -std=gnu++20 -fno-rtti \
+               -fno-exceptions -D__SWITCH__ -D_GNU_SOURCE -I$(FG_DIR)/include $(INCLUDE)
+# prepare.cpp and translate.cpp make the shaders: the settings app's part
+# (src/settings/lsfg), not the runtime's.
+FG_OBJ      := $(patsubst %.cpp,fg_%.o,$(filter-out prepare.cpp translate.cpp,\
+                 $(notdir $(wildcard $(FG_DIR)/src/*.cpp))))
+fg_%.o: $(FG_DIR)/src/%.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(FG_CXXFLAGS) -MMD -MP -c $< -o $@
+nvn_fg.o: $(TOPDIR)/../src/runtime/nvn_fg.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(FG_CXXFLAGS) -Wall -MMD -MP -c $< -o $@
+OFILES      += $(FG_OBJ) nvn_fg.o
+$(OUTPUT).elf: $(FG_OBJ) nvn_fg.o
+-include $(FG_OBJ:.o=.d) nvn_fg.d
 endif
 
 %.bin.o %_bin.h : %.bin

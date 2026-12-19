@@ -1,13 +1,18 @@
 // One game's tab: what it is, and its settings.ini as setting rows grouped
 // by what they change. Every change is saved at once; the game reads it at
 // its next start.
+#include <pthread.h>
+
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <vector>
 
 #include "games.hpp"
 #include "kit.hpp"
+#include "lsfg/lsfg_build.hpp"
 #include "screens.hpp"
 
 extern "C" {
@@ -171,6 +176,7 @@ class GameTab : public Page
             addUpscaleRow();
         }
         addFpsRow();
+        addFrameGenRow();
         if (sized && o2n_dynamic_rows(gi)) {
             addDynamicRow();
             addFloorRow();
@@ -332,9 +338,227 @@ class GameTab : public Page
         s.cell = cell;
         s.refresh = [this, cell, &s] {
             cell->setSelection((int)o2n_fps_choice_index(giLoaded, cfg.fps_limit), true);
-            setNote(s, o2n_fps_note(giLoaded, &cfg));
+            if (cfg.frame_gen) {
+                setNote(s, "Frame generation sets it: " + std::to_string(cfg.frame_gen) +
+                               " fps while on");
+            } else {
+                setNote(s, o2n_fps_note(giLoaded, &cfg));
+            }
         };
         addSetting(content, s);
+    }
+
+    // Frame generation (LSFG): off, or 30, 25 or 20 real frames a second, each
+    // shown with a generated one between. It needs the player's own
+    // Lossless.dll in the lsfg folder; the shaders are made from it here,
+    // once for every game (lsfg/lsfg_build.hpp), and checked each time it
+    // is turned on. Off, it changes nothing in the game.
+    void addFrameGenRow()
+    {
+        static const uint32_t modes[] = {0, 30, 25, 20};
+        settings.emplace_back();
+        Setting& s = settings.back();
+        auto index = [this] {
+            for (int i = 0; i < 4; i++) {
+                if (modes[i] == cfg.frame_gen) {
+                    return i;
+                }
+            }
+            return 0;
+        };
+        auto cell = new brls::SelectorCell();
+        // A mode is turned on once the list has closed (the dismiss
+        // callback): the list closes the top screen after its choice, so a
+        // window opened in the choice itself would be the one closed.
+        cell->init(
+            "Frame generation", {"Off", "30 to 60 fps", "25 to 50 fps", "20 to 40 fps"}, index(),
+            [this, cell, index](int i) {
+                fgPending = 0;
+                if (i == 0) {
+                    cfg.frame_gen = 0;
+                    save();
+                    return;
+                }
+                // Back to what is saved until the shaders are checked.
+                cell->setSelection(index(), true);
+                fgPending = modes[i];
+            },
+            [this](int) {
+                uint32_t mode = fgPending;
+                fgPending = 0;
+                if (mode) {
+                    turnOnFrameGen(mode);
+                }
+            });
+        s.cell = cell;
+        s.refresh = [this, cell, index, &s] {
+            cell->setSelection(index(), true);
+            bool dll = o2n::lsfgDllPresent(root());
+            // Without Lossless.dll the row cannot be chosen at all: grey and
+            // skipped by the cursor, its note says where the file goes.
+            cell->setFocusable(dll);
+            cell->title->setTextColor(dll ? color::text() : color::secondary());
+            cell->setDetailTextColor(dll ? color::accent() : color::secondary());
+            std::string group, choice;
+            if (!dll) {
+                setNote(s, "Needs Lossless.dll from your own Lossless Scaling in " +
+                               o2n::lsfgDir("/switch/ounce2nx") + " on the SD card");
+            } else if (!cfg.frame_gen) {
+                setNote(s, "Smoother picture from generated frames. Experimental");
+            } else if (cfg.frame_gen != 30 && gameRateChoice(&group, &choice)) {
+                setNote(s, "If the game runs slower, set " + group + " to " + choice);
+            } else if (cfg.frame_gen != 30) {
+                setNote(s, "The game may run slower in this mode");
+            } else {
+                setNote(s, "ZL + ZR + left stick shows the frame counter");
+            }
+        };
+        addSetting(content, s);
+    }
+
+    // The game's own frame rate choice that keeps its speed at a lower
+    // rate (a profile's "rate:game" option), as "<group>" and "<choice>".
+    bool gameRateChoice(std::string* group, std::string* choice) const
+    {
+        for (uint32_t i = 0; giLoaded && i < giLoaded->option_count; i++) {
+            if (strcmp(giLoaded->option[i].name, "rate:game") != 0) {
+                continue;
+            }
+            std::string l = giLoaded->option[i].label;
+            size_t c = l.find(": ");
+            if (c == std::string::npos) {
+                return false;
+            }
+            *group = l.substr(0, c);
+            *choice = l.substr(c + 2);
+            return true;
+        }
+        return false;
+    }
+
+    // Turns frame generation on at `mode` once its shaders are there and
+    // made from the Lossless.dll there now, making them first if not.
+    void turnOnFrameGen(uint32_t mode)
+    {
+        const std::string r = root();
+        if (!o2n::lsfgDllPresent(r)) {
+            alert("Frame generation",
+                  "Copy Lossless.dll from your own copy of Lossless Scaling (its folder in "
+                  "Steam) to " + o2n::lsfgDir("/switch/ounce2nx") + " on the SD card.");
+            return;
+        }
+        if (o2n::lsfgBuilt(r)) {
+            cfg.frame_gen = mode;
+            save();
+            return;
+        }
+        if (!o2n::lsfgCanBuild()) {
+            alert("Frame generation", "This build of the settings app cannot make its shaders.");
+            return;
+        }
+        buildFrameGen(mode);
+    }
+
+    uint32_t fgPending = 0; // the mode chosen in the list, until it has closed
+
+    struct FgBuild
+    {
+        std::string root, error;
+        std::atomic<int> done{0}, total{0};
+        std::atomic<bool> finished{false};
+        bool ok = false;
+    };
+
+    static void* fgBuildThread(void* arg)
+    {
+        auto job = *static_cast<std::shared_ptr<FgBuild>*>(arg);
+        delete static_cast<std::shared_ptr<FgBuild>*>(arg);
+        job->ok = o2n::lsfgBuild(job->root,
+                                 [&job](int d, int t) {
+                                     job->done = d;
+                                     job->total = t;
+                                 },
+                                 &job->error);
+        job->finished = true;
+        return nullptr;
+    }
+
+    void buildFrameGen(uint32_t mode)
+    {
+        auto job = std::make_shared<FgBuild>();
+        job->root = root();
+        auto box = column();
+        box->setPadding(40, 40, 40, 40);
+        box->addView(text("Building shaders from Lossless.dll", 22));
+        // The bar: a track and its fill, widened as shaders are made.
+        auto track = new brls::Box(brls::Axis::ROW);
+        track->setMarginTop(24);
+        track->setWidth(FG_BAR_W);
+        track->setHeight(12);
+        track->setCornerRadius(6);
+        track->setBackgroundColor(color::raised());
+        auto fill = new brls::Rectangle(color::accent());
+        fill->setWidth(0);
+        fill->setHeight(12);
+        fill->setCornerRadius(6);
+        track->addView(fill);
+        box->addView(track);
+        auto line = text("Starting", 18, color::secondary());
+        line->setMarginTop(10);
+        box->addView(line);
+        // The window has no buttons: the cursor goes to its content, with
+        // no highlight, or it would light a hidden button's bar.
+        box->setFocusable(true);
+        box->setHideHighlight(true);
+        auto d = new brls::Dialog(box);
+        d->setCancelable(false);
+        brls::Application::blockInputs(true);
+        d->open();
+        brls::Application::giveFocus(box);
+        // Its own thread with a large stack: the shader compiler recurses deeply.
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 4 << 20);
+        pthread_t thread;
+        auto arg = new std::shared_ptr<FgBuild>(job);
+        if (pthread_create(&thread, &attr, fgBuildThread, arg) != 0) {
+            delete arg;
+            job->error = "Could not start the build";
+            job->finished = true;
+        } else {
+            pthread_detach(thread);
+        }
+        pthread_attr_destroy(&attr);
+        fgTick(job, fill, line, d, mode);
+    }
+
+    static constexpr float FG_BAR_W = 560;
+
+    // The count every 200 ms, then the result once the build has ended.
+    void fgTick(std::shared_ptr<FgBuild> job, brls::Rectangle* fill, brls::Label* line,
+                brls::Dialog* d, uint32_t mode)
+    {
+        brls::delay(100, [this, job, fill, line, d, mode] {
+            int total = job->total.load(), done = job->done.load();
+            if (total > 0) {
+                fill->setWidth(FG_BAR_W * (float)done / (float)total);
+                line->setText(std::to_string(done) + " of " + std::to_string(total) + " shaders");
+            }
+            if (!job->finished) {
+                fgTick(job, fill, line, d, mode);
+                return;
+            }
+            brls::Application::unblockInputs();
+            d->close([this, job, mode] {
+                if (job->ok) {
+                    cfg.frame_gen = mode;
+                    save();
+                    toast("Frame generation is on");
+                } else {
+                    alert("Frame generation", job->error);
+                }
+            });
+        });
     }
 
     // A selector of the Graphics rows: its choices, the current one, what a

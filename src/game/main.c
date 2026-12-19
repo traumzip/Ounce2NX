@@ -123,6 +123,11 @@ int main(int argc, char **argv)
     O2nConfig cfg;
     o2n_config_load(&cfg, path);
     o2n_config_game_defaults(&cfg, &gi);
+    if (cfg.frame_gen) {
+        /* Frame generation holds its real frame rate through the limit's own
+           paths (the limit's sleep, the present gate, a profile's interval). */
+        cfg.fps_limit = cfg.frame_gen;
+    }
     o2n_log_set_level(cfg.log_level);
 
     char err[256];

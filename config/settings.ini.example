@@ -38,6 +38,11 @@ dynamic_floor = 640x360
 # off: the game's own frame rate; 20 to 60: at most that many frames a second.
 # Also the frame rate dynamic resolution aims for; with off, it stays off.
 fps_limit = 30
+# off: no frame generation. 30, 25 or 20: that many real frames a second,
+# each shown with a generated one between; while on it is the frame rate
+# limit (fps_limit is not read). Needs lsfg/Lossless.dll from your own copy
+# of Lossless Scaling (docs/usage.md, Frame generation).
+# frame_gen = off
 # handheld | docked | auto: the mode the game is told. handheld: also in a
 # docked console, which scales the picture to the TV; auto: the console's own.
 console_mode = handheld
