@@ -449,6 +449,9 @@ void o2n_nvn_channel_brief(char *out, size_t n);
 /* texture_size (o2n/config.h O2nConfig): the longest texture side drawn, 0
    for full detail. Boot, before the game runs. */
 void o2n_nvn_set_texture_size(uint32_t size);
+/* texture_own_blocks (o2n/config.h): with texture_size, a texture in a pool
+   of lazy memory the CPU fills gets a deko3d block of its own. Boot. */
+void o2n_nvn_set_texture_own_blocks(bool on);
 /* gpu_max_anisotropy (o2n/config.h): 0 for the game's own. Boot. */
 void o2n_nvn_set_max_anisotropy(uint32_t max);
 

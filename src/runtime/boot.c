@@ -1623,6 +1623,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: texture_size must be full, 2048, 1024, 512, 256 or 128",
              O2N_GAME_INFO_NAME, gi->texture_size_bad_line);
     }
+    if (gi->texture_own_blocks_bad_line) {
+        FAIL("%s line %u: texture_own_blocks must be off or on", O2N_GAME_INFO_NAME,
+             gi->texture_own_blocks_bad_line);
+    }
     if (gi->render_bad_line) {
         FAIL("%s line %u: render must be <width>x<height>, each 16 to 4096", O2N_GAME_INFO_NAME,
              gi->render_bad_line);
@@ -2799,6 +2803,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("settings: textures with mip levels are drawn at most %u pixels on a side "
                  "(texture_size); the memory of their larger levels is given back",
                  cfg->texture_size);
+    }
+    o2n_nvn_set_texture_own_blocks(gi->texture_own_blocks);
+    if (gi->texture_own_blocks) {
+        O2N_INFO("%s: textures in pools of lazy memory the CPU fills get GPU blocks of their "
+                 "own (texture_own_blocks)%s",
+                 O2N_GAME_INFO_NAME,
+                 cfg->texture_size ? "" : "; texture_size is full, so it does nothing");
     }
     if (aniso) {
         O2N_INFO("%s: samplers get at most %ux anisotropic filtering (gpu_max_anisotropy%s%s)",

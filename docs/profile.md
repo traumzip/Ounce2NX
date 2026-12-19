@@ -165,6 +165,28 @@ old behaviour:
 caller_priority = current
 ```
 
+## Texture blocks of their own
+
+With `texture_size`, the levels of a texture above that size are never
+drawn, and the runtime gives their memory back. But the GPU sees a pool of
+lazy memory through 2 MiB windows, and the console keeps every page a
+window maps, so the left-out levels inside a window stay. This line gives
+each texture in such a pool (lazy memory the CPU fills, so the game's own
+texture data) a GPU block of its own, over its 64 KiB pages only, so
+their memory can go:
+
+```
+texture_own_blocks = on
+```
+
+It does nothing without `texture_size`. Each block costs some of the GPU
+driver's memory and a little time to make, and a game with many textures
+gets many of them, so use it only when a game runs short of memory with
+`texture_size` set, and watch the log's "texture blocks of their own"
+count. Render targets and other pools the CPU cannot touch always keep
+their windows: one block per texture there froze the console. Without the
+line, or with `off`, textures share the windows, as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

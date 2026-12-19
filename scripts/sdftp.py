@@ -1189,6 +1189,18 @@ def read_texture_size(path):
     return v
 
 
+def read_texture_own_blocks(path):
+    """The profile's 'texture_own_blocks = off|on' value, or None."""
+    lines = read_key_lines(path, "texture_own_blocks")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on"):
+        die("%s: texture_own_blocks must be off or on" % at)
+    return v
+
+
 def read_language(path):
     """The profile's 'language = ...' value, or None."""
     lines = read_key_lines(path, "language")
@@ -2091,6 +2103,12 @@ def ini_text(profile, exefs=None):
         info += "# The Texture size setting's default (docs/profile.md).\n"
         info += "texture_size = %s\n" % tsize
         print("game.ini: texture_size = %s" % tsize)
+    town = read_texture_own_blocks(profile)
+    if town:
+        info += ("# Whether textures under texture_size get GPU blocks of their own\n"
+                 "# (docs/profile.md).\n")
+        info += "texture_own_blocks = %s\n" % town
+        print("game.ini: texture_own_blocks = %s" % town)
     for key, what in (("render", "Render resolution"), ("dynamic_floor", "Lowest resolution")):
         size = read_size_default(profile, key)
         if size:
