@@ -165,6 +165,26 @@ old behaviour:
 caller_priority = current
 ```
 
+## Used memory a game checks at boot
+
+Some games check at boot how much memory they use, and stop when it is over
+a limit of their own. With lazy memory the used memory they are told of
+also holds the runtime's own (its code, tables and heap), which the game
+has no idea of. Zelda: Ocarina of Time stops (svcBreak in its
+SDK) once the used memory it is told of passes about 250 MiB. With this line
+the runtime measures its own use before the game loads and leaves it out of
+both the used and the total memory the game is told of, so the game sees
+only its own use, as on a Switch 2, and the free memory it sees, which games
+size their heaps from, stays the same:
+
+```
+memory_hide_runtime = on
+```
+
+The boot log then says how much was left out. Without the line, or with
+`off`, the game is told the process's totals, as before. It does nothing
+with `memory = real`.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

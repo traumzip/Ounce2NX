@@ -2150,6 +2150,11 @@ def ini_text(profile, exefs=None):
         if v:
             info += "# A diagnostic (docs/profile.md).\n%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))
+    hr = read_choice(profile, "memory_hide_runtime", ("off", "on"))
+    if hr:
+        info += ("# Whether the runtime's own memory is left out of what the game is told\n"
+                 "# (docs/profile.md).\nmemory_hide_runtime = %s\n" % hr)
+        print("game.ini: memory_hide_runtime = %s" % hr)
     fc = read_choice(profile, "fourth_core", ("off", "on", "service"))
     if fc in ("on", "service"):
         info += ("# What of the game's process runs on the console's core 3\n"
