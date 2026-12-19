@@ -2145,6 +2145,16 @@ def ini_text(profile, exefs=None):
         info += "# A diagnostic: a GPU timestamp before each draw and dispatch (docs/profile.md).\n"
         info += "gpu_marks = %s\n" % marks
         print("game.ini: gpu_marks = %s" % marks)
+    mi = read_choice(profile, "gpu_mesh_indexed", ("off", "on"))
+    if mi:
+        info += ("# Whether mesh draws of triangles are indexed where the shader pack\n"
+                 "# allows (docs/profile.md).\ngpu_mesh_indexed = %s\n" % mi)
+        print("game.ini: gpu_mesh_indexed = %s" % mi)
+    mt = read_choice(profile, "gpu_mesh_task_args", ("off", "on"))
+    if mt:
+        info += ("# Whether task shaders write their mesh draw's arguments\n"
+                 "# (docs/profile.md).\ngpu_mesh_task_args = %s\n" % mt)
+        print("game.ini: gpu_mesh_task_args = %s" % mt)
     for key, choices in CHOICE_KEYS:
         v = read_choice(profile, key, choices)
         if v:

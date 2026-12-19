@@ -372,6 +372,14 @@ void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
    game that stops on the failed GPU work does not cut it off. */
 void o2n_nvn_fault_report_wait(uint32_t ms);
 void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n);
+/* gpu_mesh_indexed (o2n/config.h): NVN2 mesh draws of triangles go through
+   their mesh shader's indexed pass-through vertex shader where the pack has
+   one. Boot, before the first draw. */
+void o2n_nvn_set_mesh_indexed(bool on);
+/* gpu_mesh_task_args (o2n/config.h): task shaders write their mesh dispatch's
+   and draw's arguments, and no meshfix runs between the two. Boot, before
+   the first draw. */
+void o2n_nvn_set_mesh_task_args(bool on);
 /* gpu_marks: a GPU timestamp before each draw and dispatch, so a GPU fault
    report names the last one the GPU passed (a diagnostic). Boot. */
 void o2n_nvn_set_marks(bool on);
