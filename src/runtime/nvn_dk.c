@@ -59,6 +59,7 @@
 #include "o2n/fpsblock.h"
 #include "o2n/gamelog.h"
 #include "o2n/passtime.h"
+#include "o2n/queuetimes.h"
 #include "o2n/pgate.h"
 #include "o2n/clearskip.h"
 #include "o2n/diagfile.h"
@@ -11941,6 +11942,465 @@ static O2nDiagSeg g_rb_seg[1 + RB_MAX];
 static uint64_t g_rb_df_frame;
 static uint32_t g_rb_df_used;
 
+/* --- queue times (gpu_queue_times, diagnostic) ------------------------------------
+ *
+ * A pass's GPU time is not all its own: the Switch 1 GPU runs one queue at a
+ * time, so the time between two timestamps of queue 1 also holds the other
+ * queues' turns (a compute queue's work shows up as passes that took
+ * milliseconds without a draw). In the readback frames (rb_arm; they need
+ * diagnostics and gpu_readback), every queue gets a GPU timestamp at each
+ * point where its work changes: a pass, a clear, a copy, every QT_DRAWS
+ * draws, a barrier of the game's, an event or sync wait, a submit; and behind
+ * a barrier that waits for it, after each dispatch of QT_HEAVY workgroups or
+ * more and each QT_GROUP smaller ones. o2n/queuetimes.h tells the queues'
+ * turns apart; qt_log, with the readback, says what each pass and each
+ * queue's time went to. Only those frames carry the marks and their barriers
+ * (they run a little slower). Made at the first one, from the heap: about
+ * 170 KiB, and 64 KiB of GPU memory. Service thread. */
+#define QT_HEAVY 16u
+#define QT_GROUP 12u
+#define QT_DRAWS 8u
+/* A stretch of queue 1 with no mark of another queue in it counts as that
+   queue's turn only from this length on: about one time slice of the GPU.
+   Full screen passes of 0.4 to 2 ms are queue 1's own. */
+#define QT_TURN_US 2000u
+#define QT_LINES 40u
+static const char *const k_qt_kind[O2N_QT_KINDS] = {
+    "between submits", "held at waits", "readback (diagnostic)", "finishing at the pass's end",
+    "copies", "clears", "draws", "dispatches", "finishing at barriers",
+    "finishing before a wait"};
+typedef struct {
+    uint64_t value, ts; /* a deko3d counter report: the counter, then the GPU timestamp */
+} QtMark;
+typedef struct {
+    O2nQtLabel cs;  /* the dispatches since the last mark (n of them) */
+    uint32_t draws; /* the draws since the last mark */
+    bool heavy;     /* the dispatch being recorded stands alone */
+    bool work;      /* anything since the last barrier's mark */
+} QtOpen;
+static bool g_qt_on;
+static O2nQt *g_qt;
+static volatile QtMark *g_qt_cpu;
+static DkGpuAddr g_qt_gpu;
+static uint8_t g_qt_state; /* 0 not made yet, 1 ready, 2 failed */
+static QtOpen g_qt_open[O2N_QT_QUEUES];
+static uint64_t g_qt_frame;
+
+void o2n_nvn_set_queue_times(bool on)
+{
+    g_qt_on = on;
+}
+
+static uint64_t cs_key(const NvnReplayState *rs);
+
+/* GPU timestamp ticks to microseconds: the Switch 1 GPU timer counts 614.4
+   ticks a microsecond. */
+static uint64_t qt_us(uint64_t ticks)
+{
+    return ticks * 5u / 3072u;
+}
+
+/* At the start of a readback frame (rb_arm). */
+static void qt_arm(uint64_t frame)
+{
+    if (!g_qt_on || g_qt_state == 2) {
+        return;
+    }
+    if (!g_qt_state) {
+        g_qt_state = 2;
+        g_qt = calloc(1, sizeof(*g_qt));
+        DkMemBlock mb = NULL;
+        if (g_qt) {
+            DkMemBlockMaker mm;
+            dkMemBlockMakerDefaults(
+                &mm, g_nvn.dev, O2N_ALIGN_UP(O2N_QT_MARKS * sizeof(QtMark), DK_MEMBLOCK_ALIGNMENT));
+            mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+            mb = memblock_create(&mm);
+        }
+        if (!mb) {
+            free(g_qt);
+            g_qt = NULL;
+            O2N_ERR("NVN queue times: no memory for the marks; off");
+            return;
+        }
+        g_qt_cpu = dkMemBlockGetCpuAddr(mb);
+        g_qt_gpu = dkMemBlockGetGpuAddr(mb);
+        g_qt_state = 1;
+        O2N_INFO("NVN queue times: the readback frames get GPU timestamps on every queue "
+                 "(gpu_queue_times)");
+    }
+    g_qt->n = g_qt->lost = 0;
+    g_qt_frame = frame;
+    memset(g_qt_open, 0, sizeof(g_qt_open));
+}
+
+static bool qt_live(uint32_t qi)
+{
+    return g_rb_state == 1 && g_qt_state == 1 && qi < O2N_QT_QUEUES && g_nvn.queues[qi].cb;
+}
+
+/* A mark on queue qi, behind a barrier that waits for its work when wait. */
+static void qt_put(uint32_t qi, O2nQtLabel l, bool wait)
+{
+    DkCmdBuf cb = g_nvn.queues[qi].cb;
+    if (wait) {
+        dkCmdBufBarrier(cb, DkBarrier_Primitives, 0);
+    }
+    if (g_qt->n >= O2N_QT_MARKS) {
+        g_qt->lost++;
+        return;
+    }
+    const uint32_t m = g_qt->n++;
+    l.q = (uint8_t)qi;
+    g_qt->l[m] = l;
+    g_qt_cpu[m].value = g_qt_cpu[m].ts = 0;
+    dkCmdBufReportCounter(cb, DkCounter_Timestamp, g_qt_gpu + (DkGpuAddr)m * sizeof(QtMark));
+}
+
+/* The draws and dispatches since the last mark end here. */
+static void qt_close(uint32_t qi)
+{
+    QtOpen *o = &g_qt_open[qi];
+    if (o->draws) {
+        qt_put(qi, (O2nQtLabel){.kind = O2N_QT_DRAW, .n = (uint16_t)o->draws}, false);
+        o->draws = 0;
+    }
+    if (o->cs.n) {
+        qt_put(qi, o->cs, true);
+        memset(&o->cs, 0, sizeof(o->cs));
+        o->work = false;
+    }
+    o->heavy = false;
+}
+
+/* One mark of kind where the caller stands in queue q's list. */
+static void qt_note(const NvnQueueHost *q, uint32_t kind, uint32_t pass)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qt_live(qi)) {
+        qt_put(qi, (O2nQtLabel){.kind = (uint8_t)kind, .n = 1, .pass = pass}, false);
+    }
+}
+
+/* The end of pass number pass on queue qi (pass_flush, before its readback):
+   behind a full barrier, so the time up to the mark is the pass's work
+   finishing. */
+static void qt_pass_end(uint32_t qi, uint32_t pass)
+{
+    if (qt_live(qi)) {
+        dkCmdBufBarrier(g_nvn.queues[qi].cb, DkBarrier_Full, 0);
+        qt_put(qi, (O2nQtLabel){.kind = O2N_QT_PASS_END, .n = 1, .pass = pass}, false);
+    }
+}
+
+static void qt_submit(const NvnQueueHost *q, bool start)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qt_live(qi)) {
+        if (!start) {
+            qt_close(qi);
+        }
+        qt_put(qi, (O2nQtLabel){.kind = start ? O2N_QT_SUBMIT : O2N_QT_REST, .n = 1}, !start);
+    }
+}
+
+/* Before a record of a readback frame (qt_rec). */
+static void qt_before(const NvnQueueHost *q, uint32_t op, const void *pl)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (!qt_live(qi)) {
+        return;
+    }
+    QtOpen *o = &g_qt_open[qi];
+    switch (op) {
+    case OP_DISPATCH:
+    case OP_DISPATCH_INDIRECT: {
+        const uint32_t *w = op == OP_DISPATCH ? ((const RecWords *)pl)->words : NULL;
+        const uint64_t groups = w ? (uint64_t)w[0] * w[1] * w[2] : QT_HEAVY;
+        if (!groups) {
+            break;
+        }
+        const bool heavy = groups >= QT_HEAVY;
+        if (o->draws || (o->cs.n && (heavy || o->cs.n >= QT_GROUP))) {
+            qt_close(qi);
+        }
+        if (!o->cs.n++) {
+            o->cs.kind = O2N_QT_COMPUTE;
+            o->cs.key = cs_key(&q->rs);
+            for (uint32_t i = 0; w && i < 3; i++) {
+                o->cs.g[i] = (uint16_t)w[i];
+            }
+        }
+        o->heavy = heavy;
+        break;
+    }
+    case OP_DRAW:
+    case OP_DRAW_IDX:
+    case OP_DRAW_INDIRECT:
+    case OP_DRAW_IDX_INDIRECT:
+    case OP_MULTI_DRAW_COUNT:
+        if (o->cs.n) {
+            qt_close(qi);
+        }
+        break;
+    case OP_EVENT:
+    case OP_WAIT:
+        qt_close(qi);
+        if (op == OP_WAIT || ((const RecEvent *)pl)->wait) {
+            qt_put(qi, (O2nQtLabel){.kind = O2N_QT_REST, .n = 1}, true);
+        }
+        break;
+    case OP_FENCE:
+    case OP_BARRIER:
+    case OP_RENDER_TARGETS:
+    case OP_CLEAR_COLOR:
+    case OP_CLEAR_DS:
+    case OP_CLEAR_TEX:
+    case OP_CLEAR_BUF:
+    case OP_COPY_BUF:
+    case OP_COPY_B2T:
+    case OP_COPY_T2B:
+    case OP_COPY_T2T:
+    case OP_RESOLVE:
+        qt_close(qi);
+        break;
+    default:
+        break;
+    }
+}
+
+/* After a record of a readback frame (qt_rec). */
+static void qt_after(const NvnQueueHost *q, uint32_t op, const void *pl)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (!qt_live(qi)) {
+        return;
+    }
+    QtOpen *o = &g_qt_open[qi];
+    switch (op) {
+    case OP_DISPATCH:
+    case OP_DISPATCH_INDIRECT:
+        o->work = true;
+        if (o->heavy) {
+            qt_close(qi);
+        }
+        break;
+    case OP_DRAW:
+    case OP_DRAW_IDX:
+    case OP_DRAW_INDIRECT:
+    case OP_DRAW_IDX_INDIRECT:
+    case OP_MULTI_DRAW_COUNT:
+        o->work = true;
+        if (++o->draws >= QT_DRAWS) {
+            qt_close(qi);
+        }
+        break;
+    case OP_CLEAR_COLOR:
+    case OP_CLEAR_DS:
+    case OP_CLEAR_TEX:
+    case OP_CLEAR_BUF:
+        o->work = true;
+        qt_put(qi, (O2nQtLabel){.kind = O2N_QT_CLEAR, .n = 1}, false);
+        break;
+    case OP_COPY_BUF:
+    case OP_COPY_B2T:
+    case OP_COPY_T2B:
+    case OP_COPY_T2T:
+    case OP_RESOLVE:
+        o->work = true;
+        qt_put(qi, (O2nQtLabel){.kind = O2N_QT_COPY, .n = 1}, false);
+        break;
+    case OP_BARRIER:
+        if (o->work) {
+            o->work = false;
+            qt_put(qi, (O2nQtLabel){.kind = O2N_QT_BARRIER, .n = 1}, false);
+        }
+        break;
+    case OP_EVENT:
+    case OP_WAIT: {
+        const RecEvent *r = op == OP_EVENT ? pl : NULL;
+        if (!r || r->wait) {
+            qt_put(qi,
+                   (O2nQtLabel){.kind = O2N_QT_HELD, .n = 1, .key = r ? r->gpu : 0,
+                                .pass = g_pass_count},
+                   false);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* Around every record while queue times are on and the passes are summed
+   (replay_rec_qt): before (after false) or after it. Not inlined: the walk
+   only pays for the test. */
+static __attribute__((noinline)) void qt_rec(void *ctx, uint32_t op, const void *pl, bool after)
+{
+    if (op == OP_DEFER) { /* a deferred bind counts as the record inside */
+        const RecDefer *d = pl;
+        op = d->op;
+        pl = d + 1;
+    }
+    if (after) {
+        qt_after(ctx, op, pl);
+    } else {
+        qt_before(ctx, op, pl);
+    }
+}
+
+/* Ticks as milliseconds, "12.34". */
+static const char *qt_ms(char *buf, size_t size, uint64_t ticks)
+{
+    const uint64_t us = qt_us(ticks);
+    snprintf(buf, size, "%lu.%02lu", (unsigned long)(us / 1000u), (unsigned long)(us % 1000u / 10u));
+    return buf;
+}
+
+/* ", <name> <ms>" for each of v's n entries of 10 us or more, at buf. */
+static void qt_list(char *buf, size_t size, const uint64_t *v, const char *const *names, uint32_t n)
+{
+    size_t at = 0;
+    buf[0] = 0;
+    for (uint32_t i = 0; i < n && at < size; i++) {
+        char ms[24];
+        if (qt_us(v[i]) < 10u) {
+            continue;
+        }
+        const int w = snprintf(buf + at, size - at, "%s%s %s", at ? ", " : "", names[i],
+                               qt_ms(ms, sizeof(ms), v[i]));
+        at += w > 0 ? (size_t)w : 0;
+    }
+}
+
+/* With the readback frame's values (rb_read), once the GPU is past it. */
+static void qt_log(void)
+{
+    if (g_qt_state != 1 || !g_qt->n) {
+        return;
+    }
+    O2nQt *s = g_qt;
+    for (uint32_t m = 0; m < s->n; m++) {
+        s->t[m] = g_qt_cpu[m].ts;
+    }
+    o2n_qt_split(s, QT_TURN_US * 3072ull / 5u);
+    const uint32_t end1 = s->first[1], end = s->first[O2N_QT_QUEUES];
+    char a[24], b[24], c[24], d[24], text[640];
+    if (end1) {
+        O2N_INFO_LONG("NVN queue times: frame %lu: %u marks (%u not reached, %u did not fit), all in "
+                      "ms of GPU time; queue 1 from its first to its last mark: %s. A stretch of "
+                      "queue 1 counts as another queue's turn where that queue made a mark in it, "
+                      "or, as a guess, from %u us on while it had work",
+                      (unsigned long)g_qt_frame, s->n, s->missed, s->lost,
+                      qt_ms(a, sizeof(a), s->t[s->at[end1 - 1]] - s->t[s->at[0]]), QT_TURN_US);
+    }
+    for (uint32_t qi = 0; qi < O2N_QT_QUEUES; qi++) {
+        uint64_t kind[O2N_QT_KINDS] = {0}, own = 0, others = 0, guess = 0;
+        for (uint32_t k = s->first[qi]; k < s->first[qi + 1]; k++) {
+            const O2nQtLabel *l = &s->l[s->at[k]];
+            uint64_t t0, t1;
+            if (!o2n_qt_stretch(s, k, &t0, &t1)) {
+                continue;
+            }
+            const uint64_t v = s->own[s->at[k]];
+            kind[l->kind] += v;
+            if (o2n_qt_busy(l->kind)) {
+                own += v;
+                others += t1 - t0 - v;
+                guess += !qi && !o2n_qt_ran(s, t0, t1) ? t1 - t0 - v : 0;
+            }
+        }
+        if (s->first[qi] == s->first[qi + 1]) {
+            continue;
+        }
+        qt_list(text, sizeof(text), kind, k_qt_kind, O2N_QT_KINDS);
+        O2N_INFO_LONG("NVN queue times: queue %u: %s of its own work, %s of other queues' turns in "
+                      "between (%s of them guessed): %s",
+                      qi + 1, qt_ms(a, sizeof(a), own), qt_ms(b, sizeof(b), others),
+                      qt_ms(c, sizeof(c), guess), text);
+    }
+    /* Queue 1's passes: those without draws, and those another queue's turn
+       fell in. */
+    const uint64_t base = end ? s->t[s->at[0]] : 0;
+    uint32_t lines = 0, start = UINT32_MAX, np = 0;
+    uint64_t sum = 0, sum_others = 0;
+    for (uint32_t k = 0; k < end1; k++) {
+        const uint32_t kd = s->l[s->at[k]].kind;
+        if (kd == O2N_QT_PASS) {
+            start = k;
+        }
+        if (kd != O2N_QT_PASS_END || start == UINT32_MAX) {
+            continue;
+        }
+        uint64_t kind[O2N_QT_KINDS] = {0}, others = 0;
+        uint32_t draws = 0, dispatches = 0;
+        for (uint32_t j = start + 1; j <= k; j++) {
+            const O2nQtLabel *l = &s->l[s->at[j]];
+            uint64_t t0, t1;
+            if (!o2n_qt_stretch(s, j, &t0, &t1)) {
+                continue;
+            }
+            draws += l->kind == O2N_QT_DRAW ? l->n : 0u;
+            dispatches += l->kind == O2N_QT_COMPUTE ? l->n : 0u;
+            const uint64_t v = s->own[s->at[j]];
+            kind[l->kind] += v;
+            others += t1 - t0 - v;
+        }
+        const uint64_t t = s->t[s->at[k]] - s->t[s->at[start]];
+        const uint32_t pass = s->l[s->at[k]].pass;
+        start = UINT32_MAX;
+        if (!draws && !dispatches) {
+            np++;
+            sum += t;
+            sum_others += others;
+        }
+        if ((draws || dispatches || qt_us(t) < 150u) && qt_us(others) < 300u) {
+            continue;
+        }
+        if (lines++ >= QT_LINES) {
+            continue;
+        }
+        qt_list(text, sizeof(text), kind, k_qt_kind, O2N_QT_KINDS);
+        O2N_INFO_LONG("NVN queue times:   pass %u (%u draws, %u dispatches): %s: other queues %s; "
+                      "its own: %s",
+                      pass, draws, dispatches, qt_ms(a, sizeof(a), t), qt_ms(b, sizeof(b), others),
+                      text);
+    }
+    O2N_INFO("NVN queue times: queue 1's %u passes without draws or dispatches: %s, %s of it other "
+             "queues' turns; %u of the pass lines not shown",
+             np, qt_ms(a, sizeof(a), sum), qt_ms(b, sizeof(b), sum_others),
+             lines > QT_LINES ? lines - QT_LINES : 0);
+    /* Where each queue was held, and the other queues' dispatches. */
+    lines = 0;
+    for (uint32_t k = 0; k < end; k++) {
+        const O2nQtLabel *l = &s->l[s->at[k]];
+        uint64_t t0, t1;
+        if (l->kind != O2N_QT_HELD || !o2n_qt_stretch(s, k, &t0, &t1) || qt_us(t1 - t0) < 20u ||
+            lines++ >= QT_LINES) {
+            continue;
+        }
+        O2N_INFO("NVN queue times:   +%s queue %u held %s at %s 0x%lx, in pass %u",
+                 qt_ms(a, sizeof(a), t0 > base ? t0 - base : 0), l->q + 1u,
+                 qt_ms(b, sizeof(b), t1 - t0), l->key ? "the event" : "a sync",
+                 (unsigned long)l->key, l->pass);
+    }
+    lines = 0;
+    for (uint32_t k = end1; k < end; k++) {
+        const uint32_t m = s->at[k];
+        const O2nQtLabel *l = &s->l[m];
+        uint64_t t0, t1;
+        if (l->kind != O2N_QT_COMPUTE || !o2n_qt_stretch(s, k, &t0, &t1) ||
+            qt_us(s->own[m]) < 50u || lines++ >= QT_LINES) {
+            continue;
+        }
+        O2N_INFO("NVN queue times:   +%s queue %u %016lx %ux%ux%u%s: %s (%s from mark to mark; %u "
+                 "dispatch(es))",
+                 qt_ms(a, sizeof(a), t0 > base ? t0 - base : 0), l->q + 1u, (unsigned long)l->key,
+                 l->g[0], l->g[1], l->g[2], l->g[0] ? "" : " (indirect)",
+                 qt_ms(c, sizeof(c), s->own[m]), qt_ms(d, sizeof(d), t1 - t0), l->n);
+    }
+}
+
 static void rb_arm(uint64_t frame)
 {
     if (g_rb_state || g_rb_failed) {
@@ -11981,6 +12441,7 @@ static void rb_arm(uint64_t frame)
     g_rb_full = false;
     g_rb_frame = frame;
     g_rb_state = 1;
+    qt_arm(frame);
 }
 
 /* One target of pass number pass on queue qi: copies its grid (q->cb, at the
@@ -12231,6 +12692,7 @@ static void rb_read(uint64_t n)
                  e->h, e->fmt, e->sw, e->sh, bpp, zero, RB_SAMPLES,
                  distinct > 3 ? "over " : "", distinct > 3 ? 3 : distinct, v0, v1, v2);
     }
+    qt_log();
     rb_crops_write();
 }
 
@@ -12241,6 +12703,7 @@ static void pass_flush(uint32_t qi)
         return;
     }
     p->open = false;
+    qt_pass_end(qi, g_pass_count);
     rb_pass(qi, p, g_pass_count);
     g_pass_count++;
     if (g_pass_lines++ >= PASS_MAX_LINES) {
@@ -12310,6 +12773,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
                        0,
                        0,
                        0};
+        qt_note(q, O2N_QT_PASS, g_pass_count);
         for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
             p->color[i] = r->color[i];
         }
@@ -12323,6 +12787,7 @@ static void pass_note(const NvnQueueHost *q, uint32_t op, const void *pl)
         /* Work before the frame's first bind: a pass without targets. */
         *p = (PassSum){true, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, q->skipped_draws, {{0}}, {0}, 0,
                        {0}, 0, {0}, 0, 0, 0, 0, 0};
+        qt_note(q, O2N_QT_PASS, g_pass_count);
     }
     switch (op) {
     case OP_VIEWPORTS: {
@@ -16596,6 +17061,21 @@ static void rw_count(uint64_t ticks, uint64_t recs)
     }
 }
 
+/* replay_rec, with the queue times' marks around each record in the frames
+   that carry them (gpu_queue_times): one test a record otherwise. */
+static inline __attribute__((always_inline)) void replay_rec_qt(void *ctx, uint32_t op,
+                                                                const void *pl, uint32_t size)
+{
+    const bool qt = __builtin_expect(g_qt_on && g_pass_on, 0);
+    if (qt) {
+        qt_rec(ctx, op, pl, false);
+    }
+    replay_rec(ctx, op, pl, size);
+    if (qt) {
+        qt_rec(ctx, op, pl, true);
+    }
+}
+
 static __attribute__((always_inline)) inline void replay_walk(uint64_t handle, NvnQueueHost *q,
                                                               O2nNvnWalk *out)
 {
@@ -16609,7 +17089,7 @@ static __attribute__((always_inline)) inline void replay_walk(uint64_t handle, N
         return;
     }
     g_replay_win_busy = true;
-    o2n_nvn_cmd_walk_win_inline(handle, replay_rec, q, g_rw.mode ? g_replay_win : NULL,
+    o2n_nvn_cmd_walk_win_inline(handle, replay_rec_qt, q, g_rw.mode ? g_replay_win : NULL,
                                 REPLAY_WIN, &g_rec_delta, out);
     g_replay_win_busy = false;
 }
@@ -16663,6 +17143,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     cs_submit_edge();
     tc_sync(q->cb, &q->rs);
     bool timed = fp_mark(q, O2N_PT_SUBMIT_START);
+    qt_submit(q, true);
     ds_mark(q, O2N_DT_NONE, DS_START);
     g_split[slot - 1].t0 = armGetSystemTick();
     g_split[slot - 1].n = 0;
@@ -16701,6 +17182,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     if (g_split[slot - 1].timed) {
         fp_mark(q, O2N_PT_SUBMIT_END);
     }
+    qt_submit(q, false);
     ds_mark(q, O2N_DT_NONE, DS_END);
     q->rs.unshown = 0;
     cs_submit_edge();
