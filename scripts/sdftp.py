@@ -959,6 +959,18 @@ def read_tiled_cache(path):
     return v
 
 
+def read_vpool_zero_drop(path):
+    """The profile's 'gpu_vpool_zero_drop = off|on' value, or None."""
+    lines = read_key_lines(path, "gpu_vpool_zero_drop")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on"):
+        die("%s: gpu_vpool_zero_drop must be on or off" % at)
+    return v
+
+
 def read_cached_pools(path):
     """The profile's 'gpu_cached_pools = uncached|cached' value, or None."""
     lines = read_key_lines(path, "gpu_cached_pools")
@@ -2071,6 +2083,11 @@ def ini_text(profile, exefs=None):
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"
         info += "gpu_cached_pools = %s\n" % cp
         print("game.ini: gpu_cached_pools = %s" % cp)
+    zd = read_vpool_zero_drop(profile)
+    if zd:
+        info += "# Whether all-zero pages of a virtual pool's physical pool are given back (o2n/config.h).\n"
+        info += "gpu_vpool_zero_drop = %s\n" % zd
+        print("game.ini: gpu_vpool_zero_drop = %s" % zd)
     up = read_uncached_pools(profile)
     if up:
         info += "# How the GPU maps the game's GPU-uncached memory pools (docs/profile.md).\n"

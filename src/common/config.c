@@ -1165,6 +1165,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             if (on < 0 && !gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_vpool_zero_drop") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->vpool_zero_drop = (uint32_t)i2;
+            } else if (!gi->vpool_zero_drop_bad_line) {
+                gi->vpool_zero_drop_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_map_quick") == 0) {
             int on = lookup(val, k_onoff, 2);
             gi->map_quick = on == 1;

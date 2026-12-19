@@ -348,6 +348,10 @@ uint32_t o2n_nvn_map_first_forced(void);
 /* GPU maps of new memory so far that waited 20 ms or more (and their waits
    in all, ms), and those refused for want of room. */
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
+/* gpu_vpool_zero_drop (o2n/config.h): all-zero lazy chunks of a CPU-written
+   physical pool are given back before a virtual pool run over them is
+   deferred. Boot, before the game. */
+void o2n_nvn_set_vpool_zero_drop(bool on);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
 

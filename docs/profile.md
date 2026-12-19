@@ -165,6 +165,29 @@ old behaviour:
 caller_priority = current
 ```
 
+## Physical pools the game only cleared
+
+A game with virtual memory pools (sparse textures) makes a large physical
+pool and maps its pages into the virtual pools. With lazy memory, the
+runtime maps such pages for the GPU only when a texture or buffer over them
+is made, as long as they were never touched. A game that first clears the
+whole physical pool with the CPU touches every page, and its memory is then
+mapped and held at once, zeros and all (in Zelda: Ocarina of Time, 96% of a
+305 MiB CPU-cached physical pool held nothing but zeros). With this line,
+the all-zero chunks under a virtual pool's run of a CPU-writable physical
+pool are given back before the run is mapped, so they wait for the
+textures over them:
+
+```
+gpu_vpool_zero_drop = on
+```
+
+Each such map reads the pages under it once, on the graphics service
+thread. A CPU write the game makes to the same pages at the very moment of
+its map could be lost, so leave it off for a game that streams data into a
+physical pool while it maps it. Without the line, or with `off`, the pages
+are mapped as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

@@ -1360,6 +1360,11 @@ uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
 /* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
    memory never mapped, or given back (o2n/giveback.h). */
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
+/* gpu_vpool_zero_drop: gives back the all-zero chunks of lazy memory wholly
+   inside [addr, addr + size), which nothing may have mapped for the GPU; a
+   later CPU touch maps a fresh, zero chunk. Returns the bytes given back.
+   Service thread. */
+uint64_t o2n_nvn_drop_zero(uint64_t addr, uint64_t size);
 /* The deko3d device is closed. */
 void o2n_nvn_vpool_device_reset(void);
 /* nvn_dk.c: makes lazily mapped memory of pool h real before the GPU maps it. */

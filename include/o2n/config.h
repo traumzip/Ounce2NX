@@ -451,6 +451,14 @@ typedef struct {
        back until it is made, at most half the time (o2n/gpumap.h). A bad
        value sets mem_bad_line. */
     bool map_first;
+    /* gpu_vpool_zero_drop = off | on (default off): before a run of a
+       virtual pool over a CPU-writable physical pool in lazy memory is
+       deferred or mapped, the all-zero chunks under it are given back, so a
+       pool the game only cleared with the CPU waits for its textures instead
+       of holding its memory at once (nvn_vpool.c o2n_nvn_vmap). An invalid
+       line sets vpool_zero_drop_bad_line; the boot refuses. */
+    uint32_t vpool_zero_drop;
+    uint32_t vpool_zero_drop_bad_line;
     /* zram_hot_backoff = off | on (default off): RAM compression keeps a
        chunk the game brings back again out for longer each time, chunk by
        chunk (o2n/zheat.h), instead of letting every hot chunk go again
