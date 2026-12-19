@@ -966,6 +966,29 @@ typedef struct {
     bool scene_fxaa;
     uint32_t scene_fxaa_opt;
     uint32_t scene_fxaa_bad_line;
+    /* gpu_light_cap = off | count | <n> | <n> alternate (off), n 1 to 64,
+       and gpu_light_cap_offset = <byte offset> (a multiple of 4, below
+       0x10000): for games whose pixel shaders loop over the lights of the
+       pixel's cluster, min(lights, a limit) + 1 turns, with the limit a
+       word of a uniform buffer at that offset (Zelda: Ocarina of Time,
+       0x710). The runtime finds those shaders by that minimum against a
+       constant at the offset (nvn_dk.c sh_light). count: each frame pacing
+       summary logs the draws with such a loop and the limits the game
+       wrote; nothing changes. n: the limit is lowered to n on the GPU's
+       timeline for the pass that reads it and put back after it, so a
+       pixel takes at most n clustered lights; lights past it go dark where
+       more than n overlap. alternate switches with every summary.
+       light_cap_line: the gpu_light_cap line. A bad value of either sets
+       light_cap_bad_line; the boot refuses, and refuses a gpu_light_cap
+       other than off without an offset. */
+#define O2N_LIGHT_CAP_COUNT 0xFFu
+#define O2N_LIGHT_CAP_MAX 64u
+    uint32_t light_cap; /* 0 off, O2N_LIGHT_CAP_COUNT, or n */
+    uint32_t light_cap_alternate;
+    uint32_t light_cap_line;
+    uint32_t light_cap_offset;
+    bool has_light_cap_offset;
+    uint32_t light_cap_bad_line;
     /* caller_priority = current | own (own): the priority a game thread
        gets back after a wait for the graphics service thread, during which
        it runs a step higher (gfx.c boost_caller). own: the one the game gave

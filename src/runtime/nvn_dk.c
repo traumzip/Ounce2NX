@@ -1980,6 +1980,49 @@ static void sh_attrs(NvnShader *s, const uint8_t *mod, const O2nDkshHeader *dh)
     }
 }
 
+/* gpu_light_cap (o2n/config.h). g_lc_at: the light loop's limit's byte
+   offset in its uniform buffer, from the profile. */
+static uint32_t g_lc_cap; /* 0 off, O2N_LIGHT_CAP_COUNT, else the most lights */
+static uint32_t g_lc_at;
+static bool g_lc_alt, g_lc_on;
+
+void o2n_nvn_set_light_cap(uint32_t cap, bool alternate, uint32_t offset)
+{
+    g_lc_cap = cap;
+    g_lc_alt = alternate;
+    g_lc_on = cap && cap != O2N_LIGHT_CAP_COUNT;
+    g_lc_at = offset;
+}
+
+/* Whether a translated pixel shader has the light loop, whose turns are
+   min(lights of the cluster, limit) + 1: an integer minimum (IMNMX, signed,
+   with a constant buffer operand) against the constant at g_lc_at. In
+   Zelda: Ocarina of Time it is the only one, in 82 of the 283 pixel shaders
+   of five frames' scene passes. Its hardware bank is the pack's binding +
+   2, whose slot names the game's uniform buffer. */
+static void sh_light(NvnShader *s, const uint8_t *mod, const O2nDkshHeader *dh)
+{
+    if (!g_lc_cap || s->dk_stage != DkStage_Fragment) {
+        return;
+    }
+    const uint8_t *code = mod + dh->control_size;
+    for (uint32_t at = 0; at + 8 <= dh->code_size; at += 8) {
+        uint64_t w;
+        memcpy(&w, code + at, sizeof(w));
+        if (w >> 48 != 0x4c21u || (w >> 20 & 0x3FFFu) != g_lc_at / 4) {
+            continue;
+        }
+        const uint32_t bank = (uint32_t)(w >> 34 & 31u);
+        for (uint32_t k = 0; k < s->ncbuf; k++) {
+            if (s->cbuf[k].binding + 2u == bank && s->cbuf[k].slot >= O2N_PACK_CBUF_GAME &&
+                s->cbuf[k].slot < O2N_PACK_CBUF_GAME + 16u) {
+                s->light = (uint8_t)(s->cbuf[k].slot - O2N_PACK_CBUF_GAME + 1u);
+                return;
+            }
+        }
+    }
+}
+
 static void sh_keep(NvnShader *s)
 {
     if (g_sh_table_n >= SH_TABLE / 4 * 3) {
@@ -2182,6 +2225,7 @@ static NvnShader *load_shader(uint64_t key)
     if (s->nsbuf && g_sbuf_nfix) {
         sbuf_fix_apply(s);
     }
+    sh_light(s, buf + hdr, dh);
     free(buf);
     g_shaders_loaded++;
     if (g_fix_open && part == &g_packs[0]) {
@@ -9783,6 +9827,179 @@ static inline void fold_copy(NvnQueueHost *q, uint32_t c)
     }
 }
 
+/* gpu_light_cap: the uniform buffers with a light loop's limit that draws
+   since the last render-target bind used, and the value each held; pushed:
+   the GPU holds the lower limit until lc_restore. Kept to one pass, so the
+   game's next write to the buffer (after the GPU is done with the submit)
+   is never undone. */
+#define LC_HELD 8u
+static struct {
+    uint64_t addr;
+    uint32_t size, was;
+    bool pushed;
+} g_lc_held[LC_HELD];
+static uint32_t g_lc_nheld;
+/* Since the last summary: draws with such a loop, limits lowered, limits
+   that were no light count or may be old (not lowered then), the limits
+   seen. */
+static uint64_t g_lc_draws, g_lc_pushes, g_lc_odd;
+static uint32_t g_lc_min, g_lc_max;
+/* The limits the game wrote with uniform buffer updates: those land on the
+   GPU's timeline, so the CPU may still read the value before one when its
+   draw is replayed. A limit is lowered only while both say the same (a CPU
+   write after the update differs too), and no longer once the list is full:
+   lc_restore must put back what the game wrote. */
+#define LC_UPD 64u
+static struct {
+    uint64_t addr;
+    uint32_t val;
+} g_lc_upd[LC_UPD];
+static uint32_t g_lc_nupd;
+static bool g_lc_upd_full;
+
+static const uint8_t *gpu_cpu_any(uint64_t gpu, uint64_t n);
+
+/* The CPU address of game memory the GPU reads at gpu, NULL when it has none
+   or its pool keeps the CPU out (its pages may have been given back). */
+static const volatile uint32_t *lc_cpu(uint64_t gpu, uint64_t size)
+{
+    const uint8_t *c = gpu && !(gpu & 3) ? gpu_cpu_any(gpu, size) : NULL;
+    const int slot = c ? o2n_nvn_gpu_pool(gpu) : 0;
+    for (uint32_t i = slot > 0 ? (uint32_t)slot - 1u : 0,
+                  ptop = slot > 0 ? (uint32_t)slot : nvn_pools_top();
+         c && i < ptop; i++) {
+        const NvnPoolHost *h = &g_nvn.pools[i];
+        if (h->used && h->cpu && c >= h->cpu && c < h->cpu + h->size) {
+            return (h->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_VIRTUAL))
+                       ? NULL
+                       : (const volatile uint32_t *)c;
+        }
+    }
+    return NULL;
+}
+
+/* A uniform buffer update of the game: size bytes of data at ubo + off. */
+static void lc_update(uint64_t ubo, uint32_t off, uint32_t size, const void *data)
+{
+    if (!g_lc_cap || g_lc_cap == O2N_LIGHT_CAP_COUNT || off > g_lc_at ||
+        off + size < g_lc_at + 4) {
+        return;
+    }
+    uint32_t i = 0;
+    while (i < g_lc_nupd && g_lc_upd[i].addr != ubo) {
+        i++;
+    }
+    if (i == LC_UPD) {
+        g_lc_upd_full = true;
+        return;
+    }
+    g_lc_nupd = i == g_lc_nupd ? i + 1 : g_lc_nupd;
+    g_lc_upd[i].addr = ubo;
+    memcpy(&g_lc_upd[i].val, (const uint8_t *)data + (g_lc_at - off), 4);
+}
+
+/* Whether the limit read at ubo is what the game wrote last. */
+static bool lc_sure(uint64_t ubo, uint32_t was)
+{
+    for (uint32_t i = 0; i < g_lc_nupd; i++) {
+        if (g_lc_upd[i].addr == ubo) {
+            return !g_lc_upd_full && g_lc_upd[i].val == was;
+        }
+    }
+    return !g_lc_upd_full;
+}
+
+/* Before a draw with a light loop: the limit in its uniform buffer is
+   looked at once a pass and, with a cap on, lowered to it: a constant
+   update on the GPU's timeline, as the game's own uniform buffer updates
+   are. */
+static void lc_draw(NvnQueueHost *q)
+{
+    const NvnShader *fs = g_lc_cap ? q->rs.gsh[DkStage_Fragment] : NULL;
+    if (!fs || !fs->light) {
+        return;
+    }
+    g_lc_draws++;
+    const uint64_t *u = q->rs.ubo[NVN_STAGE_FRAGMENT][fs->light - 1];
+    for (uint32_t i = 0; i < g_lc_nheld; i++) {
+        if (g_lc_held[i].addr == u[0]) {
+            return;
+        }
+    }
+    /* deko3d's constant update wants the buffer 256-byte aligned, at most
+       64 KiB. */
+    if (!u[0] || (u[0] & 0xFF) || u[1] < g_lc_at + 4ull || g_lc_nheld >= LC_HELD) {
+        return;
+    }
+    const volatile uint32_t *p = lc_cpu(u[0] + g_lc_at, 4);
+    const uint32_t was = p ? *p : 0;
+    const bool sane = was >= 1 && was <= 1024;
+    const uint64_t pad = (u[1] + 0xFF) & ~0xFFull;
+    const uint32_t size = pad > 0x10000 ? 0x10000u : (uint32_t)pad;
+    const bool over = sane && g_lc_on && was > g_lc_cap, push = over && lc_sure(u[0], was);
+    g_lc_held[g_lc_nheld].addr = u[0];
+    g_lc_held[g_lc_nheld].size = size;
+    g_lc_held[g_lc_nheld].was = was;
+    g_lc_held[g_lc_nheld].pushed = push;
+    g_lc_nheld++;
+    if (!sane) {
+        g_lc_odd++;
+        return;
+    }
+    g_lc_min = !g_lc_min || was < g_lc_min ? was : g_lc_min;
+    g_lc_max = was > g_lc_max ? was : g_lc_max;
+    g_lc_odd += over && !push;
+    if (push) {
+        dkCmdBufPushConstants(q->cb, u[0], size, g_lc_at, 4, &g_lc_cap);
+        g_lc_pushes++;
+    }
+}
+
+/* At a render-target bind, a game update of a uniform buffer and a submit's
+   end: the limits lowered since are put back. */
+static void lc_restore(NvnQueueHost *q)
+{
+    for (uint32_t i = 0; i < g_lc_nheld; i++) {
+        if (g_lc_held[i].pushed) {
+            dkCmdBufPushConstants(q->cb, g_lc_held[i].addr, g_lc_held[i].size, g_lc_at, 4,
+                                  &g_lc_held[i].was);
+        }
+    }
+    g_lc_nheld = 0;
+}
+
+/* Before a fence, an event signal or a report: the game's CPU may write the
+   buffers again once it sees one, so no limit is put back after it. */
+static void lc_sync(NvnQueueHost *q)
+{
+    for (uint32_t i = 0; i < g_lc_nheld; i++) {
+        if (g_lc_held[i].pushed) {
+            lc_restore(q);
+            return;
+        }
+    }
+}
+
+/* The summary's line, and the next window's state. */
+static void lc_window_log(uint64_t frames)
+{
+    if (!g_lc_cap) {
+        return;
+    }
+    const uint64_t n = frames ? frames : 1;
+    char cap[24] = "count";
+    if (g_lc_cap != O2N_LIGHT_CAP_COUNT) {
+        snprintf(cap, sizeof(cap), "%u%s", g_lc_cap, g_lc_alt ? " alternate" : "");
+    }
+    O2N_INFO("frame pacing: %lu.%lu draws a frame with a light loop, the game's limit %u to %u "
+             "lights; lowered %lu.%lu times a frame, %lu limits not sure (gpu_light_cap %s, was %s)",
+             (unsigned long)(g_lc_draws / n), (unsigned long)(g_lc_draws * 10 / n % 10), g_lc_min,
+             g_lc_max, (unsigned long)(g_lc_pushes / n), (unsigned long)(g_lc_pushes * 10 / n % 10),
+             (unsigned long)g_lc_odd, cap, g_lc_on ? "on" : "off");
+    g_lc_draws = g_lc_pushes = g_lc_odd = 0;
+    g_lc_min = g_lc_max = 0;
+}
+
 static bool draw_ready(NvnQueueHost *q, uint32_t prim)
 {
     /* A vertex shader, and every bound graphics stage's program loaded.
@@ -9869,6 +10086,7 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
     }
     compute_order(q);
     q->draws++;
+    lc_draw(q);
     fp_draw(q);
     mk_mark(q, false);
     return true;
@@ -15502,6 +15720,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
         }
     }
+    if (g_lc_nheld && (op == OP_FENCE || op == OP_EVENT || op == OP_REPORT_VALUE)) {
+        lc_sync(q);
+    }
     if (g_gsf_n) {
         if (rare && (rs->fold_live || rs->gs_off) && !fold_keeps(op)) {
             fold_restore(q);
@@ -15530,6 +15751,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_tb_added++;
         }
         rs->rt_written = 0;
+        lc_restore(q);
         rt_bind(cb, rs, r, pc, n, has_depth ? &dv : NULL);
         rs->rt_layers = (uint16_t)rt_layers(r, cv, n, has_depth ? &dv : NULL);
         if (has_depth) {
@@ -16413,7 +16635,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                  (unsigned long)r->ubo, r->ubo_size, r->off, r->size);
             break;
         }
+        lc_restore(q);
         dkCmdBufPushConstants(cb, r->ubo, usz, r->off, r->size, r->data);
+        lc_update(r->ubo, r->off, r->size, r->data);
         break;
     }
     case OP_REPORT_VALUE: {
@@ -16703,6 +16927,7 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     }
     ds_mark(q, O2N_DT_NONE, DS_END);
     q->rs.unshown = 0;
+    lc_restore(q);
     cs_submit_edge();
     ring_submit(q);
     if (q->submits <= 3 || (q->submits & (q->submits - 1)) == 0) {
@@ -19766,6 +19991,7 @@ static void fp_pass_log(uint64_t n)
              g_clear_skip_mode == O2N_CLEAR_SKIP_OFF         ? "off"
              : g_clear_skip_mode == O2N_CLEAR_SKIP_ALTERNATE ? "alternate"
                                                              : "on");
+    lc_window_log(n);
     {
         char dis[256];
         size_t dl = 0;
@@ -20973,6 +21199,9 @@ static void fp_window_log(void)
         for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
             bc_clear(i);
         }
+    }
+    if (g_lc_alt && ALT_FLIP()) {
+        g_lc_on = !g_lc_on;
     }
     if (g_target_barrier_mode == O2N_TARGET_BARRIER_ALTERNATE && ALT_FLIP()) {
         g_target_barrier = !g_target_barrier;

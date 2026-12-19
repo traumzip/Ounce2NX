@@ -744,6 +744,9 @@ typedef struct {
        logged that a program needs more than it forwards. */
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
+    /* gpu_light_cap (nvn_dk.c sh_light): a pixel shader with a light loop:
+       the uniform buffer slot its limit is in, + 1 (0: no such loop). */
+    uint8_t light;
     /* The hardware header's system values: a pixel shader's inputs (byte
        0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
        stage's outputs (byte 0x35: the same bits, 3 point size) and clip

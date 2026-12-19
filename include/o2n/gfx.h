@@ -372,6 +372,11 @@ void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
    game that stops on the failed GPU work does not cut it off. */
 void o2n_nvn_fault_report_wait(uint32_t ms);
 void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n);
+/* gpu_light_cap (o2n/config.h): 0, O2N_LIGHT_CAP_COUNT or the most clustered
+   lights a pixel takes, in turns with none (alternate); offset: the light
+   loop's limit's byte offset in its uniform buffer. Boot, before the game
+   loads a shader. */
+void o2n_nvn_set_light_cap(uint32_t cap, bool alternate, uint32_t offset);
 /* gpu_marks: a GPU timestamp before each draw and dispatch, so a GPU fault
    report names the last one the GPU passed (a diagnostic). Boot. */
 void o2n_nvn_set_marks(bool on);

@@ -1041,6 +1041,37 @@ def read_skip(path):
     return keys
 
 
+def read_light_cap(path):
+    """The profile's 'gpu_light_cap = off|count|<n>|<n> alternate' value and
+    its 'gpu_light_cap_offset = <byte offset>' (docs/profile.md); (None, None)
+    without."""
+    offset = None
+    lines = read_key_lines(path, "gpu_light_cap_offset")
+    if lines:
+        at, v = lines[-1]
+        try:
+            n = int(v, 0)
+        except ValueError:
+            n = -1
+        if not v[:1].isdigit() or n < 0 or n % 4 or n >= 0x10000:
+            die("%s: gpu_light_cap_offset must be a byte offset, a multiple of 4 below 0x10000"
+                % at)
+        offset = v
+    lines = read_key_lines(path, "gpu_light_cap")
+    if not lines:
+        return None, offset
+    at, v = lines[-1]
+    words = v.split()
+    if not (v in ("off", "count") or
+            (words and words[0].isdigit() and 1 <= int(words[0]) <= 64 and
+             (len(words) == 1 or (len(words) == 2 and words[1] == "alternate")))):
+        die("%s: gpu_light_cap must be off, count, a number from 1 to 64, or such a number and "
+            "alternate" % at)
+    if v != "off" and offset is None:
+        die("%s: gpu_light_cap needs gpu_light_cap_offset" % at)
+    return v, offset
+
+
 def read_marks(path):
     """The profile's 'gpu_marks = on|off' value (docs/profile.md), or None."""
     lines = read_key_lines(path, "gpu_marks")
@@ -2086,6 +2117,15 @@ def ini_text(profile, exefs=None):
         info += "# Whether ordered-dither tables in shader constants stay (docs/profile.md).\n"
         info += "gpu_ordered_dither = %s\n" % dither
         print("game.ini: gpu_ordered_dither = %s" % dither)
+    lc, lco = read_light_cap(profile)
+    if lc or lco:
+        info += ("# The most clustered lights a pixel takes in the game's light loop, and\n"
+                 "# where its limit is (docs/profile.md).\n")
+        if lc:
+            info += "gpu_light_cap = %s\n" % lc
+        if lco:
+            info += "gpu_light_cap_offset = %s\n" % lco
+        print("game.ini: gpu_light_cap = %s, limit at %s" % (lc or "off", lco or "-"))
     tsize = read_texture_size(profile)
     if tsize:
         info += "# The Texture size setting's default (docs/profile.md).\n"

@@ -148,6 +148,30 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Fewer lights a pixel
+
+Some games light the picture with clustered lights: the screen is cut into
+clusters, each with a list of the lights that reach it, and a pixel shader
+loops over its cluster's list up to a limit in a uniform buffer. Zelda:
+Ocarina of Time does, and those pixel shaders are the dearest of its colour
+pass. These lines cap the loop at a few lights:
+
+```
+gpu_light_cap = 4
+gpu_light_cap_offset = 0x710
+```
+
+`gpu_light_cap_offset` is where the limit is in the shaders' uniform buffer,
+in bytes; the runtime finds the shaders whose code takes the minimum of the
+light count and the constant there. The limit is lowered for the pass that
+reads it and put back after it, so the game's own value is never lost.
+Where more lights than the cap reach a spot, the rest go dark there.
+`gpu_light_cap = count` changes nothing and logs, in each frame pacing
+summary, how many draws have such a loop and the limits the game wrote, to
+check the offset and choose a cap; `4 alternate` compares a cap of 4 with
+none, a summary each. Without the lines, or with `gpu_light_cap = off`,
+nothing changes.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher

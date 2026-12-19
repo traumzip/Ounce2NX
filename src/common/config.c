@@ -1569,6 +1569,42 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->kick_split_bad_line) {
                 gi->kick_split_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_light_cap") == 0) {
+            static const char *const k_lc[] = {"off", "count"};
+            int i2 = lookup(val, k_lc, 2);
+            char *end;
+            unsigned long n = strtoul(val, &end, 10);
+            while (*end == ' ' || *end == '\t') {
+                end++;
+            }
+            bool alt = strcmp(end, "alternate") == 0;
+            if (i2 >= 0) {
+                gi->light_cap = i2 ? O2N_LIGHT_CAP_COUNT : 0;
+                gi->light_cap_alternate = 0;
+                gi->light_cap_line = lineno;
+            } else if (val[0] >= '0' && val[0] <= '9' && n >= 1 && n <= O2N_LIGHT_CAP_MAX &&
+                       (!*end || alt)) {
+                gi->light_cap = (uint32_t)n;
+                gi->light_cap_alternate = alt;
+                gi->light_cap_line = lineno;
+            } else if (!gi->light_cap_bad_line) {
+                gi->light_cap_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_light_cap_offset") == 0) {
+            char *end;
+            unsigned long v = strtoul(val, &end, 0);
+            while (*end == ' ' || *end == '\t') {
+                end++;
+            }
+            /* Decimal or 0x hexadecimal; a leading 0 is not taken as octal. */
+            const bool octal = val[0] == '0' && val[1] >= '0' && val[1] <= '9';
+            if (val[0] >= '0' && val[0] <= '9' && !octal && end != val && !*end && !(v & 3) &&
+                v < 0x10000) {
+                gi->light_cap_offset = (uint32_t)v;
+                gi->has_light_cap_offset = true;
+            } else if (!gi->light_cap_bad_line) {
+                gi->light_cap_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_skip") == 0) {
             if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
                 gi->skip_bad_line = lineno;
