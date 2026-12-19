@@ -1069,6 +1069,7 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_copy_check", ("off", "on")),
                ("gpu_frame_wait", ("off", "count", "on")),
                ("gpu_block_reuse", ("off", "on")),
+               ("gpu_draw_timing", ("off", "on")),
                ("gpu_passthrough_test", ("off", "on")),
                ("zalias_probe", ("off", "on")),
                ("gpu_present_wait", ("service", "game")))

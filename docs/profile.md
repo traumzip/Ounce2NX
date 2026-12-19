@@ -165,6 +165,52 @@ old behaviour:
 caller_priority = current
 ```
 
+## Where a frame's GPU time goes
+
+These diagnostic lines tell which pass a slow frame's GPU time goes to.
+They are off by default, cost next to nothing while off, and only write to
+the log; leave them out of a profile that is not being studied.
+
+### Draw by draw
+
+```
+gpu_draw_timing = on
+```
+
+This is the settings app's "Per-draw GPU timing", from the profile; either
+one turns it on. One frame in 150 gets a GPU timestamp before every draw on
+the queue that presents, so those frames run slower. Each frame pacing
+summary (every 600 frames) then lists the shader pairs and the passes that
+took the most GPU time in those frames:
+
+```
+frame pacing: GPU time by draw (draw_timing): 4 frames timed draw by draw, GPU busy 41.20 ms a frame in them (their 2210 marks a frame slow them); 0 draws not timed, 0 sampled frames dropped so far; most first:
+frame pacing:   1920x1080 1 colour (0x25) + depth #1: vs 8c1e0b7a44f2d913 ps 51f0c2d6e8a93b07: 6.10 ms a frame (14%), 212.0 draws (3.0 behind a wait: 0.42 ms), vertex 310k, pixel 1820k invocations a frame
+...
+frame pacing: GPU time by pass in those frames (each pass's draws, whatever their shaders; a compute shader's dispatches count as draws), most first; work outside them (clears, copies) 2.31 ms a frame:
+frame pacing:   1920x1080 1 colour (0x25) + depth #1: 12.04 ms a frame (29%), 640.0 draws with 48 shader pairs, vertex 900k, pixel 4100k invocations a frame
+frame pacing:     of them 3.0 draws behind a wait: 0.42 ms
+```
+
+(The numbers are made up; the shape of the lines is the runtime's.)
+
+- The times are per frame, averaged over the timed frames, and the
+  percentage is of the GPU's busy time in them. The timed frames are slower
+  than the others, so compare the lines with each other, not with the
+  frame time.
+- A pass is named by its targets: size, colour targets and format (or
+  `depth only`); `#n` tells apart the sets of the same shape in a frame
+  (the first, the second, ...).
+  A compute shader's dispatches count as draws of a pass of their own.
+- Each draw's time is what it adds after the draws before it, as its
+  timestamp is written once the work before it is done.
+- `behind a wait`: draws that came right after a barrier that waits for the
+  GPU (the game's, or one the runtime adds). Such a draw starts on an empty
+  pipe, and its time holds the pipe filling again. Many waits in a pass
+  that does little work point at the barriers, not at the shaders.
+- `vertex` and `pixel` are the shaders' invocations: a pass with many pixel
+  invocations for its size draws over the same pixels many times.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

@@ -1642,6 +1642,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: scene_fxaa must be one line, [@<option>] on, its option declared above",
              O2N_GAME_INFO_NAME, gi->scene_fxaa_bad_line);
     }
+    if (gi->draw_timing_bad_line) {
+        FAIL("%s line %u: gpu_draw_timing must be off or on", O2N_GAME_INFO_NAME,
+             gi->draw_timing_bad_line);
+    }
     if (gi->barrier_l2_bad_line) {
         FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
              gi->barrier_l2_bad_line);
@@ -2999,7 +3003,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->scene_fxaa_opt ? gi->option[gi->scene_fxaa_opt - 1].name : "");
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
-    g_o2n_gfx.draw_timing = cfg->draw_timing;
+    g_o2n_gfx.draw_timing = cfg->draw_timing || gi->draw_timing;
+    if (gi->draw_timing && !cfg->draw_timing) {
+        O2N_INFO("%s: one frame in 150 is timed draw by draw for the frame pacing summary "
+                 "(gpu_draw_timing; those frames run slower)",
+                 O2N_GAME_INFO_NAME);
+    }
     g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
     g_o2n_gfx.record_buf = g_b.record;
     if (o2n_gfx_service_start()) {

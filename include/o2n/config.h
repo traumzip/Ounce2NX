@@ -991,6 +991,17 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* gpu_draw_timing = off | on (off): the Settings app's "Per-draw GPU
+       timing" (O2nConfig draw_timing) from the game's own file, so a profile
+       can ask for it; either one turns it on. One frame in 150 gets a GPU
+       timestamp and two counters before every draw on the queue that
+       presents, and the frame pacing summary lists the shader pairs and the
+       passes that took the most GPU time, with their vertex and pixel shader
+       runs and what the draws that began behind a wait took. Those frames
+       run slower. An invalid line sets draw_timing_bad_line; the boot
+       refuses. */
+    uint32_t draw_timing;
+    uint32_t draw_timing_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */

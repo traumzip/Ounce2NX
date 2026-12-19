@@ -7401,11 +7401,13 @@ static void compute_order(NvnQueueHost *q)
    compute-engine release); without it the release at the bottom of the 3D
    pipe may come before the compute jobs wrote their data, and another queue
    that waits for the event reads it too early. */
+static void ds_wait(const NvnQueueHost *q);
 static void compute_wait(NvnQueueHost *q)
 {
     if (q->cs_open) {
         q->cs_open = false;
         dkCmdBufBarrier(q->cb, DkBarrier_Primitives, 0);
+        ds_wait(q);
     }
 }
 
@@ -10011,9 +10013,13 @@ static void barrier(NvnQueueHost *q, uint32_t bits)
         /* gpu_l2_wait: the game's barrier, then SetReference and the flush. */
         dkCmdBufBarrier(q->cb, b, inv & ~(uint32_t)DkInvalidateFlags_L2Cache);
         dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        ds_wait(q);
         return;
     }
     dkCmdBufBarrier(q->cb, b, inv);
+    if (b == DkBarrier_Full || b == DkBarrier_Primitives) {
+        ds_wait(q); /* draw timing: the next draw starts on an empty pipe */
+    }
 }
 
 static uint32_t copy_flags(uint32_t f)
@@ -18986,7 +18992,10 @@ static void fp_texel_sites_log(uint64_t frames)
    counters before every draw on the queue that presents, and at its other
    marks. deko3d ends every counter report with a tiled cache flush, so
    these frames run slower than the others; the summary gives their GPU
-   busy time. */
+   busy time. The timestamps are written when the work before them is done,
+   so a draw's piece is what it adds after the draws before it; a draw
+   behind a wait (a barrier that waits for the work before it) also has the
+   time the empty pipe takes to fill, and is counted apart. */
 #define DS_MARKS 4096u
 #define DS_EVERY 150u
 static void fp_pass_name(uint32_t i, char *name, size_t size);
@@ -19009,8 +19018,19 @@ static struct {
     uint32_t marks;
     uint16_t ent[DS_MARKS];
     bool start[DS_MARKS];
+    bool wait[DS_MARKS]; /* the work of mark k began behind a wait */
+    bool wait_next;      /* a wait was sent since the last draw's mark */
     O2nDrawTable dt;
 } g_ds;
+
+/* A wait for the GPU on queue q (a barrier that waits for the work before
+   it), before the next draw's mark. */
+static void ds_wait(const NvnQueueHost *q)
+{
+    if (g_ds.active && g_ds.open && !g_ds.full && fp_queue(q)) {
+        g_ds.wait_next = true;
+    }
+}
 
 /* A mark of kind DS_* on the queue that presents in a sampled frame: the
    work of draw entry `ent` (O2N_DT_NONE: no draw) starts here. A submit's
@@ -19040,6 +19060,10 @@ static void ds_mark(NvnQueueHost *q, uint16_t ent, int kind)
     uint32_t k = g_ds.marks++;
     g_ds.ent[k] = ent;
     g_ds.start[k] = kind == DS_START;
+    /* A wait before work that has no entry (a bind, a clear, a copy) counts
+       for the draw after it. */
+    g_ds.wait[k] = ent != O2N_DT_NONE && g_ds.wait_next;
+    g_ds.wait_next = ent == O2N_DT_NONE && kind == DS_MID && g_ds.wait_next;
     DkGpuAddr at = g_ds.gpu + (uint64_t)k * sizeof(FpMark);
     const uint64_t blk = (uint64_t)DS_MARKS * sizeof(FpMark);
     dkCmdBufReportCounter(q->cb, DkCounter_Timestamp, at);
@@ -19110,7 +19134,7 @@ static void ds_begin(void)
     }
     memset((void *)g_ds.cpu, 0, size);
     g_ds.active = true;
-    g_ds.open = g_ds.full = false;
+    g_ds.open = g_ds.full = g_ds.wait_next = false;
     g_ds.marks = 0;
     g_ds.frame = g_fp.frame;
     g_ds.pending = true;
@@ -19132,7 +19156,7 @@ static void ds_read(void)
         }
     }
     uint64_t busy;
-    if (o2n_dt_charge(&g_ds.dt, ts, g_ds.ent, g_ds.start, n, ctr, &busy)) {
+    if (o2n_dt_charge(&g_ds.dt, ts, g_ds.ent, g_ds.start, g_ds.wait, n, ctr, &busy)) {
         g_ds.pending = false;
         g_ds.marks_read += n;
     } else if (g_fp.frame > g_ds.frame + FP_RING) {
@@ -19170,14 +19194,18 @@ static void ds_log(void)
         char name[72];
         fp_pass_name(e->pass, name, sizeof(name));
         uint64_t ms100 = e->ticks * 100 / nf / tpm, d10 = e->draws * 10 / nf;
-        O2N_INFO("frame pacing:   %s: vs %016lx ps %016lx: %lu.%02lu ms a frame (%lu%%), "
-                 "%lu.%lu draws, vertex %luk, pixel %luk invocations a frame",
-                 name, (unsigned long)e->vs, (unsigned long)e->ps, (unsigned long)(ms100 / 100),
-                 (unsigned long)(ms100 % 100),
-                 (unsigned long)(t->busy ? e->ticks * 100 / t->busy : 0),
-                 (unsigned long)(d10 / 10), (unsigned long)(d10 % 10),
-                 (unsigned long)(e->ctr[O2N_DT_CTR_VS] / nf / 1000),
-                 (unsigned long)(e->ctr[O2N_DT_CTR_FS] / nf / 1000));
+        uint64_t w100 = e->wait_ticks * 100 / nf / tpm, w10 = e->waited * 10 / nf;
+        O2N_INFO_LONG("frame pacing:   %s: vs %016lx ps %016lx: %lu.%02lu ms a frame (%lu%%), "
+                      "%lu.%lu draws (%lu.%lu behind a wait: %lu.%02lu ms), vertex %luk, pixel "
+                      "%luk invocations a frame",
+                      name, (unsigned long)e->vs, (unsigned long)e->ps,
+                      (unsigned long)(ms100 / 100), (unsigned long)(ms100 % 100),
+                      (unsigned long)(t->busy ? e->ticks * 100 / t->busy : 0),
+                      (unsigned long)(d10 / 10), (unsigned long)(d10 % 10),
+                      (unsigned long)(w10 / 10), (unsigned long)(w10 % 10),
+                      (unsigned long)(w100 / 100), (unsigned long)(w100 % 100),
+                      (unsigned long)(e->ctr[O2N_DT_CTR_VS] / nf / 1000),
+                      (unsigned long)(e->ctr[O2N_DT_CTR_FS] / nf / 1000));
     }
     /* The same frames by pass: a pass of many shader pairs (a G-buffer)
        spreads over many lines above. */
@@ -19200,6 +19228,12 @@ static void ds_log(void)
                  (unsigned long)(d10 / 10), (unsigned long)(d10 % 10), ps[i].entries,
                  (unsigned long)(ps[i].ctr[O2N_DT_CTR_VS] / nf / 1000),
                  (unsigned long)(ps[i].ctr[O2N_DT_CTR_FS] / nf / 1000));
+        if (ps[i].waited) {
+            uint64_t w100 = ps[i].wait_ticks * 100 / nf / tpm, w10 = ps[i].waited * 10 / nf;
+            O2N_INFO("frame pacing:     of them %lu.%lu draws behind a wait: %lu.%02lu ms",
+                     (unsigned long)(w10 / 10), (unsigned long)(w10 % 10),
+                     (unsigned long)(w100 / 100), (unsigned long)(w100 % 100));
+        }
     }
     o2n_dt_reset(t, g_fp.frame > FP_RING ? g_fp.frame - FP_RING : 0);
     g_ds.marks_read = 0;
