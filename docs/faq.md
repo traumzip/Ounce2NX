@@ -9,8 +9,10 @@ calls and services, and the graphics.
 ### Which games work?
 
 Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
-Fever, Fast Fusion, Donkey Kong Bananza (experimental, needs overclocking)
-and Mewgenics (experimental).
+Fever and Fast Fusion (all in progress), Donkey Kong Bananza
+(experimental, needs overclocking) and Mewgenics (experimental). Each
+game's page, linked from the [README](../README.md#games-work-in-progress),
+lists its settings.
 
 ### Does it work on stock firmware?
 

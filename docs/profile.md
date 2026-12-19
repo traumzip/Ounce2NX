@@ -6,6 +6,7 @@ folder in `games/`:
 
 ```
 games/<folder>/
+├─ README.md          the game's page: its update and settings (optional)
 ├─ profile.ini        name, title ID, version, memory, settings defaults
 ├─ patches/*.ini      patches and option sets, read in name order
 ├─ asm/*.s            cave code, turned into patches/*.ini (optional)
