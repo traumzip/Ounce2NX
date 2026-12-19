@@ -34,9 +34,10 @@
 #define O2N_PIN_HELPERS 3
 
 /* Launcher thread, after lazy memory is up: starts the helpers (cores 0, 1
-   and 3). Returns false (logged) if it cannot; such faults then end the
-   process. */
-bool o2n_pin_start(void);
+   and 3; core3_only: the one on core 3, for a game none of whose threads
+   runs there). Returns false (logged) if it cannot; such faults then end
+   the process. */
+bool o2n_pin_start(bool core3_only);
 
 /* Exception entry (no SVC): the kernel's frame and esr of a data abort
    taken with the disable counter set. 0: resume (the chunk is mapped, or

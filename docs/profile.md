@@ -165,6 +165,36 @@ old behaviour:
 caller_priority = current
 ```
 
+## The runtime's own threads
+
+A Switch 1 application has 96 threads, and the runtime's helper threads count
+among them. A game that makes nearly all 96 itself then fails to make one of
+its own (the console stops it with result 0x1a03), often the movie player's.
+This line leaves four of the runtime's threads out:
+
+```
+runtime_threads = lean
+```
+
+What each costs:
+
+- The run watchdog: with `diagnostics = on`, no `heartbeat.txt`, no report
+  of a stuck run and no end of the game process after 15 s without GPU
+  progress. It also gave the supervisor its priority back when a
+  background memory pass left it starved below the game's threads; with
+  `lean` those passes keep the supervisor's priority from the start, so
+  they take some CPU from the game while they run.
+- The stall relief thread: no pauses for game threads that keep their cores
+  while no frame comes (a game whose threads spin for locks on a shared
+  core may then hold up longer).
+- Two of the three helpers for memory faults inside the SDK's critical
+  sections (with `memory = lazy`): the one on core 3 serves them alone, a
+  little later when Horizon's own services keep that core busy. With
+  `fourth_core = on` or `service` all three stay, as game or runtime threads
+  then run on core 3.
+
+Without the line (`all`) every thread starts, as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

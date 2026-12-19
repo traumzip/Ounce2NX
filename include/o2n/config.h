@@ -980,6 +980,16 @@ typedef struct {
        An invalid line sets spin_sleep_bad_line; the boot refuses. */
     uint32_t spin_sleep;
     uint32_t spin_sleep_bad_line;
+    /* runtime_threads = all | lean (default all): which of the runtime's
+       own helper threads start. A Switch 1 application has 96 threads, and
+       a game that makes nearly all of them loses one of its own to each
+       thread the runtime adds (nn::os::CreateThread then aborts). lean
+       (runtime_threads_lean 1) leaves out the run watchdog and the stall
+       relief thread, and starts one critical-section fault helper (core 3)
+       instead of three: four threads fewer (boot.c supervise, pinfault.c).
+       An invalid line sets runtime_threads_bad_line; the boot refuses. */
+    uint32_t runtime_threads_lean;
+    uint32_t runtime_threads_bad_line;
     /* heap_free: what the game's heaps free is given back (o2n/heapfree.h)
        through the function of the game's heap library that puts a block on a
        heap's list of free blocks. Without a line the runtime looks for that

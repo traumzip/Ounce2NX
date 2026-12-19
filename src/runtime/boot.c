@@ -860,6 +860,9 @@ const char *volatile g_o2n_step = "starting";
 const char *volatile g_o2n_reclaim_step = "none";
 static volatile uint64_t g_sup_rounds;
 static Thread g_run_wd;
+/* runtime_threads = lean (O2nGameInfo runtime_threads_lean): supervise()
+   starts neither the run watchdog nor the stall relief thread. */
+static bool g_lean_threads;
 static int g_hb_fd = -1;
 static uint32_t g_hb_n;
 #define HB_LINES 64
@@ -1089,10 +1092,18 @@ static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
     o2n_gate_note_own_thread("supervisor", envGetMainThreadHandle());
-    run_wd_start();
-    /* Above the supervisor, as the run watchdog: the relief must not wait
-       for a reclaim pass or a stall report. */
-    o2n_stall_relief_start(SUPERVISOR_PRIORITY - 2);
+    if (g_lean_threads) {
+        /* No watchdog to give the supervisor its priority back when a
+           background reclaim pass leaves it starved below the game's
+           threads (run_wd_main): such passes keep its priority from the
+           start, as they do once the watchdog has had to step in. */
+        __atomic_store_n(&g_o2n_reclaim_low, 2, __ATOMIC_RELEASE);
+    } else {
+        run_wd_start();
+        /* Above the supervisor, as the run watchdog: the relief must not
+           wait for a reclaim pass or a stall report. */
+        o2n_stall_relief_start(SUPERVISOR_PRIORITY - 2);
+    }
     /* Applications cannot create kernel events (pm's EventCountMax is 0), so
        the stop reason is polled; the stopping thread parks, so 100 ms of
        latency costs nothing. */
@@ -1812,6 +1823,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->spin_sleep_bad_line) {
         FAIL("%s line %u: spin_sleep must be on or off", O2N_GAME_INFO_NAME,
              gi->spin_sleep_bad_line);
+    }
+    if (gi->runtime_threads_bad_line) {
+        FAIL("%s line %u: runtime_threads must be all or lean", O2N_GAME_INFO_NAME,
+             gi->runtime_threads_bad_line);
     }
     if (gi->stall_dump_bad_line) {
         FAIL("%s line %u: stall_dump must be '<module>+0x<offset> x<19..28><steps>:0x<size>' "
@@ -2905,6 +2920,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_ERR("game.ini line %u: invalid memory setting; the default is used",
                 gi->mem_bad_line);
     }
+    g_lean_threads = gi->runtime_threads_lean != 0;
+    if (g_lean_threads) {
+        O2N_INFO("%s: runtime_threads lean: no run watchdog, no stall relief thread, and one "
+                 "critical-section fault helper on core 3 unless fourth_core is on or service",
+                 O2N_GAME_INFO_NAME);
+    }
     if (gi->memory == O2N_MEMORY_LAZY) {
         uint32_t shift = 10;
         while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
@@ -2917,7 +2938,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 o2n_zalias_probe();
             }
             o2n_reclaim_own();
-            o2n_pin_start();
+            /* runtime_threads = lean: the core 3 helper alone, while nothing
+               of the game's runs on core 3 (pinfault.c). */
+            o2n_pin_start(g_lean_threads && !g_o2n_gate.service3 && !g_o2n_gate.core3);
             /* Only with the heap as aliases: its takes all go through
                zram.c may_take, which checks the GPU's blocks after the
                fence. */

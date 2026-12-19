@@ -1718,6 +1718,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->spin_sleep_bad_line) {
                 gi->spin_sleep_bad_line = lineno;
             }
+        } else if (strcmp(key, "runtime_threads") == 0) {
+            static const char *const k_rt[] = {"all", "lean"};
+            int i2 = lookup(val, k_rt, 2);
+            if (i2 >= 0) {
+                gi->runtime_threads_lean = (uint32_t)i2;
+            } else if (!gi->runtime_threads_bad_line) {
+                gi->runtime_threads_bad_line = lineno;
+            }
         } else if (strcmp(key, "heap_free") == 0) {
             O2nPatch p;
             const bool first = !gi->has_heap_free && !gi->heap_free_off;

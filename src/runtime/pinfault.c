@@ -219,7 +219,7 @@ uint32_t o2n_pinned_fault(const uint8_t *frame, uint32_t esr)
 
 extern uint64_t g_o2n_zstack_top; /* zram.c: the entry's stack for C calls */
 
-bool o2n_pin_start(void)
+bool o2n_pin_start(bool core3_only)
 {
     /* The entry calls o2n_pinned_fault on the runtime's stack, which the
        aliased heap and RAM compression set up; without either, one here. */
@@ -236,12 +236,17 @@ bool o2n_pin_start(void)
        poll. The kernel runs no other thread of the process on the core of a
        pinned thread, and two game threads may be pinned at once (on cores 0
        to 2, where the gate folds game threads): one helper on core 3 too,
-       which no game thread shares. */
+       which no game thread shares. That one alone is enough while neither
+       a game thread nor the graphics service thread runs on core 3
+       (core3_only: runtime_threads = lean with fourth_core off); the other
+       two only let a request be taken without waiting for core 3, which
+       Horizon's own services share. */
     static const int k_cores[O2N_PIN_HELPERS] = {0, 1, 3};
     static const char *const k_names[O2N_PIN_HELPERS] = {"fault helper core 0",
                                                          "fault helper core 1",
                                                          "fault helper core 3"};
-    for (int k = 0; k < O2N_PIN_HELPERS; k++) {
+    const int first = core3_only ? O2N_PIN_HELPERS - 1 : 0;
+    for (int k = first; k < O2N_PIN_HELPERS; k++) {
         Result rc =
             threadCreate(&g_helpers[k], helper_main, NULL, NULL, 0x2000, 0x1c, k_cores[k]);
         if (R_SUCCEEDED(rc)) {
@@ -259,8 +264,9 @@ bool o2n_pin_start(void)
         }
     }
     __atomic_store_n(&g_on, true, __ATOMIC_RELEASE);
-    O2N_INFO("lazy memory: faults inside SDK critical sections go to %d helper threads (cores 0, "
-             "1 and 3, polled every %llu ms)",
-             O2N_PIN_HELPERS, O2N_PIN_POLL_NS / 1000000ull);
+    O2N_INFO("lazy memory: faults inside SDK critical sections go to %d helper thread%s (%s, "
+             "polled every %llu ms)",
+             O2N_PIN_HELPERS - first, core3_only ? "" : "s",
+             core3_only ? "core 3" : "cores 0, 1 and 3", O2N_PIN_POLL_NS / 1000000ull);
     return true;
 }
