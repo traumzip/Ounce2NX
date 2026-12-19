@@ -1800,6 +1800,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_skip takes 16-digit shader keys (64 in all)", O2N_GAME_INFO_NAME,
              gi->skip_bad_line);
     }
+    if (gi->upscale_standin_bad_line) {
+        FAIL("%s line %u: gpu_upscale_standin must be off, bilinear or edge, and "
+             "gpu_upscale_standin_shaders 16-digit compute shader keys, each with an optional "
+             ":none, :sqrt-linear, :srgb-linear or :sqrt-srgb (%u in all)",
+             O2N_GAME_INFO_NAME, gi->upscale_standin_bad_line, O2N_UPSCALE_STANDIN_MAX);
+    }
+    if (gi->upscale_standin && !gi->upscale_standin_n) {
+        FAIL("%s line %u: gpu_upscale_standin needs gpu_upscale_standin_shaders, the upscaler's "
+             "compute shaders",
+             O2N_GAME_INFO_NAME, gi->upscale_standin_line);
+    }
     if (gi->stall_samples_bad_line) {
         FAIL("%s line %u: stall_samples must be two whole seconds, 5 <= first < second <= "
              "3600",
@@ -2771,6 +2782,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: gpu_kick_split on: the GPU driver gets command entries in parts of 512 "
                  "(can hang a game)",
                  O2N_GAME_INFO_NAME);
+    }
+    if (gi->upscale_standin) {
+        o2n_nvn_set_upscale_standin(gi->upscale_standin, gi->upscale_standin_keys,
+                                    gi->upscale_standin_xfer, gi->upscale_standin_n);
+        O2N_INFO("%s: the dispatches of %u upscaler shader(s) run a %s resize "
+                 "(gpu_upscale_standin)",
+                 O2N_GAME_INFO_NAME, gi->upscale_standin_n,
+                 gi->upscale_standin == 2 ? "edge-following" : "bilinear");
     }
     if (gi->skip_n) {
         o2n_nvn_set_skip(gi->skip, gi->skip_n);

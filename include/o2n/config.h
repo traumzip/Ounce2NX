@@ -734,6 +734,30 @@ typedef struct {
     uint64_t skip[64];
     uint32_t skip_n;
     uint32_t skip_bad_line;
+    /* gpu_upscale_standin = off | bilinear | edge (off) and
+       gpu_upscale_standin_shaders = <key> ... (lines add up, at most
+       O2N_UPSCALE_STANDIN_MAX): the listed compute shaders are a game's
+       upscaler, too slow here (Zelda's neural network emulates matrix
+       instructions the Switch 1 GPU lacks), each reading one texture and
+       writing one image of the output size. Their dispatches run the
+       runtime's own resize between those two instead (nvn_dk.c upsc_run):
+       bilinear, or edge (follows edges and sharpens when the game's sampler
+       filters linearly and clamps, else bilinear). upscale_standin: 0 off,
+       1 bilinear, 2 edge; upscale_standin_line: its line. A key may end in
+       ":<transfer>", how the game's shader encodes what it writes, which
+       the resize then does too (upscale_standin_xfer, the same index as
+       the key): none (0, the default: written as read), sqrt-linear (1:
+       the texture holds sqrt(linear), the image linear: c * c),
+       srgb-linear (2: sRGB to linear) or sqrt-srgb (3: sqrt(linear) to
+       sRGB). A bad value of either line, or a bad transfer, sets
+       upscale_standin_bad_line; the boot refuses, and refuses bilinear or
+       edge without a shader listed. */
+    uint32_t upscale_standin;
+    uint32_t upscale_standin_line;
+    uint64_t upscale_standin_keys[64];
+    uint8_t upscale_standin_xfer[64];
+    uint32_t upscale_standin_n;
+    uint32_t upscale_standin_bad_line;
     /* gpu_marks = on | off: a diagnostic GPU timestamp before each draw and
        dispatch, named in GPU fault reports. A bad value sets
        marks_bad_line; the boot refuses. */

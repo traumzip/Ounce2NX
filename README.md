@@ -120,7 +120,8 @@ Nintendo. Game names belong to their owners.
   loaded
 - [libvpx](https://chromium.googlesource.com/webm/libvpx): movie decoding
 - [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR):
-  upscaling
+  upscaling, and the edge direction and length formulas of the upscaler
+  stand-in (gpu_upscale_standin)
 - Timothy Lottes' FXAA 3.11: the anti-aliasing algorithm
 - [borealis](https://github.com/xfangfang/borealis): the settings app and
   desktop app UI

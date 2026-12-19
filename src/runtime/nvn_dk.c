@@ -2653,6 +2653,12 @@ static const uint16_t k_c0_ssbo[DkStage_MaxGraphics + 1] = {
     [DkStage_Compute] = 0x310,
 };
 static DkMemBlock g_c0_ring;
+/* With gpu_upscale_standin on, the ring's first UPSC_KEPT bytes are not part
+   of the ring: the stand-in resize keeps its parameters there (upsc_params).
+   0 otherwise, so the ring is whole. */
+#define UPSC_KEPT 0x400u
+static uint32_t g_c0_ring_kept;
+static uint32_t g_upsc_npar; /* parameter sets in the kept bytes (upsc_params) */
 static uint32_t g_c0_cs_rows[C0_SSBO_SLOTS][4];
 static uint32_t g_c0_ring_off;
 static DkGpuAddr g_c0_cs_slot; /* the ring slot holding g_c0_cs_rows, 0 none */
@@ -2735,7 +2741,7 @@ static void cs_part_wait(uint32_t p)
 static uint32_t cs_ring_take(uint32_t size)
 {
     if (g_c0_ring_off + size > C0_RING_SIZE) {
-        g_c0_ring_off = 0;
+        g_c0_ring_off = g_c0_ring_kept;
         g_c0_cs_slot = 0;
         g_c2_cs_slot = 0;
         g_push_cs_slot = 0;
@@ -3070,7 +3076,8 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
     if (g_c0_ring) {
         memset(dkMemBlockGetCpuAddr(g_c0_ring), 0, C0_RING_SIZE);
     }
-    g_c0_ring_off = 0;
+    g_c0_ring_off = g_c0_ring_kept;
+    g_upsc_npar = 0;
     g_c0_cs_slot = 0;
     g_c0_cs_bound = 0;
     g_c2_cs_slot = 0;
@@ -15164,6 +15171,271 @@ static inline __attribute__((always_inline)) bool rec_tail(NvnQueueHost *q, uint
     return true;
 }
 
+/* --- upscaler stand-in (gpu_upscale_standin) -------------------------------------------
+ *
+ * Some games make the shown picture from a smaller scene with an upscaler
+ * of their own that the Switch 1 GPU runs far too slowly. Zelda: Ocarina of
+ * Time's is a small neural network: 194 HMMA m16n8k16 matrix products per
+ * thread group, an instruction the Switch 1 does not have, which the
+ * translator emulates through shared memory; it took 31 ms of a 98 ms frame
+ * (the fork's EVT119). The game has one such compute shader for each scale
+ * and preset, all with the same interface: one 2D texture in (the scene),
+ * one 2D image out (the picture), constants in the push constant bank, no
+ * other output. Their keys are the profile's gpu_upscale_standin_shaders.
+ *
+ * A listed shader's dispatch runs the runtime's own resize instead, on the
+ * game's texture and image handles as they are bound: bilinear
+ * (shaders/upnn_csh.glsl), or with edge, one that follows edges and
+ * sharpens (shaders/upnnedge_csh.glsl, FSR 1's EASU edge formulas) when the
+ * game's sampler filters linearly and clamps. The texture unit decodes the
+ * texture's format (Zelda's is E5BGR9, which a 2D engine copy moves as raw
+ * bits: false colours in the fork's EVT121). The same picture without the
+ * detail the network adds. The dispatches before it in the pass still run.
+ *
+ * The game's shader may also change the encoding on the way: Zelda's read
+ * sqrt(linear) E5BGR9 (or sRGB) and write c * c, linear from sRGB, or sRGB
+ * from sqrt(linear). The resize does the same with the key's transfer from
+ * the profile (a ":<transfer>" after it); without it, a linear target kept
+ * sqrt(linear) and the sRGB swapchain applied gamma twice to the scene
+ * (WhiteCoreWebUI, the fork's PR #14).
+ * Only the image needs to be registered (for the dispatch's size): the
+ * resize reads the texture's size on the GPU. */
+#include "upnn_csh_dksh.h"
+#include "upnnedge_csh_dksh.h"
+#define UPSC_ALONG 1.0f /* edge: smoothing along an edge, 0 to 1 */
+#define UPSC_SHARP 1.0f /* edge: sharpening, 0 to 1.5 */
+#define UPSC_PAR 0x100u /* one parameter block (a uniform buffer's alignment) */
+static uint32_t g_upsc_mode; /* 0 off, 1 bilinear, 2 edge */
+static uint64_t g_upsc_keys[O2N_UPSCALE_STANDIN_MAX];
+static uint8_t g_upsc_xfer[O2N_UPSCALE_STANDIN_MAX]; /* 0 none, 1 sqrt-linear, 2 srgb-linear,
+                                                        3 sqrt-srgb (the shaders' Par.xfer.x) */
+static uint32_t g_upsc_n;
+static uint64_t g_upsc_runs, g_upsc_refused; /* since the last frame pacing summary */
+static uint32_t g_upsc_errs, g_upsc_lines;
+static DkShader g_upsc_sh[2];   /* 0 the bilinear resize, 1 the edge-following one */
+static uint8_t g_upsc_state[2]; /* 0 not made yet, 1 ready, 2 failed */
+
+void o2n_nvn_set_upscale_standin(uint32_t mode, const uint64_t *keys, const uint8_t *xfer,
+                                 uint32_t n)
+{
+    if (n > O2N_UPSCALE_STANDIN_MAX) {
+        n = O2N_UPSCALE_STANDIN_MAX;
+    }
+    memcpy(g_upsc_keys, keys, n * sizeof(keys[0]));
+    for (uint32_t i = 0; i < n; i++) {
+        g_upsc_xfer[i] = xfer[i] <= 3 ? xfer[i] : 0;
+    }
+    g_upsc_n = n;
+    g_upsc_mode = n ? mode : 0;
+    /* Before the device is made, which starts the ring after them. */
+    g_c0_ring_kept = g_upsc_mode ? UPSC_KEPT : 0;
+}
+
+static bool upsc_listed(NvnShader *s)
+{
+    if (!s->upsc) {
+        s->upsc = 1;
+        for (uint32_t i = 0; i < g_upsc_n; i++) {
+            if (g_upsc_keys[i] == s->key) {
+                s->upsc = (uint8_t)(2 + i);
+                break;
+            }
+        }
+    }
+    return s->upsc >= 2;
+}
+
+static bool upsc_ready(uint32_t k)
+{
+    if (g_upsc_state[k]) {
+        return g_upsc_state[k] == 1;
+    }
+    g_upsc_state[k] = 2;
+    const uint8_t *code = k ? upnnedge_csh_dksh : upnn_csh_dksh;
+    const size_t size = k ? upnnedge_csh_dksh_size : upnn_csh_dksh_size;
+    uint32_t h[4] = {0};
+    if (size >= sizeof(h)) {
+        memcpy(h, code, sizeof(h));
+    }
+    DkMemBlock mb;
+    uint32_t off;
+    if (h[0] != 0x48534B44u || (uint64_t)h[2] + h[3] > size || !h[3] ||
+        !code_alloc(h[3], &mb, &off)) {
+        O2N_ERR("NVN: the upscaler stand-in's resize shader %u could not be made", k);
+        return false;
+    }
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, code + h[2], h[3]);
+    DkShaderMaker sm;
+    dkShaderMakerDefaults(&sm, mb, off);
+    sm.control = code;
+    dkShaderInitialize(&g_upsc_sh[k], &sm);
+    if (!dkShaderIsValid(&g_upsc_sh[k])) {
+        O2N_ERR("NVN: the upscaler stand-in's resize shader %u is not valid", k);
+        return false;
+    }
+    g_upsc_state[k] = 1;
+    return true;
+}
+
+/* Whether the sampler of a texture handle (bits 20 to 31) in the game's
+   pool filters linearly (word 1, bits 0-1 and 4-5 both 2) and stays inside
+   the picture (word 0, bits 0-2 and 3-5: 2, clamp to edge, or 5, mirror
+   once to edge; 3 and 4 blend in the border colour, 0 and 1 repeat), as the
+   edge-following resize needs. */
+static bool upsc_sampler_linear(const NvnReplayState *rs, uint64_t handle)
+{
+    const uint32_t sid = (uint32_t)(handle >> 20) & 0xFFFu;
+    const uint8_t *p =
+        rs->samp_pool[0] && sid < rs->samp_pool[1] ? cap_cpu(rs->samp_pool[0] + sid * 32u, 32)
+                                                    : NULL;
+    if (!p) {
+        return false;
+    }
+    uint32_t w[2];
+    memcpy(w, p, 8);
+    const uint32_t wu = w[0] & 7u, wv = (w[0] >> 3) & 7u;
+    return (w[1] & 3u) == 2u && ((w[1] >> 4) & 3u) == 2u && (wu == 2u || wu == 5u) &&
+           (wv == 2u || wv == 5u);
+}
+
+/* The resize's parameters, each set written once into the compute ring's
+   kept bytes and never again: a set in the ring itself could be written
+   over before the GPU reads it, for the resize comes late in a frame, after
+   a whole frame of other blocks. A resize of 0 x 0 writes nothing and
+   leaves the frame's first clear (black) under the HUD (the fork's EVT164).
+   More sets than fit (scales change rarely) go to ring slots that the
+   queue's list holds (cs_use). */
+static DkGpuAddr upsc_params(NvnQueueHost *q, const uint32_t *w)
+{
+    static uint32_t have[UPSC_KEPT / UPSC_PAR][8];
+    if (!g_c0_ring) {
+        return 0;
+    }
+    uint8_t *cpu = dkMemBlockGetCpuAddr(g_c0_ring);
+    const DkGpuAddr gpu = dkMemBlockGetGpuAddr(g_c0_ring);
+    uint32_t i = 0;
+    while (i < g_upsc_npar && memcmp(have[i], w, sizeof(have[i]))) {
+        i++;
+    }
+    if (i < g_upsc_npar) {
+        return gpu + i * UPSC_PAR;
+    }
+    const bool kept = i < UPSC_KEPT / UPSC_PAR;
+    const uint32_t off = kept ? i * UPSC_PAR : cs_ring_take(UPSC_PAR);
+    memset(cpu + off, 0, UPSC_PAR);
+    memcpy(cpu + off, w, sizeof(have[0]));
+    /* The slot may have been read before. */
+    dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Shader);
+    if (kept) {
+        memcpy(have[i], w, sizeof(have[i]));
+        g_upsc_npar++;
+        return gpu + off;
+    }
+    return cs_use((uint32_t)(q - g_nvn.queues), gpu + off, UPSC_PAR);
+}
+
+/* True when the dispatch of listed shader cs ran as the runtime's resize;
+   false to run it as it is. */
+static bool upsc_run(NvnQueueHost *q, NvnReplayState *rs, NvnShader *cs)
+{
+    uint32_t ns = 0;
+    for (; ns < NVN_STAGES && k_dk_stage[ns] != DkStage_Compute; ns++) {
+    }
+    const char *why = NULL;
+    uint64_t th = 0, ih = 0;
+    const NvnRegEntry *de = NULL;
+    const NvnTexHost *dh = NULL;
+    uint32_t kind = 0;
+    const uint32_t xfer = g_upsc_xfer[cs->upsc - 2];
+    if (ns >= NVN_STAGES || cs->ntex < 1 || cs->nimg < 1) {
+        why = "the shader has no texture or no image binding";
+    } else {
+        const uint32_t sl = cs->tex[0].slot;
+        th = (sl & O2N_PACK_TEX_FROM_IMAGE) ? rs->img[ns][sl & 7] : rs->tex[ns][sl & 31];
+        ih = rs->img[ns][cs->img[0].slot & 7];
+        de = ih ? nvn_reg_find_image((uint32_t)(ih & 0xFFFFFu)) : NULL;
+        dh = de ? nvn_tex_host(de->slot) : NULL;
+        if (!th || !ih) {
+            why = "the game bound no texture or no image there";
+        } else if (!dh) {
+            why = "its image is not registered";
+        } else if (dh->target == NVN_TARGET_3D) {
+            why = "its image is a 3D texture";
+        } else {
+            kind = g_upsc_mode == 2 && upsc_sampler_linear(rs, th) && upsc_ready(1);
+            if (!kind && !upsc_ready(0)) {
+                why = "the resize shader could not be made";
+            }
+        }
+    }
+    uint32_t dw = 0, dhh = 0;
+    DkGpuAddr par = 0;
+    if (!why) {
+        /* The image's level (the view's base level, less the levels the
+           texture left out) as the dispatch's size. */
+        uint32_t lvl = (de->view.set & NVN_VIEW_LEVELS) ? de->view.base_level : 0;
+        lvl = dh->cut ? (lvl > dh->cut ? lvl - dh->cut : 0) : lvl;
+        dw = dh->width >> lvl ? dh->width >> lvl : 1;
+        dhh = dh->height >> lvl ? dh->height >> lvl : 1;
+        /* Par: the size or the edge's map, then xfer (each shader's Par). */
+        uint32_t w[8] = {dw, dhh, 0, 0, xfer, 0, 0, 0};
+        if (kind) {
+            const float f[4] = {1.0f / (float)dw, 1.0f / (float)dhh, UPSC_ALONG, UPSC_SHARP};
+            memcpy(w, f, sizeof(f));
+        }
+        par = upsc_params(q, w);
+        if (!par) {
+            why = "no room for its parameters";
+        }
+    }
+    if (why) {
+        g_upsc_refused++;
+        if (g_upsc_errs < 8) {
+            g_upsc_errs++;
+            O2N_ERR("NVN: gpu_upscale_standin: the dispatch of shader %016lx runs as it is: %s "
+                    "(texture handle 0x%lx, image handle 0x%lx)",
+                    (unsigned long)cs->key, why, (unsigned long)th, (unsigned long)ih);
+        }
+        return false;
+    }
+    if (g_upsc_lines < 16) {
+        static uint64_t s_key;
+        static uint32_t s_dst, s_kind;
+        if (cs->key != s_key || de->slot + 1u != s_dst || kind != s_kind) {
+            g_upsc_lines++;
+            s_key = cs->key;
+            s_dst = de->slot + 1u;
+            s_kind = kind;
+            static const char *const k_xn[] = {"none", "sqrt-linear", "srgb-linear",
+                                               "sqrt-srgb"};
+            O2N_INFO("NVN: gpu_upscale_standin: shader %016lx runs %s resize to image %u "
+                     "(%ux%u, NVN format 0x%x, transfer %s)",
+                     (unsigned long)cs->key, kind ? "an edge-following" : "a bilinear",
+                     (unsigned)(ih & 0xFFFFFu), dw, dhh, dh->format, k_xn[xfer]);
+        }
+    }
+    g_upsc_runs++;
+    DkCmdBuf cb = q->cb;
+    compute_order_cs(q, cs->key);
+    const DkShader *sh = &g_upsc_sh[kind];
+    dkCmdBufBindShaders(cb, DkStageFlag_Compute, &sh, 1);
+    const DkBufExtents ub = {par, UPSC_PAR};
+    dkCmdBufBindUniformBuffers(cb, DkStage_Compute, 0, &ub, 1);
+    const DkResHandle t = (DkResHandle)th, im = (DkResHandle)ih;
+    dkCmdBufBindTextures(cb, DkStage_Compute, 0, &t, 1);
+    dkCmdBufBindImages(cb, DkStage_Compute, 0, &im, 1);
+    dkCmdBufDispatchCompute(cb, (dw + 7u) / 8u, (dhh + 7u) / 8u, 1);
+    /* The game's compute shader again (as bind_program binds it), and its
+       bindings sent anew at its next dispatch. */
+    if (cs->scratch <= q->scratch) {
+        const DkShader *c = &cs->shader;
+        dkCmdBufBindShaders(cb, DkStageFlag_Compute, &c, 1);
+    }
+    rs->dirty |= NVN_DIRTY_COMPUTE;
+    compute_open(q, cs->key);
+    return true;
+}
+
 /* --- gpu_copy_check (a diagnostic, nvn_priv.h NvnCopyCheck) -----------------
  *
  * Each buffer-to-texture copy's source was hashed when the game recorded the
@@ -16005,6 +16277,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 O2N_INFO("NVN: gpu_skip: the first dispatch with a listed shader is left out");
             }
             skip_log_dispatch(q, cs, r->words);
+            break;
+        }
+        if (g_upsc_mode && cs && upsc_listed(cs) && upsc_run(q, rs, cs)) {
+            q->draws++;
             break;
         }
         if (c0_cs_groups(cs, r->words) || !cs_bound_by((uint32_t)(q - g_nvn.queues))) {
@@ -18366,6 +18642,8 @@ static uint32_t device_reset(void)
     g_standin_next = 0;
     g_standin_wait = 0;
     g_standin_fails = 0;
+    /* The resize shaders' code went with the code blocks. */
+    memset(g_upsc_state, 0, sizeof(g_upsc_state));
     if (g_probe_grid) {
         dkMemBlockDestroy(g_probe_grid);
         g_probe_grid = NULL;
@@ -19599,6 +19877,12 @@ static void fp_pass_log(uint64_t n)
         O2N_INFO("frame pacing: compute bank 0 workgroup counts since the start: %lu new sets "
                  "(%lu copied from indirect dispatch buffers)",
                  (unsigned long)g_c0_groups_sent, (unsigned long)g_c0_groups_copied);
+    }
+    if (g_upsc_mode) {
+        O2N_INFO("frame pacing: upscaler dispatches run as the stand-in resize %lu.%lu a frame, "
+                 "as they are %lu (gpu_upscale_standin)",
+                 X10(g_upsc_runs * 10 / n), (unsigned long)g_upsc_refused);
+        g_upsc_runs = g_upsc_refused = 0;
     }
     {
         /* Command memory holds the runtime's own records, which the service

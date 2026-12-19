@@ -1,6 +1,7 @@
 The present upscalers' EASU and RCAS shaders in this folder (upeasu_fsh.glsl,
-uprcas_fsh.glsl, upsharp_fsh.glsl) follow AMD FidelityFX Super Resolution 1,
-which carries this notice:
+uprcas_fsh.glsl, upsharp_fsh.glsl) and the edge direction and length of the
+upscaler stand-in (upnnedge_csh.glsl) follow AMD FidelityFX Super Resolution
+1, which carries this notice:
 
 Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
 Permission is hereby granted, free of charge, to any person obtaining a copy

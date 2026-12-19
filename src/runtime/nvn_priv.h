@@ -735,6 +735,9 @@ typedef struct {
     /* gpu_skip (nvn_dk.c skip_shader): 0 not looked up yet, 1 not listed,
        2 listed. */
     uint8_t skip;
+    /* gpu_upscale_standin (nvn_dk.c upsc_listed): 0 not looked up yet, 1
+       not listed, 2 + its index in the list when listed. */
+    uint8_t upsc;
     /* In the table of loaded shaders (nvn_dk.c sh_keep): programs with its
        key share it, and it is freed at a device reset only. */
     uint8_t kept;
