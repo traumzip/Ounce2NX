@@ -165,6 +165,25 @@ old behaviour:
 caller_priority = current
 ```
 
+## CPU boost on loads
+
+A game may ask for a CPU boost while it loads (`SetCpuBoostMode`). The
+runtime sends it on as the Switch 1's boost mode, which runs the CPU at
+1785 MHz but drops the GPU to 76.8 MHz while it lasts. A game that asks at
+boot and keeps it then draws with a crawling GPU: the boost mode takes the
+place of the clocks the game's Performance profile row picks, and a clock
+tool's GPU setting does not help either. This line sends the request as
+"Disabled" instead:
+
+```
+cpu_boost_mode = off
+```
+
+The GPU then keeps its clock; loads lose the CPU boost unless a clock tool
+raises the CPU. Use it when the log's frame pacing reports show the GPU at
+77 MHz. Without the line, or with `cpu_boost_mode = fastload`, the boost is
+sent on, as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a
