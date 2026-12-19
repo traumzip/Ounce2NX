@@ -44,6 +44,7 @@
 #include "o2n/blockkeep.h"
 #include "o2n/bisect.h"
 #include "o2n/dither.h"
+#include "o2n/flowhalf.h"
 #include "o2n/gfx.h"
 #include "o2n/loader.h"
 #include "o2n/ipc.h"
@@ -2372,6 +2373,39 @@ static bool skip_shader(NvnShader *s)
         }
     }
     return s->skip == 2;
+}
+
+/* gpu_flow_half (o2n/flowhalf.h): the listed compute shaders make
+   something the game never shows itself and that changes slowly, so they
+   run in one frame of two or four. In Zelda the five passes of its low
+   mist's velocity took 4.8 ms of the 8.4 ms the mist cost its compute queue
+   in a timed frame (the fork's EVT170); the two passes after them, which
+   make the mist that draws read, still run in every frame. The game's
+   barriers and events between the dispatches stay. Service thread. */
+static bool g_flow_half;
+static O2nFlowHalf g_flow;
+
+void o2n_nvn_set_flow_half(uint32_t every, const uint64_t *keys, uint32_t n)
+{
+    if (n > O2N_FLOW_HALF_MAX) {
+        n = O2N_FLOW_HALF_MAX;
+    }
+    memcpy(g_flow.keys, keys, n * sizeof(keys[0]));
+    g_flow.n = n;
+    g_flow.every = every;
+    g_flow_half = every != 0 && n != 0;
+}
+
+static void flow_window_log(uint64_t n)
+{
+    if (!g_flow_half) {
+        return;
+    }
+    O2N_INFO("frame pacing: the gpu_flow_half shaders were due %lu times in %lu frames and "
+             "left out %lu times (one frame in %u)",
+             (unsigned long)g_flow.rounds, (unsigned long)n, (unsigned long)g_flow.left,
+             g_flow.every);
+    g_flow.rounds = g_flow.left = 0;
 }
 
 /* The rasterizer state the game's polygon state gives, with rasterizer
@@ -16007,6 +16041,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             skip_log_dispatch(q, cs, r->words);
             break;
         }
+        if (g_flow_half && cs &&
+            o2n_flow_skip(&g_flow, cs->key, (uint32_t)(q - g_nvn.queues), g_presents_seen)) {
+            break;
+        }
         if (c0_cs_groups(cs, r->words) || !cs_bound_by((uint32_t)(q - g_nvn.queues))) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
@@ -16367,6 +16405,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 O2N_INFO("NVN: gpu_skip: the first dispatch with a listed shader is left out");
             }
             skip_log_dispatch(q, cs, NULL);
+            break;
+        }
+        if (g_flow_half && cs &&
+            o2n_flow_skip(&g_flow, cs->key, (uint32_t)(q - g_nvn.queues), g_presents_seen)) {
             break;
         }
         if (cs && cs->scratch > q->scratch) {
@@ -19766,6 +19808,7 @@ static void fp_pass_log(uint64_t n)
              g_clear_skip_mode == O2N_CLEAR_SKIP_OFF         ? "off"
              : g_clear_skip_mode == O2N_CLEAR_SKIP_ALTERNATE ? "alternate"
                                                              : "on");
+    flow_window_log(n);
     {
         char dis[256];
         size_t dl = 0;

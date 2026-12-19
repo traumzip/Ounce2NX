@@ -1041,6 +1041,30 @@ def read_skip(path):
     return keys
 
 
+def read_flow_half(path):
+    """The profile's 'gpu_flow_half = off|on|quarter' value and its
+    'gpu_flow_half_shaders = <key> ...' keys, in order (docs/profile.md);
+    (None, []) without."""
+    keys = []
+    for at, v in read_key_lines(path, "gpu_flow_half_shaders"):
+        words = v.replace(",", " ").split()
+        if not words or any(len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w)
+                            for w in words):
+            die("%s: gpu_flow_half_shaders takes 16-digit compute shader keys" % at)
+        keys += [w.lower() for w in words]
+    if len(keys) > 8:
+        die("%s: gpu_flow_half_shaders lists %d keys (8 at most)" % (path, len(keys)))
+    lines = read_key_lines(path, "gpu_flow_half")
+    if not lines:
+        return None, keys
+    at, v = lines[-1]
+    if v not in ("off", "on", "quarter"):
+        die("%s: gpu_flow_half must be off, on or quarter" % at)
+    if v != "off" and not keys:
+        die("%s: gpu_flow_half needs gpu_flow_half_shaders" % at)
+    return v, keys
+
+
 def read_marks(path):
     """The profile's 'gpu_marks = on|off' value (docs/profile.md), or None."""
     lines = read_key_lines(path, "gpu_marks")
@@ -2086,6 +2110,15 @@ def ini_text(profile, exefs=None):
         info += "# Whether ordered-dither tables in shader constants stay (docs/profile.md).\n"
         info += "gpu_ordered_dither = %s\n" % dither
         print("game.ini: gpu_ordered_dither = %s" % dither)
+    fh, fkeys = read_flow_half(profile)
+    if fh or fkeys:
+        info += ("# Compute shaders run in one frame of two or four, for what the game never\n"
+                 "# shows itself and changes slowly (docs/profile.md).\n")
+        if fh:
+            info += "gpu_flow_half = %s\n" % fh
+        if fkeys:
+            info += "gpu_flow_half_shaders = %s\n" % " ".join(fkeys)
+        print("game.ini: gpu_flow_half = %s with %d shader(s)" % (fh or "off", len(fkeys)))
     tsize = read_texture_size(profile)
     if tsize:
         info += "# The Texture size setting's default (docs/profile.md).\n"

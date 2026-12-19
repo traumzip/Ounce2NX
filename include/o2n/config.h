@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/flowhalf.h"
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 #include "o2n/pgate.h"
@@ -966,6 +967,20 @@ typedef struct {
     bool scene_fxaa;
     uint32_t scene_fxaa_opt;
     uint32_t scene_fxaa_bad_line;
+    /* gpu_flow_half = off | on | quarter (off) and gpu_flow_half_shaders =
+       <key> ... (lines add up, in the order the game dispatches them, at
+       most O2N_FLOW_HALF_MAX): the listed compute shaders make something
+       the game never shows itself and that changes slowly (Zelda's low
+       mist's velocity); on runs them in every other frame, quarter in one
+       frame of four (o2n/flowhalf.h, nvn_dk.c). flow_half: 0 off, 1 on, 2
+       quarter; flow_half_line: its line. A bad value of either sets
+       flow_half_bad_line; the boot refuses, and refuses on or quarter
+       without a shader listed. */
+    uint32_t flow_half;
+    uint32_t flow_half_line;
+    uint64_t flow_half_keys[O2N_FLOW_HALF_MAX];
+    uint32_t flow_half_n;
+    uint32_t flow_half_bad_line;
     /* caller_priority = current | own (own): the priority a game thread
        gets back after a wait for the graphics service thread, during which
        it runs a step higher (gfx.c boost_caller). own: the one the game gave

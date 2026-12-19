@@ -372,6 +372,10 @@ void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
    game that stops on the failed GPU work does not cut it off. */
 void o2n_nvn_fault_report_wait(uint32_t ms);
 void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n);
+/* gpu_flow_half (o2n/config.h, o2n/flowhalf.h): the n listed compute
+   shaders, in the game's order, run in one frame of `every` (2 or 4); 0:
+   all run. Boot, before the first dispatch. */
+void o2n_nvn_set_flow_half(uint32_t every, const uint64_t *keys, uint32_t n);
 /* gpu_marks: a GPU timestamp before each draw and dispatch, so a GPU fault
    report names the last one the GPU passed (a diagnostic). Boot. */
 void o2n_nvn_set_marks(bool on);

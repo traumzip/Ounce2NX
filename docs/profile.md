@@ -148,6 +148,28 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Compute passes in fewer frames
+
+Some games make a map every frame in two parts: a few compute passes that
+make something never seen itself and that changes slowly, then the passes
+that make what the picture reads from it. Zelda: Ocarina of Time moves its
+low mist that way: five passes make the mist's velocity, two more move the
+mist along it. When the frame pacing summaries show such passes costly,
+these lines run the first part in one frame of two (`on`) or of four
+(`quarter`), and the rest still in every frame:
+
+```
+gpu_flow_half = quarter
+gpu_flow_half_shaders = <key> <key> <key> <key> <key>
+```
+
+List the compute shaders' keys (at most 8) in the order the game dispatches
+them; the lines add up. A round is left out only if its first shader comes
+first and the others follow in order on the same queue; anything else runs
+as the game recorded it. The effect follows what moves more slowly, so
+check it in play. Without the lines, or with `gpu_flow_half = off`, every
+pass runs in every frame, as before.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher

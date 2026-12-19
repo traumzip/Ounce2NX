@@ -1569,6 +1569,22 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->kick_split_bad_line) {
                 gi->kick_split_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_flow_half") == 0) {
+            static const char *const k_fh[] = {"off", "on", "quarter"};
+            int i2 = lookup(val, k_fh, 3);
+            if (i2 >= 0) {
+                gi->flow_half = (uint32_t)i2;
+                gi->flow_half_line = lineno;
+            } else if (!gi->flow_half_bad_line) {
+                gi->flow_half_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_flow_half_shaders") == 0) {
+            if ((!o2n_bisect_add_keys(val, gi->flow_half_keys, &gi->flow_half_n,
+                                      O2N_FLOW_HALF_MAX) ||
+                 !*val) &&
+                !gi->flow_half_bad_line) {
+                gi->flow_half_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_skip") == 0) {
             if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
                 gi->skip_bad_line = lineno;
