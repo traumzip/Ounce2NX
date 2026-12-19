@@ -333,6 +333,8 @@ void o2n_nvn_set_tiled_cache(uint32_t mode);
 void o2n_nvn_set_cached_pools(uint32_t mode);
 /* gpu_uncached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
 void o2n_nvn_set_uncached_pools(uint32_t mode);
+/* gpu_readback_cached (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_readback_cached(bool on);
 /* gpu_map_headroom_mib (boot). */
 void o2n_nvn_set_map_headroom(uint32_t mib);
 /* gpu_map_quick (o2n/gpumap.h): small GPU maps that fit above the 4 MiB

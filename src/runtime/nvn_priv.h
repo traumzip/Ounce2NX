@@ -1497,6 +1497,9 @@ bool o2n_nvn_gb_out(uint64_t addr);
 /* The CPU address of a GPU address inside a pool that has a memory block, or
    NULL (nvn.c; any thread). */
 const uint8_t *o2n_nvn_gpu_to_cpu(uint64_t gpu, uint64_t size);
+/* As o2n_nvn_gpu_to_cpu, also in pools mapped in parts: through their
+   partial blocks (nvn.c; any thread). */
+const uint8_t *o2n_nvn_gpu_to_cpu_any(uint64_t gpu, uint64_t size);
 /* The pool (1-based slot) whose GPU block holds gpu: 0 none, -1 not known
    from the index of GPU blocks (nvn.c; any thread). */
 int o2n_nvn_gpu_pool(uint64_t gpu);

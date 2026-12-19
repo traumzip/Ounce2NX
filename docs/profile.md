@@ -148,6 +148,28 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Pictures the game reads back
+
+The game's CPU-cached memory pools are uncached for the CPU where the GPU
+uses them (`gpu_cached_pools`), so a game that copies a picture into a pool
+and then reads it on the CPU, to pack a save's screenshot for example, reads
+each byte from memory. That can take a worker thread a second or more, and
+frames that wait for it stall. With this line, a CPU-cached pool that one
+texture copy of 1 MiB or more fills is made cached for the CPU once the
+thread that recorded the copy has waited for the queue (`nvnQueueFinish`):
+
+```
+gpu_readback_cached = on
+```
+
+It stays cached until the game ends the pool or copies into it again. GPU
+writes into the pool other than such a copy are not followed, so a game that
+uses one pool for both must leave this off. When the game ends such a pool,
+the log says how long it stood and how much CPU time its thread spent (up
+to 24 lines).
+Without the line, or with `off`, the pool stays uncached and nothing is
+followed or logged, as before.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher

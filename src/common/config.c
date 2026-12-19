@@ -1405,6 +1405,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->cached_pools_bad_line) {
                 gi->cached_pools_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_readback_cached") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->readback_cached = (uint32_t)i2;
+            } else if (!gi->readback_cached_bad_line) {
+                gi->readback_cached_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_uncached_pools") == 0) {
             static const char *const k_up[] = {"uncached", "cached"};
             int i2 = lookup(val, k_up, 2);
