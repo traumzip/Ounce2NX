@@ -180,6 +180,10 @@ typedef struct {
 
 /* Before game entry. NULL (the default): command 200 goes to the service. */
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs);
+/* Before game entry. all (ipc_trace = all): every read of that storage, and
+   of a served DLC's (o2n_ipc_set_dlc), is logged (offset and size, to tell
+   which files the game reads), not only the first few and the failed ones. */
+void o2n_ipc_set_rom_trace(bool all);
 /* The DLC served (o2n/dlc.h), each item's data an O2nIpcRomStorage. With
    at least one, the game's aoc:u session gets the local answers o2n_dlc_aoc
    names and fsp-srv 202 for a served data ID gets a local IStorage of that
