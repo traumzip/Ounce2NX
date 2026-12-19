@@ -440,6 +440,15 @@ typedef struct {
        game's heap when the runtime maps lazy memory for the GPU; a map that
        would cut into it is refused (what uses it reads the stand-in). */
     uint32_t map_headroom_mib;
+    /* gpu_map_vpool_headroom_mib = <MiB>, 0..1024: the same, for the runs of
+       a virtual pool's pages (the game's render targets); no line:
+       gpu_map_headroom_mib's value. A refused run leaves a render target on
+       unmapped pages and the GPU faults there, where a refused buffer only
+       draws wrong. An invalid line sets vpool_headroom_bad_line; the boot
+       refuses. */
+    uint32_t vpool_headroom_mib;
+    bool vpool_headroom_set;
+    uint32_t vpool_headroom_bad_line;
     /* gpu_map_quick = off | on (default off): a GPU map of new lazy memory
        at most a quarter of map_headroom_mib that fits above the 4 MiB floor
        is made at once instead of after the service thread's pass and 100 ms

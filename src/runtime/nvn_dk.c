@@ -3118,6 +3118,16 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
    pages back, so this is kept small. */
 static uint64_t g_map_headroom = 128ull << 20; /* gpu_map_headroom_mib */
 #define GPU_MAP_HEADROOM g_map_headroom
+/* gpu_map_vpool_headroom_mib: the headroom for a run of a virtual pool's
+   pages (o2n_nvn_commit, from nvn_vpool.c run_map). Those runs hold the
+   game's render targets and their depth: a refused run leaves the texture
+   on the pool's unmapped pages and the GPU faults there, where a refused
+   buffer only reads the stand-in. g_map_vpool_run is set while such a run
+   is mapped (service thread); g_vpool_tight counts the runs mapped only
+   thanks to the smaller headroom. */
+static uint64_t g_map_vpool_headroom = 128ull << 20;
+static bool g_map_vpool_run;
+static uint32_t g_vpool_tight;
 /* A GPU map that has waited this many O2N_COMMIT_OOM_WAIT_NS waits (100 ms)
    keeps only GPU_MAP_WAIT_KEEP free and maps its memory piece by piece
    (gpu_commit). */
@@ -3135,6 +3145,11 @@ void o2n_nvn_set_shader_prefetch(uint32_t mib)
 void o2n_nvn_set_map_headroom(uint32_t mib)
 {
     g_map_headroom = (uint64_t)mib << 20;
+}
+
+void o2n_nvn_set_map_vpool_headroom(uint32_t mib)
+{
+    g_map_vpool_headroom = (uint64_t)mib << 20;
 }
 
 /* gpu_uncached_pools (o2n/config.h). */
@@ -4067,7 +4082,10 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
     u64 used = 0, total = 0;
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-    uint64_t keep = GPU_MAP_HEADROOM;
+    /* The headroom: gpu_map_headroom_mib, gpu_map_vpool_headroom_mib for a
+       virtual pool's run. */
+    const uint64_t keep0 = g_map_vpool_run ? g_map_vpool_headroom : GPU_MAP_HEADROOM;
+    uint64_t keep = keep0;
     uint64_t first_t0 = 0, first_end = 0; /* a gpu_map_first window, closed after the map */
     /* gpu_map_quick: a block small next to the headroom that fits above the
        floor the waits below end at is mapped now, without the service
@@ -4140,7 +4158,7 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
                 held += first_end - first_t0;
                 first_close(first_t0, first_end);
                 first_end = 0;
-                keep = el >= early_ns ? GPU_MAP_WAIT_KEEP : GPU_MAP_HEADROOM;
+                keep = el >= early_ns ? GPU_MAP_WAIT_KEEP : keep0;
             }
             if (g_map_first && !first_end) {
                 const bool force = o2n_gpu_first_force(el, limit_ns);
@@ -4248,6 +4266,19 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
         }
         return k_fail;
     }
+    /* Mapped with the smaller headroom itself (not after the waits dropped
+       it to GPU_MAP_WAIT_KEEP), where gpu_map_headroom_mib had no room. */
+    if (g_map_vpool_run && keep == g_map_vpool_headroom && keep < GPU_MAP_HEADROOM &&
+        used + need + GPU_MAP_HEADROOM > total) {
+        const uint32_t n = ++g_vpool_tight;
+        if (n <= 4 || !(n & (n - 1))) {
+            O2N_INFO("NVN: memory pool %u: 0x%lx bytes of a virtual pool's pages mapped for the "
+                     "GPU with %lu MiB free (%lu MiB kept for the game instead of %lu, "
+                     "gpu_map_vpool_headroom_mib; %u such runs)",
+                     slot, (unsigned long)size, (unsigned long)((total - used) >> 20),
+                     (unsigned long)(keep >> 20), (unsigned long)(GPU_MAP_HEADROOM >> 20), n);
+        }
+    }
     const uint64_t m0 = armGetSystemTick();
     if (quick) {
         /* Without the failure record (o2n_commit_range keeps the first
@@ -4315,7 +4346,10 @@ void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused)
 
 uint32_t o2n_nvn_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size)
 {
-    return gpu_commit(h, slot, addr, size);
+    g_map_vpool_run = true;
+    uint32_t rc = gpu_commit(h, slot, addr, size);
+    g_map_vpool_run = false;
+    return rc;
 }
 
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size)

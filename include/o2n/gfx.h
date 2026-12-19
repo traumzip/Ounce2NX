@@ -335,6 +335,8 @@ void o2n_nvn_set_cached_pools(uint32_t mode);
 void o2n_nvn_set_uncached_pools(uint32_t mode);
 /* gpu_map_headroom_mib (boot). */
 void o2n_nvn_set_map_headroom(uint32_t mib);
+/* gpu_map_vpool_headroom_mib (boot): the headroom for a virtual pool's runs. */
+void o2n_nvn_set_map_vpool_headroom(uint32_t mib);
 /* gpu_map_quick (o2n/gpumap.h): small GPU maps that fit above the 4 MiB
    floor are made at once instead of waiting for the headroom. */
 void o2n_nvn_set_map_quick(bool on);
