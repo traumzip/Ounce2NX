@@ -949,7 +949,7 @@ def save_jobs(opts, jobs, old=None):
 
 # --- translation ------------------------------------------------------------------
 
-BATCH = 300  # jobs per translator process and batch
+BATCH = 300  # jobs per translator process
 
 
 DONE_NAME = "xlate_done.txt"  # a translator's pass over every shader, so far
@@ -998,64 +998,82 @@ def finish_translation(work, tools):
 
 
 def translate(opts, jobs, fails, log=False):
-    """Runs the translator on jobs, in batches of J processes: their inputs
-    are written first, their GLSL compressed and their inputs deleted after.
-    Fills fails with {key: (message, where)} and removes the keys it
-    translated. With log, each finished batch's keys are added to the work
-    dir's unfinished pass (translation_plan)."""
+    """Runs the translator on jobs, J processes at once, BATCH jobs each.
+    Each chunk is a task of its own: its inputs are written, the translator
+    run, its GLSL compressed and its inputs deleted, so the file work of one
+    chunk runs while the translators of the others do (no step waits for the
+    slowest translator of a batch, and the inputs are not written by one
+    thread while every translator waits). Fills fails with {key: (message,
+    where)} and removes the keys it translated. With log, each finished
+    chunk's keys are added to the work dir's unfinished pass
+    (translation_plan)."""
     if not jobs:
         return
-    step = BATCH * opts.j
-    # Batches take about the same time: the time left goes by the count,
-    # from the first.
-    left = TimeLeft([1] * len(jobs), after=0)
-    for b in range(0, len(jobs), step):
-        batch = jobs[b:b + step]
-        write_inputs(opts, batch)
-        try:
-            translate_batch(opts, batch, fails)
-        finally:
-            drop_inputs(batch)
-        pack_all_glsl(opts, [j["key"] for j in batch])
-        if log:
-            with open(os.path.join(opts.work, DONE_NAME), "a") as f:
-                f.write("".join(j["key"] + "\n" for j in batch))
-        left.done(len(batch))
-        if len(jobs) > step:
-            print("o2n_shbuild: %stranslated %d of %d%s" % (
-                getattr(opts, "label", ""), min(b + step, len(jobs)), len(jobs), left.text()),
-                flush=True)
-
-
-def translate_batch(opts, jobs, fails):
     gd = os.path.join(opts.work, "glsl")
     os.makedirs(gd, exist_ok=True)
-    n = min(opts.j, len(jobs))
-    chunks = [jobs[i::n] for i in range(n)]
+    chunks = [jobs[i:i + BATCH] for i in range(0, len(jobs), BATCH)]
+    # Chunks take about the same time: the time left goes by the count.
+    left = TimeLeft([1] * len(jobs), after=0)
+    show = len(jobs) > BATCH * opts.j
+    done, shown = 0, 0.0
 
     def run(i, chunk):
-        jp = os.path.join(opts.work, "xlate.%d.json" % i)
-        with open(jp, "w") as f:
-            json.dump(chunk, f)
-        r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
-                           ([opts.host] if opts.host else []), capture_output=True, text=True)
-        os.unlink(jp)
-        out = {}
-        for line in r.stderr.splitlines():
-            if line.startswith("FAIL\t"):
-                _f, key, _st, msg, where = (line.split("\t") + [""] * 5)[:5]
-                out[key] = (msg, where)
-        if r.returncode not in (0, 1) and not out:
-            die("the translator failed: %s" % r.stderr.strip()[-500:])
-        return out
+        write_inputs(opts, chunk)
+        try:
+            out = translate_chunk(opts, i, chunk)
+        finally:
+            drop_inputs(chunk)
+        for j in chunk:
+            pack_glsl(opts, j["key"])
+        return chunk, out
 
-    with cf.ThreadPoolExecutor(n) as ex:
-        new = {}
-        for out in ex.map(lambda a: run(*a), enumerate(chunks)):
-            new.update(out)
-    for j in jobs:
-        fails.pop(j["key"], None)
-    fails.update(new)
+    ex = cf.ThreadPoolExecutor(min(opts.j, len(chunks)))
+    try:
+        futs = [ex.submit(run, i, c) for i, c in enumerate(chunks)]
+        for fu in cf.as_completed(futs):
+            chunk, out = fu.result()
+            for j in chunk:
+                fails.pop(j["key"], None)
+            fails.update(out)
+            write_fails(opts, fails)
+            if log:
+                with open(os.path.join(opts.work, DONE_NAME), "a") as f:
+                    f.write("".join(j["key"] + "\n" for j in chunk))
+            done += len(chunk)
+            left.done(len(chunk))
+            now = time.monotonic()
+            if show and (done == len(jobs) or now - shown >= 2):
+                shown = now
+                print("o2n_shbuild: %stranslated %d of %d%s" % (
+                    getattr(opts, "label", ""), done, len(jobs), left.text()), flush=True)
+    except BaseException:
+        ex.shutdown(wait=True, cancel_futures=True)
+        raise
+    ex.shutdown(wait=True)
+
+
+def translate_chunk(opts, i, jobs):
+    """One translator process over jobs: {key: (message, where)} of those
+    that failed."""
+    gd = os.path.join(opts.work, "glsl")
+    jp = os.path.join(opts.work, "xlate.%d.json" % i)
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
+                       ([opts.host] if opts.host else []), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    os.unlink(jp)
+    out = {}
+    for line in r.stderr.splitlines():
+        if line.startswith("FAIL\t"):
+            _f, key, _st, msg, where = (line.split("\t") + [""] * 5)[:5]
+            out[key] = (msg, where)
+    if r.returncode not in (0, 1) and not out:
+        die("the translator failed: %s" % r.stderr.strip()[-500:])
+    return out
+
+
+def write_fails(opts, fails):
     with open(os.path.join(opts.work, "xlate_fails.tsv"), "w") as f:
         for key, (msg, where) in sorted(fails.items()):
             f.write("%s\t%s\t%s\n" % (key, msg.replace("\t", " "), where.replace("\t", " ")))
@@ -1386,17 +1404,21 @@ class Compiler:
         (UamChanges). uam reads the source unpacked to tmp/, deleted after."""
         return self.reused(job) or self.fresh(job)
 
-    def reused(self, job):
+    def reused(self, job, h=None):
         """compile()'s answer from the saved result, or None when the
-        source has to be compiled."""
+        source has to be compiled. h: the GLSL's SHA-1 when the caller has
+        it already (compile_all), so the source is not unpacked again; it
+        is read only when a newer uam's changes have to be checked."""
         key = job["key"]
         w = self.opts.work
         m = read_json(os.path.join(w, "comp", key + ".json"))
         if not isinstance(m, dict):
             return None
-        data = read_glsl(self.opts, key)
+        data = None
+        if h is None:
+            data = read_glsl(self.opts, key)
+            h = hashlib.sha1(data).hexdigest()
         dst = os.path.join(w, "dksh", key + ".dksh")
-        h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
         # A result that cannot be read, or a shader file left empty, is
         # compiled again: a machine that stopped before they reached the
@@ -1404,6 +1426,8 @@ class Compiler:
         if m.get("glsl") == h and m.get("maxreg", 0) == cap and \
                 "rc" in m and (m["rc"] != 0 or nonempty(dst)):
             same = m.get("uam") == self.uam_hash
+            if not same and data is None:
+                data = read_glsl(self.opts, key)
             if same or self.changes.keeps(m, data, dst):
                 if not same:
                     with self.kept_lock:
@@ -1411,14 +1435,16 @@ class Compiler:
                 return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
         return None
 
-    def fresh(self, job):
-        """compile() running uam."""
+    def fresh(self, job, h=None):
+        """compile() running uam. h: the GLSL's SHA-1 when the caller has
+        it already."""
         key, st = job["key"], job["stage"]
         w = self.opts.work
         data = read_glsl(self.opts, key)
         dst = os.path.join(w, "dksh", key + ".dksh")
         memo = os.path.join(w, "comp", key + ".json")
-        h = hashlib.sha1(data).hexdigest()
+        if h is None:
+            h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
@@ -1465,11 +1491,19 @@ def compile_all(opts, comp, todo):
     c = Compiler(opts)
     os.makedirs(os.path.join(opts.work, "tmp"), exist_ok=True)
     groups = collections.defaultdict(list)
-    size = {}
-    for j in todo:
+    size, sha = {}, {}
+
+    def measure(j):
         data = read_glsl(opts, j["key"])
-        size[j["key"]] = len(data)
-        groups[(hashlib.sha1(data).hexdigest(), opts.maxregs.get(j["key"], 0))].append(j)
+        return len(data), hashlib.sha1(data).hexdigest()
+
+    # Each source unpacked and hashed once, on every thread (zlib and
+    # hashlib release the GIL): reused() and fresh() take the hash from here.
+    with cf.ThreadPoolExecutor(opts.j) as ex:
+        for j, (n, h) in zip(todo, ex.map(measure, todo)):
+            size[j["key"]], sha[j["key"]] = n, h
+    for j in todo:
+        groups[(sha[j["key"]], opts.maxregs.get(j["key"], 0))].append(j)
     reps = sorted((g[0] for g in groups.values()), key=lambda j: -size[j["key"]])
     lab = getattr(opts, "label", "")
     print("o2n_shbuild: %s%d shaders, %d distinct GLSL sources (compiled once each; earlier "
@@ -1484,7 +1518,7 @@ def compile_all(opts, comp, todo):
         # Saved results first: they take no time, so the time left is
         # judged by the sources uam really compiles.
         todo_c = []
-        for j, r in zip(reps, ex.map(c.reused, reps)):
+        for j, r in zip(reps, ex.map(lambda j: c.reused(j, sha[j["key"]]), reps)):
             if r:
                 comp[r[0]] = r[1:]
                 done += 1
@@ -1495,7 +1529,7 @@ def compile_all(opts, comp, todo):
             # largest) can take minutes.
             print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
         left = TimeLeft([compile_cost(size[j["key"]]) for j in todo_c])
-        for fu in cf.as_completed([ex.submit(c.fresh, j) for j in todo_c]):
+        for fu in cf.as_completed([ex.submit(c.fresh, j, sha[j["key"]]) for j in todo_c]):
             key, rc, err, secs, note = fu.result()
             comp[key] = (rc, err, secs, note)
             done += 1
