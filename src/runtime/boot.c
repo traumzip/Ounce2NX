@@ -1796,6 +1796,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_kick_split must be on or off", O2N_GAME_INFO_NAME,
              gi->kick_split_bad_line);
     }
+    if (gi->channel_entries_bad_line) {
+        FAIL("%s line %u: gpu_channel_entries must be 2048, 4096, 8192, 16384 or 32768",
+             O2N_GAME_INFO_NAME, gi->channel_entries_bad_line);
+    }
+    if (gi->queue_memory_bad_line) {
+        FAIL("%s line %u: gpu_queue_memory must be fixed, x2, x4, x8 or x16", O2N_GAME_INFO_NAME,
+             gi->queue_memory_bad_line);
+    }
     if (gi->skip_bad_line) {
         FAIL("%s line %u: gpu_skip takes 16-digit shader keys (64 in all)", O2N_GAME_INFO_NAME,
              gi->skip_bad_line);
@@ -2771,6 +2779,19 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: gpu_kick_split on: the GPU driver gets command entries in parts of 512 "
                  "(can hang a game)",
                  O2N_GAME_INFO_NAME);
+    }
+    o2n_nvn_set_channel_entries(gi->channel_entries);
+    if (gi->channel_entries) {
+        O2N_INFO("%s: gpu_channel_entries %u: each game queue asks the GPU driver for a command "
+                 "list ring of %u entries (libnx's 2048 if it refuses)",
+                 O2N_GAME_INFO_NAME, gi->channel_entries, gi->channel_entries);
+    }
+    o2n_nvn_set_queue_memory(gi->queue_memory_times);
+    if (gi->queue_memory_times) {
+        O2N_INFO("%s: gpu_queue_memory x%u: a game queue made after the game sized its heap gets "
+                 "%u times the command memory the game asks for in deko3d (at least 2 MiB or "
+                 "256 KiB, at most 8 MiB)",
+                 O2N_GAME_INFO_NAME, gi->queue_memory_times, gi->queue_memory_times);
     }
     if (gi->skip_n) {
         o2n_nvn_set_skip(gi->skip, gi->skip_n);
