@@ -1646,6 +1646,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
              gi->barrier_l2_bad_line);
     }
+    if (gi->event_equal_wait_bad_line) {
+        FAIL("%s line %u: gpu_event_equal_wait must be equal or at_least", O2N_GAME_INFO_NAME,
+             gi->event_equal_wait_bad_line);
+    }
     if (gi->bind_cache_bad_line) {
         FAIL("%s line %u: gpu_bind_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->bind_cache_bad_line);
@@ -2484,6 +2488,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_stall_set_samples(gi->stall_sample_s[0], gi->stall_sample_s[1]);
     o2n_nvn_set_discard_pool(gi->nvn_discard_pool);
     o2n_nvn_set_barrier_l2(gi->barrier_l2);
+    o2n_nvn_set_event_equal_wait(gi->event_equal_wait != 0);
+    if (gi->event_equal_wait) {
+        O2N_INFO("%s: NVN event waits for an equal value also end when the event has moved past "
+                 "it (gpu_event_equal_wait at_least)",
+                 O2N_GAME_INFO_NAME);
+    }
     o2n_nvn_set_bind_cache(gi->bind_cache);
     if (gi->bind_cache != O2N_BIND_CACHE_OFF) {
         O2N_INFO("%s: draws send only the graphics bindings that changed%s (gpu_bind_cache %s)",

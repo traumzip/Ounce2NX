@@ -13681,6 +13681,15 @@ typedef struct {
 } EvSeen;
 static EvSeen g_ev_seen[NVN_MAX_QUEUES][2];
 
+/* gpu_event_equal_wait (o2n/config.h): equal waits run as greater or
+   equal. */
+static bool g_event_equal_at_least;
+
+void o2n_nvn_set_event_equal_wait(bool at_least)
+{
+    g_event_equal_at_least = at_least;
+}
+
 /* NVN event signals and waits: GPU semaphores on the event's word. */
 static void event_op(NvnQueueHost *q, const RecEvent *r)
 {
@@ -13700,8 +13709,19 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
     dkVariableInitialize(&v, mb, off);
     if (r->wait) {
         q->ev_wait |= 1;
-        /* NVNeventWaitMode: 0 equal, 1 greater or equal (with wrap). */
-        dkCmdBufWaitVariable(q->cb, &v, r->mode ? DkVarCompareOp_Sequential : DkVarCompareOp_Equal,
+        /* NVNeventWaitMode: 0 equal, 1 greater or equal (with wrap). With
+           gpu_event_equal_wait at_least an equal wait is run as greater or
+           equal: on the Switch 1 the queues take turns on one GPU, and the
+           queue that signals can move the value past the one waited for (a
+           frame counter: the next frame's signal) before the waiting queue
+           reads it; an equal wait then never ends and the whole GPU stops. */
+        bool geq = r->mode || g_event_equal_at_least;
+        if (!r->mode && geq) {
+            ONCE("NVN: an event wait for an equal value runs as greater or equal (value 0x%x; "
+                 "gpu_event_equal_wait at_least)",
+                 r->value);
+        }
+        dkCmdBufWaitVariable(q->cb, &v, geq ? DkVarCompareOp_Sequential : DkVarCompareOp_Equal,
                              r->value);
     } else {
         /* NVNeventSignalMode: 0 write, 1 add; NVNeventSignalLocation: top,

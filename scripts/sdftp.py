@@ -827,6 +827,18 @@ def read_barrier_l2(path):
     return v
 
 
+def read_event_equal_wait(path):
+    """The profile's 'gpu_event_equal_wait = equal|at_least' value, or None."""
+    lines = read_key_lines(path, "gpu_event_equal_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("equal", "at_least"):
+        die("%s: gpu_event_equal_wait must be equal or at_least" % at)
+    return v
+
+
 def read_bind_cache(path):
     """The profile's 'gpu_bind_cache = off|on|alternate' value, or None."""
     lines = read_key_lines(path, "gpu_bind_cache")
@@ -2003,6 +2015,11 @@ def ini_text(profile, exefs=None):
         info += "# Whether game barriers flush the GPU's L2 cache (docs/profile.md).\n"
         info += "gpu_barrier_l2 = %s\n" % l2
         print("game.ini: gpu_barrier_l2 = %s" % l2)
+    ew = read_event_equal_wait(profile)
+    if ew:
+        info += "# How NVN event waits for an equal value run (docs/profile.md).\n"
+        info += "gpu_event_equal_wait = %s\n" % ew
+        print("game.ini: gpu_event_equal_wait = %s" % ew)
     bc = read_bind_cache(profile)
     if bc:
         info += "# Whether draws send only the bindings that changed (docs/profile.md).\n"

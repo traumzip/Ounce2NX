@@ -539,6 +539,17 @@ typedef struct {
        barrier_l2_bad_line; the boot refuses. */
     uint32_t barrier_l2;
     uint32_t barrier_l2_bad_line;
+    /* gpu_event_equal_wait = equal | at_least (equal): how an NVN event wait
+       for an equal value runs. equal, the default, waits for that value.
+       at_least waits until the event reaches it or has moved past it (the
+       GPU's greater-or-equal compare, with wrap). On the Switch 1 the game's
+       queues take turns on one GPU, and the queue that signals can move the
+       event past the value before the waiting queue reads it: an equal wait
+       then never ends and the GPU stops. Not for every game: an equal wait
+       for 0 (an event that is cleared) passes at once with at_least. An
+       invalid line sets event_equal_wait_bad_line; the boot refuses. */
+    uint32_t event_equal_wait;
+    uint32_t event_equal_wait_bad_line;
     /* gpu_bind_cache = off | on | alternate: whether a draw sends only the
        graphics bindings (uniform and storage buffers, textures, images)
        that changed since its queue last sent them, adjacent slots in one
