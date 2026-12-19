@@ -5576,6 +5576,34 @@ static void free_prog(NvnProg *p)
     }
 }
 
+/* NVN2 task and mesh shaders (control section +0x56: 6 task, 7 mesh): the
+   facts of the control section a mesh draw needs (nvn_priv.h NvnMeshInfo),
+   read as tools/shaders/o2n_mesh.py mesh_info and task_info read them:
+   +0x5f vertices a primitive (0: 3), +0x60 / +0x62 the most vertices and
+   primitives of a workgroup; a task shader's threads (+0x58) and payload
+   bytes (+0x5a). The words of a vertex come from the pack entry (nvn_dk.c
+   prog_load). */
+static void mesh_facts(NvnMeshInfo *mi, uint32_t i, const uint8_t *ctl)
+{
+    uint8_t kind = ctl[0x56];
+    if (kind == 6) {
+        mi->task_i = (uint8_t)(i + 1);
+        o2n_memcpy(&mi->t_threads, ctl + 0x58, 2);
+        o2n_memcpy(&mi->t_payload, ctl + 0x5a, 2);
+        return;
+    }
+    if (kind != 7) {
+        return;
+    }
+    uint16_t mv, mp;
+    o2n_memcpy(&mv, ctl + 0x60, 2);
+    o2n_memcpy(&mp, ctl + 0x62, 2);
+    mi->mesh_i = (uint8_t)(i + 1);
+    mi->verts = ctl[0x5f] ? ctl[0x5f] : 3;
+    mi->max_v = mv;
+    mi->max_p = mp;
+}
+
 static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
 {
     FIRST("nvnProgramSetShaders");
@@ -5593,6 +5621,9 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
     h->n = (uint32_t)n;
     for (int i = 0; i < n; i++) {
         h->keyed[i] = shader_key(&sd[i], &h->key[i], &h->c1[i], &h->c1n[i]);
+        if (h->keyed[i] && sd[i].control) {
+            mesh_facts(&h->mi, (uint32_t)i, sd[i].control);
+        }
         if (!h->keyed[i]) {
             /* Its draws are skipped: the first 8 and every power of two
                after, with the code address (a made-up shader code pool
@@ -6859,18 +6890,19 @@ static void nvnCommandBufferSetRecordingMode(O2nNvnCmd *c, int mode)
    mode into a 3D class method (0xe26, then 0 into 0xe3e). Games pass 0 for
    programs without a mesh stage, 1 with task and mesh stages and 2 with a
    mesh stage only, after each program bind. 0 is the vertex pipeline, the
-   only one the Switch 1 GPU has: nothing to do. The others need mesh shaders,
-   which the Switch 1 GPU lacks: said once (the draws of such programs are
-   left out by DrawMeshTasks). */
+   only one the Switch 1 GPU has. The others need mesh shaders, which the
+   Switch 1 GPU lacks: the runtime runs them as compute shaders at each
+   DrawMeshTasks (nvn_dk.c mesh_draw) and draws what they wrote with the
+   vertex pipeline, so the mode changes nothing; said once. */
 static void nvnCommandBufferSetGeometryProcessingMode(O2nNvnCmd *c, int mode)
 {
     (void)c;
     if (mode != 0) {
         static bool once;
         if (!__atomic_exchange_n(&once, true, __ATOMIC_RELAXED)) {
-            O2N_ERR("NVN: geometry processing mode %d (a mesh shader pipeline): no mesh "
-                    "shaders on the Switch 1 GPU; the vertex pipeline stays",
-                    mode);
+            O2N_INFO("NVN: geometry processing mode %d (a mesh shader pipeline): mesh draws "
+                     "run as compute shaders and a vertex pipeline draw",
+                     mode);
         }
     }
 }
@@ -7041,9 +7073,19 @@ static void nvnCommandBufferBindProgram(O2nNvnCmd *c, const NvnProg *p, int stag
     r->stages = (uint32_t)stages;
 }
 
+/* NVN2's task (6) and mesh (7) stages bind their resources in the hull and
+   domain stages' slots (NVN_STAGE_TESS_CONTROL, _EVALUATION): a program has
+   one pair or the other (as nxnative's dm/gfx/nvn/hle_nvn.c st_host has
+   it). The mesh draw (nvn_dk.c mesh_draw) reads the mesh stage's there. */
+static int res_stage(int st)
+{
+    return st == 6 ? NVN_STAGE_TESS_CONTROL : st == 7 ? NVN_STAGE_TESS_EVALUATION : st;
+}
+
 static void put_buffer(O2nNvnCmd *c, uint32_t op, int st, int i, uint64_t a, size_t n)
 {
     static bool noted[3];
+    st = res_stage(st);
     RecBuffer *r = PUT(c, op, RecBuffer);
     if (!r) {
         return;
@@ -7074,6 +7116,7 @@ static void nvnCommandBufferBindVertexBuffer(O2nNvnCmd *c, int i, uint64_t a, si
 
 static void put_handle(O2nNvnCmd *c, uint32_t op, int st, int i, uint64_t h)
 {
+    st = res_stage(st);
     RecHandle *r = PUT(c, op, RecHandle);
     if (!r) {
         return;
@@ -7358,6 +7401,34 @@ static void nvnCommandBufferDrawElementsIndirect(O2nNvnCmd *c, int pr, int it, u
         r->ib = game_idx_addr(ib, ind_idx_bytes(ib, ind, it, 1, 20),
                               "indirect draw's index buffer", &g_noted_ind_ib);
         r->indirect = game_buf_addr(ind, 20, "indirect draw's arguments", &g_noted_ind);
+    }
+}
+
+/* NVN2 mesh draws (arguments as nxnative's dm/gfx/nvn/hle_nvn.c has them):
+   count workgroups from first (the mesh shader's, a program with no task
+   shader), or the {count, first} record the GPU writes at ind (a game's
+   culling may write it earlier in the frame). Run by nvn_dk.c mesh_draw. */
+static bool g_noted_mesh_ind;
+
+static void nvnCommandBufferDrawMeshTasks(O2nNvnCmd *c, int first, int count)
+{
+    FIRST("nvnCommandBufferDrawMeshTasks");
+    RecMeshDraw *r = PUT(c, OP_MESH_DRAW, RecMeshDraw);
+    if (r) {
+        r->first = (uint32_t)first;
+        r->count = (uint32_t)count;
+        r->ind = 0;
+    }
+}
+
+static void nvnCommandBufferDrawMeshTasksIndirect(O2nNvnCmd *c, uint64_t ind)
+{
+    FIRST("nvnCommandBufferDrawMeshTasksIndirect");
+    RecMeshDraw *r = PUT(c, OP_MESH_DRAW, RecMeshDraw);
+    if (r) {
+        r->first = 0;
+        r->count = 0;
+        r->ind = game_buf_addr(ind, 8, "indirect mesh draw's record", &g_noted_mesh_ind);
     }
 }
 
@@ -7883,7 +7954,7 @@ static void bind_handles_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, 
         if (!r) {
             return;
         }
-        r->stage = (uint32_t)st;
+        r->stage = (uint32_t)res_stage(st);
         r->slot = (uint32_t)(first + i);
     }
 }
@@ -7897,7 +7968,7 @@ static void bind_buffers_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, 
         if (!r) {
             return;
         }
-        r->stage = (uint32_t)st;
+        r->stage = (uint32_t)res_stage(st);
         r->slot = (uint32_t)(first + i);
     }
 }
@@ -9537,10 +9608,8 @@ S2(nvnCommandBufferComputeDirtyTileMapEx, S2_DTM)
 S2(nvnCommandBufferCopyAccelerationStructure, S2_RT)
 S2(nvnCommandBufferDispatchRays, S2_RT)
 S2(nvnCommandBufferDispatchRaysIndirect, S2_RT)
-S2(nvnCommandBufferDrawMeshTasks, S2_MESH)
 S2(nvnCommandBufferDrawMeshTasks3D, S2_MESH)
 S2(nvnCommandBufferDrawMeshTasks3DIndirect, S2_MESH)
-S2(nvnCommandBufferDrawMeshTasksIndirect, S2_MESH)
 S2(nvnCommandBufferEnableExclusiveScissor, S2_S2U)
 S2(nvnCommandBufferEndDeviceCommands, S2_DEVCMD)
 S2(nvnCommandBufferGetAccelerationStructureVisualizationData, S2_RT)
