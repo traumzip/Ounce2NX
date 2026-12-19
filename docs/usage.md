@@ -274,6 +274,7 @@ The settings are saved per game in
 | `render` | `1280x720` or a smaller 16:9 size | the size the game draws at |
 | `upscaling` | `none` or one of the game's methods | how a smaller picture is brought to 1280x720 |
 | `fps_limit` | `off`, `20` to `60` | the highest frame rate (default 30) |
+| `frame_gen` | `off`, `30`, `25`, `20` | frame generation: that many real frames a second, each shown with a generated one between (default off; while on, it is the frame rate limit) |
 | `dynamic` | `off`, `on` | lower the resolution when the game cannot hold the limit |
 | `dynamic_floor` | a size below `render` | how far dynamic resolution may go |
 | `texture_size` | `full`, `2048`, `1024`, `512`, `256`, `128` | the largest texture size; smaller saves memory |
@@ -286,6 +287,28 @@ The settings are saved per game in
 | `video_capture` | `off`, `on` | allow video recording (sets 96 MiB aside) |
 | `log_level` | `off`, `error`, `info`, `debug`, `trace` | how much goes into the log (default `info`) |
 | `diagnostics` | `off`, `on` | rendering dumps; slow, leave off to play |
+
+## Frame generation
+
+**Frame generation** under a game's **Graphics** settings shows a
+generated frame between each two the game draws: **30 to 60 fps**,
+**25 to 50 fps** or **20 to 40 fps**. While it is on, the game is held at
+the lower number, whatever **FPS limit** says. Off, it changes nothing.
+
+It needs `Lossless.dll` from your own copy of Lossless Scaling (Steam,
+in its folder under `steamapps/common/Lossless Scaling`). Ounce2NX does not
+come with it and does not download it. Copy it to
+`sdmc:/switch/ounce2nx/lsfg/Lossless.dll`; until then the setting is grey.
+The first time you turn it on, the settings app makes the shaders from it,
+in `lsfg/cache/`: one set that all your games share, so this happens only
+once. It checks them each time it is
+turned on and makes them again when the DLL has changed.
+
+**ZL + ZR + left stick** in the game shows or hides a small counter: the
+frames a second shown (green) and drawn (white), and one to three marks for
+the mode. A game that moves a fixed step each frame runs slower in 25 to 50
+and 20 to 40; if its profile has a frame rate option, its note names the
+choice that keeps its speed.
 
 ## Logs
 

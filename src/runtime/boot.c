@@ -829,6 +829,9 @@ static void log_header(const O2nConfig *cfg, const char *game)
                                                        : "auto",
              cfg->perf_profile, cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
              cfg->draw_dump_sticks ? "on" : "off");
+    if (cfg->frame_gen) {
+        O2N_INFO("settings: frame_gen %u (the frame rate limit while it is on)", cfg->frame_gen);
+    }
     O2N_INFO("launcher image o2n at 0x%lx..0x%lx, heap base 0x%lx",
              (unsigned long)g_o2n_self_start, (unsigned long)g_o2n_self_end,
              (unsigned long)o2n_heap_base());
@@ -2968,6 +2971,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
        close. After the boot console is gone, because it shares the window. */
     g_o2n_gfx.overlay = cfg->overlay;
     g_o2n_gfx.fps_limit = cfg->fps_limit;
+    g_o2n_gfx.frame_gen = cfg->frame_gen;
     g_o2n_gfx.docked_output = cfg->docked_output;
     g_o2n_gfx.upscale = o2n_present_upscale(gi, cfg);
     if (g_o2n_gfx.upscale) {

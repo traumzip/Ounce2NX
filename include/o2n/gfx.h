@@ -43,6 +43,7 @@ typedef struct {
     void *window;    /* NWindow of the game's layer, once open */
     uint32_t frames; /* frames presented so far (service thread) */
     bool overlay;        /* overlay setting: status strip over the game's picture */
+    uint32_t frame_gen;  /* frame_gen setting: 0 off, else 30, 25 or 20 real frames a second */
     uint32_t fps_limit;  /* fps_limit setting: presents a second at most, 0 = off */
     uint32_t docked_output; /* docked_output setting: 1080 or 720 */
     /* Present upscaler (o2n/upscale.h O2N_UP_*; upscaling setting, games

@@ -668,6 +668,13 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->draw_timing = i == 1;
         } else if (strcmp(key, "draw_dump_sticks") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->draw_dump_sticks = i == 1;
+        } else if (strcmp(key, "frame_gen") == 0) {
+            uint64_t n;
+            if (strcmp(val, "off") == 0) {
+                cfg->frame_gen = 0;
+            } else if (parse_u64(val, &n) && (n == 30 || n == 25 || n == 20)) {
+                cfg->frame_gen = (uint32_t)n;
+            }
         } else if (strcmp(key, "fps_limit") == 0) {
             uint64_t n;
             if (strcmp(val, "off") == 0) {
@@ -734,6 +741,10 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
         fprintf(f, "fps_limit = %u\n", cfg->fps_limit);
     } else {
         fprintf(f, "fps_limit = off\n");
+    }
+    if (cfg->frame_gen) {
+        /* Written only while on: a file without it reads as off. */
+        fprintf(f, "frame_gen = %u\n", cfg->frame_gen);
     }
     fprintf(f, "diagnostics = %s\n", k_onoff[cfg->diagnostics ? 1 : 0]);
     fprintf(f, "draw_timing = %s\n", k_onoff[cfg->draw_timing ? 1 : 0]);

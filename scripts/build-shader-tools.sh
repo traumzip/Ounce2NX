@@ -6,11 +6,15 @@
 #   external/xlate/           the translator front end (tools/shaders/xlate)
 #                             with the vendored Ryujinx shader library
 #   external/shader-venv/     Python with lz4 for the shader extractor
+#   external/spirv-cross-src/ SPIRV-Cross (Khronos, Apache-2.0) at a pinned
+#                             commit: with external/uam-src, the settings
+#                             app's frame generation shader builder
+#                             (src/settings/lsfg/lsfg.cmake)
 # Needs git, meson, ninja, bison, flex, a C++ compiler, Python 3 with mako, and the .NET 10
 # SDK. A part is rebuilt when its sources changed since it was built (a stamp
 # beside each output); pass --force to rebuild everything. --uam-only builds
-# uam alone (the runtime's build compiles its upscaler shaders with it;
-# needs no .NET).
+# uam and SPIRV-Cross alone (the runtime's build compiles its upscaler
+# shaders with uam, and the settings app builds both in; needs no .NET).
 #
 # O2N_XLATE_SELF_CONTAINED=1 publishes the translator with the .NET runtime
 # beside it (external/xlate/o2n_xlate runs on its own, with the runtime's
@@ -24,6 +28,9 @@ cd "$ROOT"
 UAM_URL=https://github.com/devkitPro/uam
 UAM_COMMIT=5a5afc2bae8b55409ab36ba45be63fcb73f68993
 UAM_SRC="$ROOT/external/uam-src"
+SPIRV_CROSS_URL=https://github.com/KhronosGroup/SPIRV-Cross.git
+SPIRV_CROSS_COMMIT=ebe2aa0cd80f5eb5cd8a605da604cacf72205f3b
+SPIRV_CROSS_SRC="$ROOT/external/spirv-cross-src"
 UAM_BIN="$ROOT/external/bin/o2n-uam"
 PATCH="$ROOT/tools/shaders/uam/o2n-uam.patch"
 XLATE_OUT="$ROOT/external/xlate"
@@ -114,6 +121,16 @@ print(file_hash([sys.argv[2]]))' "$ROOT/tools/shaders" "$UAM_BIN") $(cat "$UAM_B
     echo "shader-tools: built $UAM_BIN"
 else
     echo "shader-tools: uam already built at $UAM_BIN"
+fi
+if [ "$(git -C "$SPIRV_CROSS_SRC" rev-parse HEAD 2>/dev/null)" != "$SPIRV_CROSS_COMMIT" ]; then
+    need git "to fetch SPIRV-Cross"
+    if [ ! -d "$SPIRV_CROSS_SRC/.git" ]; then
+        echo "shader-tools: cloning SPIRV-Cross into external/spirv-cross-src"
+        git clone --quiet "$SPIRV_CROSS_URL" "$SPIRV_CROSS_SRC"
+    fi
+    git -C "$SPIRV_CROSS_SRC" fetch --quiet origin
+    git -C "$SPIRV_CROSS_SRC" checkout --quiet --force "$SPIRV_CROSS_COMMIT"
+    echo "shader-tools: SPIRV-Cross at $SPIRV_CROSS_COMMIT"
 fi
 [ "$UAM_ONLY" = 1 ] && exit 0
 

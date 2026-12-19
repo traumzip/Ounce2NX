@@ -86,6 +86,9 @@ target_include_directories(o2n_common PUBLIC ${O2N_ROOT}/include)
 target_compile_definitions(o2n_common PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
 target_compile_options(o2n_common PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
+# --- frame generation's shader builder (lsfg/lsfg.cmake) -------------------
+include("${CMAKE_CURRENT_SOURCE_DIR}/lsfg/lsfg.cmake")
+
 # --- resources: romfs on the console, build/resources on the desktop -------
 if(PLATFORM_SWITCH)
     set(O2N_RES "${CMAKE_BINARY_DIR}/romfs")
@@ -130,7 +133,10 @@ set(O2N_UI_SOURCES
     game_tab.cpp
     console_tab.cpp
     remove_page.cpp
-    script.cpp)
+    script.cpp
+    lsfg/lsfg_build.cpp)
+# lsfg-deko3d's headers are C++20.
+set_source_files_properties(lsfg/lsfg_build.cpp PROPERTIES COMPILE_OPTIONS "-std=gnu++20")
 if(PLATFORM_SWITCH)
     list(APPEND O2N_UI_SOURCES platform_switch.c
         "${BOREALIS_LIBRARY}/lib/platforms/switch/switch_wrapper.c")
@@ -143,6 +149,17 @@ target_compile_definitions(o2n-settings PRIVATE O2N_UI_VERSION="${O2N_VERSION}")
 target_compile_options(o2n-settings PRIVATE -ffunction-sections -fdata-sections -Wall
     -Wno-unused-parameter)
 target_link_libraries(o2n-settings PRIVATE borealis o2n_common)
+if(O2N_LSFG_BUILDER)
+    target_compile_definitions(o2n-settings PRIVATE O2N_LSFG_BUILDER=1)
+    target_link_libraries(o2n-settings PRIVATE o2n_lsfg_prepare)
+    if(PLATFORM_DESKTOP)
+        # The builder alone, for a check on the PC: o2n-lsfg-build <root>.
+        add_executable(o2n-lsfg-build lsfg/build_main.cpp lsfg/lsfg_build.cpp)
+        set_target_properties(o2n-lsfg-build PROPERTIES CXX_STANDARD 20)
+        target_compile_definitions(o2n-lsfg-build PRIVATE O2N_LSFG_BUILDER=1)
+        target_link_libraries(o2n-lsfg-build PRIVATE o2n_lsfg_prepare)
+    endif()
+endif()
 if(PLATFORM_DESKTOP)
     target_compile_definitions(o2n-settings PRIVATE O2N_UI_DESKTOP=1)
 else()
