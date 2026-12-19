@@ -148,6 +148,25 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Shader cache invalidations
+
+When the runtime writes a compute shader's constants again (a slot of its
+constant ring the GPU may have read before), it invalidates the GPU's shader
+caches. deko3d's invalidation drops the instruction cache with the data
+caches, so the shaders after it are fetched from memory again. A game with
+many compute dispatches whose constants change may run its compute work a
+little faster with this line, which keeps the instruction cache unless
+shader code was uploaded since the queue's last full invalidation:
+
+```
+gpu_data_invalidate = on
+```
+
+`alternate` switches it with every frame pacing summary in the log, which
+also counts the invalidations, so one run can compare both. The game's own
+barriers are not changed. Without the line, or with `off`, every
+invalidation drops the instruction cache, as before.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher

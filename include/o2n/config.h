@@ -966,6 +966,18 @@ typedef struct {
     bool scene_fxaa;
     uint32_t scene_fxaa_opt;
     uint32_t scene_fxaa_bad_line;
+    /* gpu_data_invalidate = off | on | alternate (off): whether the
+       runtime's own shader cache invalidations (its compute constant ring)
+       leave the instruction cache alone when no shader code was uploaded
+       since the queue's last full one (O2N_DATA_INVALIDATE_*). The game's
+       barriers stay as they are. alternate switches with every frame pacing
+       summary. An invalid line sets data_invalidate_bad_line; the boot
+       refuses. */
+#define O2N_DATA_INVALIDATE_OFF 0u
+#define O2N_DATA_INVALIDATE_ON 1u
+#define O2N_DATA_INVALIDATE_ALTERNATE 2u
+    uint32_t data_invalidate;
+    uint32_t data_invalidate_bad_line;
     /* caller_priority = current | own (own): the priority a game thread
        gets back after a wait for the graphics service thread, during which
        it runs a step higher (gfx.c boost_caller). own: the one the game gave

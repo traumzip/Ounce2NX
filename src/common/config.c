@@ -1389,6 +1389,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->render_cond_bad_line) {
                 gi->render_cond_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_data_invalidate") == 0) {
+            static const char *const k_di[] = {"off", "on", "alternate"}; /* O2N_DATA_INVALIDATE_* */
+            int i2 = lookup(val, k_di, 3);
+            if (i2 >= 0) {
+                gi->data_invalidate = (uint32_t)i2;
+            } else if (!gi->data_invalidate_bad_line) {
+                gi->data_invalidate_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_tiled_cache") == 0) {
             static const char *const k_tc[] = {"off", "on", "alternate"};
             int i2 = lookup(val, k_tc, 3);
