@@ -56,6 +56,7 @@
 #include "o2n/nvn_pack.h"
 #include "o2n/dksh_edit.h"
 #include "o2n/nvn_vmap.h"
+#include "o2n/rawsel.h"
 #include "o2n/fpsblock.h"
 #include "o2n/gamelog.h"
 #include "o2n/passtime.h"
@@ -5078,6 +5079,11 @@ void o2n_nvn_gpu_span_drop(uint32_t slot)
     (void)o2n_spanset_drop(&g_nvn_gpu_spans, slot);
 }
 
+void o2n_nvn_raw_changed(void)
+{
+    __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
+}
+
 /* Textures the game finalized whose images stay for commands it recorded
    before (o2n/texkeep.h). Service thread only. */
 static O2nTexKeep g_tex_keep;
@@ -8013,11 +8019,16 @@ static uint64_t g_presents_seen; /* the game's presents so far (pass_present) */
    block, else per run of a pool's windows on one partial block (clipped to
    the run, so entries never overlap). By GPU address, for the addresses the
    runtime hands out (GetBufferAddress, BufferGetAddress): an entry per
-   whole-pool block, partial block and virtual pool. Window 0 starts at the
+   whole-pool block and partial block, and per virtual pool: its whole
+   range when sparse, else per mapped part of it (its runs merged where
+   they touch: a hole or a run not mapped yet has no entry, so an access
+   there does nothing instead of faulting the GPU on pages a plain range
+   does not have; nvn_vpool.c o2n_nvn_vpool_mapped). Window 0 starts at the
    lowest block, window 1 (O2N_PACK_SBUF_RAW2) at the lowest block reaching
    past window 0's 4 GiB; a window 1 entry's delta adds 1 << 32, so the
-   moved address's high word names the window. Blocks past both are left
-   out (their accesses do nothing). Shaders built for one window get a
+   moved address's high word names the window. Blocks past both are left out (their accesses do
+   nothing), and so are entries past RAW_ENTRIES, those by CPU address
+   first (o2n/rawsel.h o2n_raw_pick). Shaders built for one window get a
    second table without window 1's entries (their accesses there do
    nothing). A table is made again only after blocks came or went, at most
    once a frame, into the next of RAW_SLOTS tables: one the GPU may still
@@ -8026,26 +8037,40 @@ static uint64_t g_presents_seen; /* the game's presents so far (pass_present) */
 #define RAW_SLOTS 4u
 #define RAW_TABLE (RAW_ENTRIES * 32u)
 #define RAW_TABLES (2u * RAW_SLOTS) /* slot s: s two windows, RAW_SLOTS + s one */
-typedef struct {
-    uint64_t lo, hi, gpu;
-    uint32_t win;
-} RawEnt;
+typedef O2nRawRow RawEnt; /* o2n/rawsel.h */
 static DkMemBlock g_raw_mb;
 static bool g_raw_failed;
 static uint32_t g_raw_built, g_raw_slot, g_raw_n[RAW_TABLES];
 static uint64_t g_raw_frame = ~0ull, g_raw_base, g_raw_base1;
 
-static void raw_add(RawEnt *e, uint32_t *n, uint32_t *lost, uint64_t lo, uint64_t hi,
-                    uint64_t gpu)
+/* The entries of one build. It starts with room for the table's entries
+   and grows only when there are more (o2n_raw_pick then chooses). */
+typedef struct {
+    RawEnt *e;
+    uint32_t n, cap, lost;
+} RawList;
+
+static void raw_add(RawList *l, uint64_t lo, uint64_t hi, uint64_t gpu, bool cpu)
 {
     if (lo >= hi) {
         return;
     }
-    if (*n < RAW_ENTRIES - 1) {
-        e[(*n)++] = (RawEnt){lo, hi, gpu, 0};
-    } else {
-        (*lost)++;
+    if (l->n == l->cap) {
+        RawEnt *e = l->cap < (1u << 30) ? realloc(l->e, sizeof(RawEnt) * l->cap * 2) : NULL;
+        if (!e) {
+            l->lost++;
+            return;
+        }
+        l->e = e;
+        l->cap *= 2;
     }
+    l->e[l->n++] = (RawEnt){lo, hi, gpu, 0, cpu};
+}
+
+/* A mapped part of a virtual pool (o2n_nvn_vpool_mapped). */
+static void raw_add_vpool(void *ctx, uint64_t gpu, uint64_t size)
+{
+    raw_add(ctx, gpu, gpu + size, gpu, false);
 }
 
 static int raw_cmp(const void *a, const void *b)
@@ -8061,11 +8086,10 @@ static uint32_t *raw_table(uint32_t s)
 
 static void raw_build(DkCmdBuf cb)
 {
-    RawEnt *e = malloc(sizeof(RawEnt) * (RAW_ENTRIES - 1));
-    if (!e) {
+    RawList l = {malloc(sizeof(RawEnt) * (RAW_ENTRIES - 1)), 0, RAW_ENTRIES - 1, 0};
+    if (!l.e) {
         return;
     }
-    uint32_t n = 0, lost = 0;
     for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
         const NvnPoolHost *h = &g_nvn.pools[i];
         uint64_t c = (uint64_t)(uintptr_t)h->cpu;
@@ -8073,17 +8097,20 @@ static void raw_build(DkCmdBuf cb)
             continue;
         }
         bool whole = __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 && h->gpu;
-        if (whole) {
-            raw_add(e, &n, &lost, h->gpu, h->gpu + h->size, h->gpu);
+        if (whole && (h->flags & NVN_POOL_VIRTUAL) && h->vp) {
+            /* A plain range only where it has pages. */
+            o2n_nvn_vpool_mapped(i + 1, raw_add_vpool, &l);
+        } else if (whole) {
+            raw_add(&l, h->gpu, h->gpu + h->size, h->gpu, false);
         }
         if ((h->flags & NVN_POOL_VIRTUAL) || !c) {
             continue;
         }
         for (const NvnRange *r = h->ranges; r; r = r->next) {
-            raw_add(e, &n, &lost, r->gpu, r->gpu + (r->hi - r->lo), r->gpu);
+            raw_add(&l, r->gpu, r->gpu + (r->hi - r->lo), r->gpu, false);
         }
         if (whole) {
-            raw_add(e, &n, &lost, c, c + h->size, h->gpu);
+            raw_add(&l, c, c + h->size, h->gpu, true);
             continue;
         }
         NvnRange **win = __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
@@ -8096,10 +8123,12 @@ static void raw_build(DkCmdBuf cb)
             lo = r && r->lo > lo ? r->lo : lo;
             hi = r && r->hi < hi ? r->hi : hi;
             if (r && lo < hi) {
-                raw_add(e, &n, &lost, c + lo, c + hi, r->gpu + (lo - r->lo));
+                raw_add(&l, c + lo, c + hi, r->gpu + (lo - r->lo), true);
             }
         }
     }
+    RawEnt *e = l.e;
+    uint32_t n = l.n, lost = l.lost;
     uint64_t base = n ? ~0ull : 0;
     for (uint32_t k = 0; k < n; k++) {
         base = e[k].gpu < base ? e[k].gpu : base;
@@ -8119,6 +8148,25 @@ static void raw_build(DkCmdBuf cb)
             e[m++] = e[k];
         } else {
             lost++;
+        }
+    }
+    /* More entries than the table holds: o2n_raw_pick keeps those by an
+       address the runtime handed out before those by a CPU address. */
+    if (m > RAW_ENTRIES - 1) {
+        uint32_t cpu_out, tail_out;
+        m = o2n_raw_pick(e, m, RAW_ENTRIES - 1, &cpu_out, &tail_out);
+        lost += tail_out;
+        m1 = 0;
+        for (uint32_t k = 0; k < m; k++) {
+            m1 += e[k].win;
+        }
+        static uint32_t told_cpu;
+        if (cpu_out > told_cpu) {
+            told_cpu = cpu_out * 2;
+            O2N_ERR("NVN: raw global memory: %u entries for a pool table of %u: %u by a pool's "
+                    "CPU address left out (shader accesses through those CPU addresses do "
+                    "nothing)",
+                    m + cpu_out + tail_out, RAW_ENTRIES - 1, cpu_out);
         }
     }
     base1 = m1 ? base1 : 0;
@@ -8173,7 +8221,7 @@ static void raw_build(DkCmdBuf cb)
     g_raw_slot = s;
     g_raw_base = base;
     g_raw_base1 = base1;
-    free(e);
+    free(l.e);
 }
 
 /* The raw tables made on first need and built again (at most once a frame)

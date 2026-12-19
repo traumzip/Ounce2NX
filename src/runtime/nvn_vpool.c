@@ -43,6 +43,7 @@
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/nvn_vmap.h"
+#include "o2n/rawsel.h"
 
 #define ONCE_AT(level, ...)                                                                        \
     do {                                                                                           \
@@ -250,6 +251,9 @@ static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
         __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
         return;
     }
+    if (!vp->sparse) {
+        o2n_nvn_raw_changed(); /* its pages leave raw global memory's table */
+    }
     if (g_as) {
         unmap_at(v->gpu + e->r.voff);
         for (int x = 0; x < XR_N; x++) {
@@ -362,6 +366,9 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
     dkind_note(vp, r->voff, r->voff + r->size, 0); /* generic in the depth range */
     vp->n++;
     __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
+    if (!vp->sparse) {
+        o2n_nvn_raw_changed(); /* its pages join raw global memory's table */
+    }
     return 0;
 }
 
@@ -433,6 +440,50 @@ static NvnPoolHost *phys_pool(uint32_t vslot, uint32_t pslot)
         return NULL;
     }
     return p;
+}
+
+/* A sparse range is passed whole: its pages that are not mapped read 0
+   and drop writes, as a raw access that misses the table does, and the
+   whole range already holds a run mapped after the table was built (it is
+   built at most once a frame). A plain range, used when a sparse one was
+   refused, faults on its holes and on runs not mapped yet: there only the
+   mapped runs go in, so an access elsewhere misses the table and does
+   nothing. The runs are kept in no order (run_unmap moves the last one into
+   the gap), so they are sorted and merged into a list of their own: a pool
+   mapped whole, run after run, is one part, as its whole range was.
+   Without memory for the list, each run is passed alone. */
+void o2n_nvn_vpool_mapped(uint32_t slot, void (*add)(void *ctx, uint64_t gpu, uint64_t size),
+                          void *ctx)
+{
+    const NvnPoolHost *v = &g_nvn.pools[slot - 1];
+    const struct NvnVPool *vp = v->vp;
+    if (vp && vp->sparse) {
+        add(ctx, v->gpu, v->size);
+        return;
+    }
+    if (!vp || !vp->n) {
+        return;
+    }
+    O2nRawSpan *s = malloc(sizeof(*s) * vp->n);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < vp->n; i++) {
+        const VpRun *e = &vp->run[i];
+        if (e->pending) {
+            continue;
+        }
+        if (s) {
+            s[n++] = (O2nRawSpan){e->r.voff, e->r.voff + e->r.size};
+        } else {
+            add(ctx, v->gpu + e->r.voff, e->r.size);
+        }
+    }
+    if (s) {
+        n = o2n_raw_merge(s, n);
+        for (uint32_t i = 0; i < n; i++) {
+            add(ctx, v->gpu + s[i].lo, s[i].hi - s[i].lo);
+        }
+        free(s);
+    }
 }
 
 /* --- the alias when page mapping does not work ------------------------------------ */

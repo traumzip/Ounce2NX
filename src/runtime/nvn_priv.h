@@ -1226,6 +1226,10 @@ bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t 
 extern O2nSpanSet g_nvn_gpu_spans;
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off);
 void o2n_nvn_gpu_span_drop(uint32_t slot);
+/* What raw global memory's table is made of changed in a way the spans do
+   not show (a run mapped or unmapped in a virtual pool's plain range): it
+   is made again (nvn_dk.c raw_refresh). Service thread. */
+void o2n_nvn_raw_changed(void);
 /* Buffer addresses in 2 MiB the game's pool memory shares (game threads add
    up; the frame pacing report reads them): looked up, found by the index's
    binary search or by the walk over every pool, and the ticks they took. */
@@ -1357,6 +1361,12 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 /* Maps the runs of virtual pool slot under [off, off + size) that wait for
    their first use (service thread). */
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
+/* The parts of virtual pool slot's own range that raw global memory's
+   table gets (nvn_dk.c raw_build), each passed to add as (GPU address,
+   bytes): a sparse range whole, a plain one only where runs are mapped.
+   Service thread. */
+void o2n_nvn_vpool_mapped(uint32_t slot, void (*add)(void *ctx, uint64_t gpu, uint64_t size),
+                          void *ctx);
 /* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
    memory never mapped, or given back (o2n/giveback.h). */
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);

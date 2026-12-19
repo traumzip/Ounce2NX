@@ -21,6 +21,7 @@ Everything here builds on the PC too.
 | `nvn_cmd.c` | NVN command buffer records: write on game threads, walk at submit |
 | `nvn_fmt.c` | NVN formats as deko3d image and vertex formats |
 | `nvn_vmap.c` | NVN virtual pool rules: request checks, mapped runs, storage classes |
+| `rawsel.c` | Raw global memory's pool table: which rows to keep, virtual pool runs merged |
 | `fpsblock.c` | The NX-FPS block for frame rate overlays: find it, update it per present |
 | `textdraw.c` | Text on a pixel buffer, for the status strip |
 | `log.c` | Lock-free log ring: any thread writes, one thread drains |
