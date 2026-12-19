@@ -8302,6 +8302,207 @@ static NvnShader *prog_stage_shader(uint32_t slot, uint32_t st)
     return NULL;
 }
 
+/* The bindings of shader s, from the game's bindings of NVN stage ns; a
+   graphics stage through the bind cache when cache is set. One shader at a
+   time, so that a caller other than emit_bindings can bind a shader that is
+   not the one bound at its stage (a mesh shader's compute form, later). */
+static void emit_shader(DkCmdBuf cb, NvnReplayState *rs, NvnShader *s, uint32_t ns, bool cache,
+                        uint32_t qi)
+{
+    DkStage st = (DkStage)s->dk_stage;
+    const bool compute = st == DkStage_Compute;
+    const uint8_t miss = compute ? 2 : 1;
+    /* A graphics stage's bindings are gathered, then sent in runs of
+       adjacent slots, one deko3d call a run (bc_send): a call for each
+       binding costs the CPU a call's set-up each, and each texture call
+       also a macro on the GPU. With the bind cache only the changed
+       ones are sent. Compute sends each binding at once. */
+    StageBinds want_s, *want = NULL;
+    if (cache && qi < NVN_MAX_QUEUES && st < DkStage_MaxGraphics) {
+        /* Only the masks (not all 688 bytes, for each stage of each
+           draw): bc_send reads a slot only where its bit is set. */
+        want_s.ubo_m = want_s.sbuf_m = want_s.tex_m = want_s.img_m = 0;
+        want = &want_s;
+    }
+    /* The support buffer: one block for every shader, at binding 0,
+       which is its alone. A graphics stage keeps it once a submit has
+       bound it (its viewport fields change through the 3D engine, not
+       through a bind): binding it again for each stage of each draw
+       would add a bind call to every one. Compute binds all it uses
+       each time (it may run on another queue). */
+    bool keeps = want != NULL;
+    if (g_support && !(keeps && (rs->support_sent & (1u << st)))) {
+        DkBufExtents sb = {dkMemBlockGetGpuAddr(g_support), SUPPORT_SIZE};
+        bind_ubo(cb, want, st, 0, sb);
+        rs->support_sent |= keeps ? (uint8_t)(1u << st) : 0;
+    }
+    for (uint32_t k = 0; k < s->ncbuf; k++) {
+        /* The pack names the hardware constant bank (nvn_pack.h). */
+        uint32_t bank = s->cbuf[k].slot;
+        DkBufExtents e = {0, 0};
+        if (bank >= O2N_PACK_CBUF_GAME && bank < O2N_PACK_CBUF_GAME + 16) {
+            uint32_t slot = bank - O2N_PACK_CBUF_GAME;
+            uint64_t usz = rs->ubo[ns][slot][1];
+            /* The hardware's limit for one uniform buffer: 64 KiB. */
+            e = (DkBufExtents){rs->ubo[ns][slot][0], usz > 0x10000 ? 0x10000u : (uint32_t)usz};
+        } else if (bank == O2N_PACK_CBUF_OWN) {
+            e = (DkBufExtents){s->c1_gpu, s->c1_size};
+        } else if (bank == 0) {
+            e = c0_stage(cb, rs, st, ns);
+        } else if (bank == O2N_PACK_CBUF_C2) {
+            e = c2_stage(cb, rs, st, ns);
+        } else if (bank == O2N_PACK_CBUF_PUSH) {
+            e = push_stage(cb, rs, st);
+        }
+        if (e.addr && e.size) {
+            if (bank >= O2N_PACK_CBUF_GAME && bank < O2N_PACK_CBUF_GAME + 16) {
+                note_uncached_buf(e.addr, 3, "uniform");
+            }
+            bind_ubo(cb, want, st, s->cbuf[k].binding, e);
+            if (!s->cbuf[k].binding) {
+                rs->support_sent &= (uint8_t)~(1u << st); /* not the pack's layout */
+            }
+        } else if (bank && g_unbound_cbuf < 8) {
+            g_unbound_cbuf++;
+            O2N_INFO("NVN: shader %016lx (deko3d stage %u) reads constant bank %u: %s",
+                     (unsigned long)s->key, s->dk_stage, bank,
+                     bank == O2N_PACK_CBUF_OWN  ? "its own constants were not kept"
+                     : bank == O2N_PACK_CBUF_C2 ? "the block for it failed"
+                                                : "the game bound no uniform buffer at that "
+                                                  "slot (bank - 3)");
+        }
+    }
+    for (uint32_t k = 0; k < s->nsbuf; k++) {
+        uint32_t slot = s->sbuf[k].slot;
+        /* A uniform buffer read through global memory (nvn_pack.h
+           O2N_PACK_SBUF_FROM_UBO), bound as a storage buffer. */
+        bool from_ubo = slot != O2N_SBUF_NONE && (slot & ~15u) == O2N_PACK_SBUF_FROM_UBO;
+        if (slot >= O2N_PACK_SBUF_POOLS && slot <= O2N_PACK_SBUF_RAW2) {
+            bool two = false;
+            for (uint32_t j = 0; j < s->nsbuf; j++) {
+                two |= s->sbuf[j].slot == O2N_PACK_SBUF_RAW2;
+            }
+            DkBufExtents e = raw_stage(cb, slot, two);
+            if (e.addr && e.size) {
+                bind_sbuf(cb, want, st, s->sbuf[k].binding, e);
+            }
+            /* Up to 8 notes, 300 frames apart at least. */
+            static uint32_t raw_told;
+            static uint64_t raw_told_at;
+            if (slot == O2N_PACK_SBUF_POOLS && raw_told < 8 && g_o2n_gfx.diagnostics &&
+                (!raw_told || g_presents_seen >= raw_told_at + 300)) {
+                raw_told++;
+                raw_told_at = g_presents_seen;
+                raw_note(rs, s, ns);
+            }
+            continue;
+        }
+        if (from_ubo) {
+            slot &= 15;
+        } else if (slot >= 16) {
+            continue; /* O2N_SBUF_NONE: no game slot */
+        }
+        uint64_t sz = from_ubo ? rs->ubo[ns][slot][1] : rs->ssbo[ns][slot][1];
+        DkBufExtents e = {from_ubo ? rs->ubo[ns][slot][0] : rs->ssbo[ns][slot][0],
+                          sz > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)sz};
+        /* Size 0 at an address is bound as it is: the Switch 2's code
+           does not check a storage buffer's size either. */
+        if ((!e.addr || !e.size) && g_unbound_sbuf < 8) {
+            g_unbound_sbuf++;
+            O2N_INFO("NVN: shader %016lx (deko3d stage %u) reads %s slot %u: the game "
+                     "bound %s there (size %lu)",
+                     (unsigned long)s->key, s->dk_stage, from_ubo ? "uniform" : "storage",
+                     slot, e.addr ? "a buffer of size 0" : "no buffer",
+                     (unsigned long)e.size);
+        }
+        if (!e.addr) {
+            /* No buffer: the zeroed stand-in. A shader may read and
+               write such a slot only under conditions on its constants
+               and other buffers. Without the stand-in the work is
+               skipped (sbuf_skip). */
+            e = (DkBufExtents){standin_block(), STANDIN_SIZE};
+            if (!e.addr && compute) {
+                rs->sbuf_missing |= miss;
+            } else if (!e.addr && st < DkStage_MaxGraphics) {
+                rs->gsbuf_miss |= (uint8_t)(1u << st);
+            }
+        }
+        /* The binding starts at the game's address, aligned or not: the
+           translated code takes its offsets from that address, both
+           those it knows and those it matches at run time against bank
+           0's table (c0_stage). Packs translated before the second rule
+           (third_party/ryujinx-shader/README.md) round the address of a
+           matched access down to 16 bytes. */
+        if (e.addr) {
+            /* Storage buffers take the shader's atomics, which the GPU
+               does in its L2 cache. */
+            int ps = g_o2n_gfx.diagnostics ? note_pool(e.addr) : 0;
+            if (ps > 0) {
+                note_uncached((uint32_t)ps, s->key ^ (uint64_t)s->sbuf[k].binding << 40,
+                              "storage binding %u of shader %016lx at 0x%lx",
+                              s->sbuf[k].binding, (unsigned long)s->key,
+                              (unsigned long)e.addr);
+            }
+            bind_sbuf(cb, want, st, s->sbuf[k].binding, e);
+        }
+    }
+    for (uint32_t k = 0; k < s->ntex; k++) {
+        uint32_t sl = s->tex[k].slot;
+        /* A texture read of an image slot (TXQ on an image): the image
+           handle is the texture handle with sampler 0. */
+        DkResHandle h = (sl & O2N_PACK_TEX_FROM_IMAGE) ? (DkResHandle)rs->img[ns][sl & 7]
+                                                      : (DkResHandle)rs->tex[ns][sl & 31];
+        if (g_o2n_gfx.diagnostics) {
+            tex0_check(rs, s, s->tex[k].binding, sl, (uint32_t)h, false);
+            note_pitch(rs, s, s->tex[k].binding, (uint32_t)h);
+        }
+        mk_tex(qi, compute, (uint32_t)h, false);
+        bind_tex(cb, want, st, s->tex[k].binding, h, false);
+    }
+    for (uint32_t k = 0; k < s->nc2tex; k++) {
+        /* A handle the shader makes from bank 2's words (nvn_pack.h
+           O2N_PACK_C2_*): a separate texture and sampler, or a texture
+           word alone. */
+        const NvnC2Tex *t = &s->c2tex[k];
+        uint32_t h = c2_word(rs, ns, t->tex);
+        if (t->kind == O2N_PACK_C2_SAMPLER) {
+            h |= c2_word(rs, ns, t->samp);
+        } else if (t->kind == O2N_PACK_C2_SAMP_ID) {
+            h |= c2_word(rs, ns, t->samp) << 20;
+        } else if (t->kind == O2N_PACK_C2_SAMP_IMM) {
+            h |= (uint32_t)t->samp << 20;
+        }
+        if (g_o2n_gfx.diagnostics) {
+            tex0_check(rs, s, t->binding, 0x100u | t->tex, h, false);
+            note_pitch(rs, s, t->binding, h);
+        }
+        mk_tex(qi, compute, h, false);
+        bind_tex(cb, want, st, t->binding, (DkResHandle)h, false);
+    }
+    for (uint32_t k = 0; k < s->nimg; k++) {
+        DkResHandle h = (DkResHandle)rs->img[ns][s->img[k].slot & 7];
+        if (h && g_img_notes < IMG_NOTES_MAX) {
+            note_image(s, k, h);
+        }
+        if (g_o2n_gfx.diagnostics) {
+            tex0_check(rs, s, s->img[k].binding, s->img[k].slot, (uint32_t)h, true);
+        }
+        mk_tex(qi, compute, (uint32_t)h, true);
+        bind_tex(cb, want, st, s->img[k].binding, h, true);
+    }
+    if (want) {
+        StageBinds *have = g_bind_cache ? &g_bc[qi][st] : NULL;
+        bc_send(cb, st, 0, want->ubo, want->ubo_m, have ? have->ubo : NULL,
+                have ? &have->ubo_m : NULL, DK_NUM_UNIFORM_BUFS, sizeof(DkBufExtents));
+        bc_send(cb, st, 1, want->sbuf, want->sbuf_m, have ? have->sbuf : NULL,
+                have ? &have->sbuf_m : NULL, DK_NUM_STORAGE_BUFS, sizeof(DkBufExtents));
+        bc_send(cb, st, 2, want->tex, want->tex_m, have ? have->tex : NULL,
+                have ? &have->tex_m : NULL, DK_NUM_TEXTURE_BINDINGS, sizeof(DkResHandle));
+        bc_send(cb, st, 3, want->img, want->img_m, have ? have->img : NULL,
+                have ? &have->img_m : NULL, DK_NUM_IMAGE_BINDINGS, sizeof(DkResHandle));
+    }
+}
+
 static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
 {
     /* Each stage's shader from the program bound at that stage. */
@@ -8345,199 +8546,10 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
         if (!s) {
             continue;
         }
-        DkStage st = (DkStage)s->dk_stage;
         uint32_t ns = 0;
         for (; ns < NVN_STAGES && k_dk_stage[ns] != s->dk_stage; ns++) {
         }
-        /* A graphics stage's bindings are gathered, then sent in runs of
-           adjacent slots, one deko3d call a run (bc_send): a call for each
-           binding costs the CPU a call's set-up each, and each texture call
-           also a macro on the GPU. With the bind cache only the changed
-           ones are sent. Compute sends each binding at once. */
-        StageBinds want_s, *want = NULL;
-        if (!compute && qi < NVN_MAX_QUEUES && st < DkStage_MaxGraphics) {
-            /* Only the masks (not all 688 bytes, for each stage of each
-               draw): bc_send reads a slot only where its bit is set. */
-            want_s.ubo_m = want_s.sbuf_m = want_s.tex_m = want_s.img_m = 0;
-            want = &want_s;
-        }
-        /* The support buffer: one block for every shader, at binding 0,
-           which is its alone. A graphics stage keeps it once a submit has
-           bound it (its viewport fields change through the 3D engine, not
-           through a bind): binding it again for each stage of each draw
-           would add a bind call to every one. Compute binds all it uses
-           each time (it may run on another queue). */
-        bool keeps = !compute && qi < NVN_MAX_QUEUES && st < DkStage_MaxGraphics;
-        if (g_support && !(keeps && (rs->support_sent & (1u << st)))) {
-            DkBufExtents sb = {dkMemBlockGetGpuAddr(g_support), SUPPORT_SIZE};
-            bind_ubo(cb, want, st, 0, sb);
-            rs->support_sent |= keeps ? (uint8_t)(1u << st) : 0;
-        }
-        for (uint32_t k = 0; k < s->ncbuf; k++) {
-            /* The pack names the hardware constant bank (nvn_pack.h). */
-            uint32_t bank = s->cbuf[k].slot;
-            DkBufExtents e = {0, 0};
-            if (bank >= O2N_PACK_CBUF_GAME && bank < O2N_PACK_CBUF_GAME + 16) {
-                uint32_t slot = bank - O2N_PACK_CBUF_GAME;
-                uint64_t usz = rs->ubo[ns][slot][1];
-                /* The hardware's limit for one uniform buffer: 64 KiB. */
-                e = (DkBufExtents){rs->ubo[ns][slot][0], usz > 0x10000 ? 0x10000u : (uint32_t)usz};
-            } else if (bank == O2N_PACK_CBUF_OWN) {
-                e = (DkBufExtents){s->c1_gpu, s->c1_size};
-            } else if (bank == 0) {
-                e = c0_stage(cb, rs, st, ns);
-            } else if (bank == O2N_PACK_CBUF_C2) {
-                e = c2_stage(cb, rs, st, ns);
-            } else if (bank == O2N_PACK_CBUF_PUSH) {
-                e = push_stage(cb, rs, st);
-            }
-            if (e.addr && e.size) {
-                if (bank >= O2N_PACK_CBUF_GAME && bank < O2N_PACK_CBUF_GAME + 16) {
-                    note_uncached_buf(e.addr, 3, "uniform");
-                }
-                bind_ubo(cb, want, st, s->cbuf[k].binding, e);
-                if (!s->cbuf[k].binding) {
-                    rs->support_sent &= (uint8_t)~(1u << st); /* not the pack's layout */
-                }
-            } else if (bank && g_unbound_cbuf < 8) {
-                g_unbound_cbuf++;
-                O2N_INFO("NVN: shader %016lx (deko3d stage %u) reads constant bank %u: %s",
-                         (unsigned long)s->key, s->dk_stage, bank,
-                         bank == O2N_PACK_CBUF_OWN  ? "its own constants were not kept"
-                         : bank == O2N_PACK_CBUF_C2 ? "the block for it failed"
-                                                    : "the game bound no uniform buffer at that "
-                                                      "slot (bank - 3)");
-            }
-        }
-        for (uint32_t k = 0; k < s->nsbuf; k++) {
-            uint32_t slot = s->sbuf[k].slot;
-            /* A uniform buffer read through global memory (nvn_pack.h
-               O2N_PACK_SBUF_FROM_UBO), bound as a storage buffer. */
-            bool from_ubo = slot != O2N_SBUF_NONE && (slot & ~15u) == O2N_PACK_SBUF_FROM_UBO;
-            if (slot >= O2N_PACK_SBUF_POOLS && slot <= O2N_PACK_SBUF_RAW2) {
-                bool two = false;
-                for (uint32_t j = 0; j < s->nsbuf; j++) {
-                    two |= s->sbuf[j].slot == O2N_PACK_SBUF_RAW2;
-                }
-                DkBufExtents e = raw_stage(cb, slot, two);
-                if (e.addr && e.size) {
-                    bind_sbuf(cb, want, st, s->sbuf[k].binding, e);
-                }
-                /* Up to 8 notes, 300 frames apart at least. */
-                static uint32_t raw_told;
-                static uint64_t raw_told_at;
-                if (slot == O2N_PACK_SBUF_POOLS && raw_told < 8 && g_o2n_gfx.diagnostics &&
-                    (!raw_told || g_presents_seen >= raw_told_at + 300)) {
-                    raw_told++;
-                    raw_told_at = g_presents_seen;
-                    raw_note(rs, s, ns);
-                }
-                continue;
-            }
-            if (from_ubo) {
-                slot &= 15;
-            } else if (slot >= 16) {
-                continue; /* O2N_SBUF_NONE: no game slot */
-            }
-            uint64_t sz = from_ubo ? rs->ubo[ns][slot][1] : rs->ssbo[ns][slot][1];
-            DkBufExtents e = {from_ubo ? rs->ubo[ns][slot][0] : rs->ssbo[ns][slot][0],
-                              sz > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)sz};
-            /* Size 0 at an address is bound as it is: the Switch 2's code
-               does not check a storage buffer's size either. */
-            if ((!e.addr || !e.size) && g_unbound_sbuf < 8) {
-                g_unbound_sbuf++;
-                O2N_INFO("NVN: shader %016lx (deko3d stage %u) reads %s slot %u: the game "
-                         "bound %s there (size %lu)",
-                         (unsigned long)s->key, s->dk_stage, from_ubo ? "uniform" : "storage",
-                         slot, e.addr ? "a buffer of size 0" : "no buffer",
-                         (unsigned long)e.size);
-            }
-            if (!e.addr) {
-                /* No buffer: the zeroed stand-in. A shader may read and
-                   write such a slot only under conditions on its constants
-                   and other buffers. Without the stand-in the work is
-                   skipped (sbuf_skip). */
-                e = (DkBufExtents){standin_block(), STANDIN_SIZE};
-                if (!e.addr && compute) {
-                    rs->sbuf_missing |= miss;
-                } else if (!e.addr) {
-                    rs->gsbuf_miss |= (uint8_t)(1u << sti);
-                }
-            }
-            /* The binding starts at the game's address, aligned or not: the
-               translated code takes its offsets from that address, both
-               those it knows and those it matches at run time against bank
-               0's table (c0_stage). Packs translated before the second rule
-               (third_party/ryujinx-shader/README.md) round the address of a
-               matched access down to 16 bytes. */
-            if (e.addr) {
-                /* Storage buffers take the shader's atomics, which the GPU
-                   does in its L2 cache. */
-                int ps = g_o2n_gfx.diagnostics ? note_pool(e.addr) : 0;
-                if (ps > 0) {
-                    note_uncached((uint32_t)ps, s->key ^ (uint64_t)s->sbuf[k].binding << 40,
-                                  "storage binding %u of shader %016lx at 0x%lx",
-                                  s->sbuf[k].binding, (unsigned long)s->key,
-                                  (unsigned long)e.addr);
-                }
-                bind_sbuf(cb, want, st, s->sbuf[k].binding, e);
-            }
-        }
-        for (uint32_t k = 0; k < s->ntex; k++) {
-            uint32_t sl = s->tex[k].slot;
-            /* A texture read of an image slot (TXQ on an image): the image
-               handle is the texture handle with sampler 0. */
-            DkResHandle h = (sl & O2N_PACK_TEX_FROM_IMAGE) ? (DkResHandle)rs->img[ns][sl & 7]
-                                                          : (DkResHandle)rs->tex[ns][sl & 31];
-            if (g_o2n_gfx.diagnostics) {
-                tex0_check(rs, s, s->tex[k].binding, sl, (uint32_t)h, false);
-                note_pitch(rs, s, s->tex[k].binding, (uint32_t)h);
-            }
-            mk_tex(qi, compute, (uint32_t)h, false);
-            bind_tex(cb, want, st, s->tex[k].binding, h, false);
-        }
-        for (uint32_t k = 0; k < s->nc2tex; k++) {
-            /* A handle the shader makes from bank 2's words (nvn_pack.h
-               O2N_PACK_C2_*): a separate texture and sampler, or a texture
-               word alone. */
-            const NvnC2Tex *t = &s->c2tex[k];
-            uint32_t h = c2_word(rs, ns, t->tex);
-            if (t->kind == O2N_PACK_C2_SAMPLER) {
-                h |= c2_word(rs, ns, t->samp);
-            } else if (t->kind == O2N_PACK_C2_SAMP_ID) {
-                h |= c2_word(rs, ns, t->samp) << 20;
-            } else if (t->kind == O2N_PACK_C2_SAMP_IMM) {
-                h |= (uint32_t)t->samp << 20;
-            }
-            if (g_o2n_gfx.diagnostics) {
-                tex0_check(rs, s, t->binding, 0x100u | t->tex, h, false);
-                note_pitch(rs, s, t->binding, h);
-            }
-            mk_tex(qi, compute, h, false);
-            bind_tex(cb, want, st, t->binding, (DkResHandle)h, false);
-        }
-        for (uint32_t k = 0; k < s->nimg; k++) {
-            DkResHandle h = (DkResHandle)rs->img[ns][s->img[k].slot & 7];
-            if (h && g_img_notes < IMG_NOTES_MAX) {
-                note_image(s, k, h);
-            }
-            if (g_o2n_gfx.diagnostics) {
-                tex0_check(rs, s, s->img[k].binding, s->img[k].slot, (uint32_t)h, true);
-            }
-            mk_tex(qi, compute, (uint32_t)h, true);
-            bind_tex(cb, want, st, s->img[k].binding, h, true);
-        }
-        if (want) {
-            StageBinds *have = g_bind_cache ? &g_bc[qi][st] : NULL;
-            bc_send(cb, st, 0, want->ubo, want->ubo_m, have ? have->ubo : NULL,
-                    have ? &have->ubo_m : NULL, DK_NUM_UNIFORM_BUFS, sizeof(DkBufExtents));
-            bc_send(cb, st, 1, want->sbuf, want->sbuf_m, have ? have->sbuf : NULL,
-                    have ? &have->sbuf_m : NULL, DK_NUM_STORAGE_BUFS, sizeof(DkBufExtents));
-            bc_send(cb, st, 2, want->tex, want->tex_m, have ? have->tex : NULL,
-                    have ? &have->tex_m : NULL, DK_NUM_TEXTURE_BINDINGS, sizeof(DkResHandle));
-            bc_send(cb, st, 3, want->img, want->img_m, have ? have->img : NULL,
-                    have ? &have->img_m : NULL, DK_NUM_IMAGE_BINDINGS, sizeof(DkResHandle));
-        }
+        emit_shader(cb, rs, s, ns, !compute, qi);
     }
     if (!compute) {
         rs->sbuf_missing = (uint8_t)((rs->sbuf_missing & ~1u) | (rs->gsbuf_miss ? 1u : 0u));
