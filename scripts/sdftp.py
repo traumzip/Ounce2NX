@@ -1679,8 +1679,13 @@ def push_exefs(card, exefs, game, version, hide=()):
         die("%s does not look like an ExeFS (main and main.npdm required)" % exefs)
     dest = "%s/games/%s/%s" % (ROOT, game, sub)
     print("ExeFS -> %s" % dest)
+    # The runtime reads only LZ4 or plain NSO segments. A ZBIC-compressed
+    # module goes as a checked plain copy (build/prepared-exefs/); the dump
+    # itself is not changed. Every other file goes as it is.
+    sys.path.insert(0, os.path.join(REPO, "tools", "host"))
+    from o2n_zbic import prepared_path
     for m in files:
-        card.put(os.path.join(exefs, m), dest + "/" + m, full=True)
+        card.put(prepared_path(os.path.join(exefs, m)), dest + "/" + m, full=True)
 
 
 def cmd_push_exefs(card, args):

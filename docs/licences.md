@@ -52,3 +52,11 @@ Texts that no fetched source carries as a file of its own are in
   cannot be combined with. It is built against Mbed TLS 2.16.12 instead,
   used under the GPL-2.0-or-later.
 - The AppImage's Python has no `dbm`, `tkinter` or IDLE.
+
+## ZBIC decoder
+
+The host tools build and load the GPL-2.0 ZBIC decoder from
+[`third_party/zbic`](../third_party/zbic/PROVENANCE.md) when they read an NSO
+whose segments are ZBIC-compressed. Its complete source and licence text are
+there, and the build command is in `tools/host/o2n_zbic.py`. No binary of it
+is shipped, and it is not linked into the Switch runtime.

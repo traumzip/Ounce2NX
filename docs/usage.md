@@ -299,3 +299,12 @@ python3 -I scripts/sdftp.py pull-logs --game <profile>
 
 Each game keeps its logs in `games/<folder>/logs/` on the SD card.
 `last.log` is the latest start, `prev.log` the one before.
+
+## ZBIC executables
+
+Some games' NSO files (`main` and others in ExeFS) compress their segments
+with ZBIC instead of LZ4. The shader extractor reads them: on first use it
+builds the decoder in `third_party/zbic` with the host's `cc` (Linux or WSL:
+the `build-essential` package). `sdftp.py` sends such a module to the console
+as a plain copy it writes under `build/prepared-exefs/`, after checking each
+segment's size and hash; the dump itself is never changed.

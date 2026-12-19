@@ -693,7 +693,8 @@ def linkdata_shaders(path, label, found):
 
 def nso_image(path):
     """An NSO's memory image: text, rodata and data at their memory offsets,
-    each LZ4-compressed when its flag (bits 0..2 of +0x0c) is set, and
+    each compressed when its flag (bits 0..2 of +0x0c) is set (LZ4, or ZBIC
+    when bit 7 is set), and
     checked against the SHA-256 in the header when bits 3..5 say so. A file
     cut short or damaged is a ValueError that says so."""
     with open(path, "rb") as f:
@@ -712,7 +713,14 @@ def nso_image(path):
         raw = d[foff:foff + csize]
         if flags & (1 << i):
             try:
-                seg = lz4_block(raw, size)
+                if flags & 0x80:
+                    # Newer NSOs compress their segments with ZBIC (a zstd
+                    # variant) instead of LZ4: tools/host/o2n_zbic.py.
+                    sys.path.insert(0, os.path.join(HERE, "..", "host"))
+                    from o2n_zbic import decompress as zbic_decompress
+                    seg = zbic_decompress(bytes(raw), size)
+                else:
+                    seg = lz4_block(raw, size)
             except Exception as e:
                 raise ValueError("%s is damaged: its %s does not decompress (%s). Copy the dump "
                                  "again." % (path, name, e)) from None
