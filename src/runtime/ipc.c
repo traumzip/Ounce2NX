@@ -216,15 +216,16 @@ typedef struct {
        session (and clones), whose Switch 2 commands are answered here.
        SESS_FS: its "fsp-srv" session, whose clones it shares (fs_clone).
        SESS_AOC: its "aoc:u" session (and clones) while DLC is served
-       (aoc_command). */
+       (aoc_command).
+       SESS_BSD: its "bsd:s" or "bsd:u" session, whose clones it shares too. */
     uint8_t kind;
-    /* SESS_FS: game references to this session beyond the first, one per
+    /* SESS_FS, SESS_BSD: game references to this session beyond the first, one per
        clone the runtime answered with the same handle. Closing one of them
        drops a reference; only the last close reaches the kernel. */
     uint16_t aliases;
 } Sess;
 
-enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC };
+enum { SESS_PLAIN = 0, SESS_AUD, SESS_RO, SESS_PL, SESS_FS, SESS_AOC, SESS_BSD };
 
 /* Domain objects whose interface is known: roots of known services, the
    objects known getters returned, and the runtime's local objects. Keyed by
@@ -2819,8 +2820,17 @@ bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn
    one session. The game's RomFS does not go through these sessions (the
    runtime serves fsp-srv 200). A close of a shared session (the close
    request and the CloseHandle that follows) drops one reference. The last
-   one closes it for real. */
-static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
+   one closes it for real.
+   bsd:s and bsd:u the same way. The system's socket service, bsdsocket,
+   has a fixed number of sessions for all programs, and when it has none
+   left it aborts and takes the whole console to the fatal screen. Zelda:
+   Ocarina of Time's SDK opens bsd:s and clones it 9 times: 10 sessions in
+   bsdsocket for one game, beside those of other programs (an FTP server).
+   This sharing only keeps the game from using up bsdsocket's sessions;
+   it does not open, allow or make any network use. Socket calls on the one
+   session are queued by the kernel, so a blocking call holds the game's
+   other socket calls back until it returns. */
+static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap, bool bsd)
 {
     uint32_t h = c->handle, refs = 0;
     if (cap < 64 || !sess_alias_add(h, &refs)) {
@@ -2831,10 +2841,10 @@ static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
         return false;
     }
     c->local = true;
-    if (first_seen(O2N_IF_NONE, c->req.cmd, 8)) {
+    if (first_seen(O2N_IF_NONE, c->req.cmd + (bsd ? 16 : 0), 8)) {
         O2N_INFO("ipc %s: clone (control %u) answered with the same session, so the game holds "
-                 "one fsp-srv session in ams.mitm, not one per clone (%u extra references now)",
-                 c->name, c->req.cmd, refs);
+                 "one %s session, not one per clone (%u extra references now)",
+                 c->name, c->req.cmd, bsd ? "bsdsocket" : "fsp-srv (in ams.mitm)", refs);
     }
     return true;
 }
@@ -2936,7 +2946,7 @@ void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us)
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
-    /* The close request of a shared fsp-srv session: the session stays open
+    /* The close request of a shared fsp-srv or bsd session: the session stays open
        for the game's other references (fs_clone). */
     if (c->parsed && c->req.type == 2 && sess_aliases(c->handle)) {
         c->local = true;
@@ -2945,8 +2955,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     }
     uint8_t kind = c->parsed && c->req.cmif && !c->req.tipc ? sess_kind(c->handle) : SESS_PLAIN;
     c->fs = kind == SESS_FS;
-    if (kind == SESS_FS && c->req.control && (c->req.cmd == 2 || c->req.cmd == 4)) {
-        return fs_clone(c, msg, cap);
+    if ((kind == SESS_FS || kind == SESS_BSD) && c->req.control &&
+        (c->req.cmd == 2 || c->req.cmd == 4)) {
+        return fs_clone(c, msg, cap, kind == SESS_BSD);
     }
     if (kind == SESS_RO && !c->req.control && !c->req.domain) {
         return ro_command(c, msg, cap);
@@ -3233,6 +3244,9 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
                 sess_set_kind(h, SESS_FS);
             } else if (o2n_strcmp(c->sm_name, "aoc:u") == 0 && dlc_served()) {
                 sess_set_kind(h, SESS_AOC);
+            } else if (o2n_strcmp(c->sm_name, "bsd:s") == 0 ||
+                       o2n_strcmp(c->sm_name, "bsd:u") == 0) {
+                sess_set_kind(h, SESS_BSD);
             }
         } else if (!resp.domain) {
             char sub[O2N_IPC_NAME_MAX];
