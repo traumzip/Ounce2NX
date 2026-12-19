@@ -148,6 +148,48 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## A smaller fog grid
+
+Some games keep their fog in 3D textures and fill them on the compute queue
+every frame, over the part of the textures a scale in their constants asks
+for. Zelda: Ocarina of Time does, and those passes are among the dearest
+of its frame. The runtime can write a smaller scale where the game keeps
+it, so the game's own shaders fill, and read, fewer cells:
+
+```
+gpu_fog_grid = 50
+gpu_fog_grid_cells = 128 72 96
+gpu_fog_grid_fog = 2 24.xyw 32
+gpu_fog_grid_env = 1 95.xyz 96
+gpu_fog_grid_shaders = start <key> <key> <key> <key>
+gpu_fog_grid_shaders = fill <key> <key> ...
+gpu_fog_grid_shaders = after 0 <key> <key> <key>
+```
+
+`gpu_fog_grid` is the percentage of the game's grid kept each way, 50 to
+90 (50 is a quarter of the cells in all, and the fog's edges look
+coarser), or `alternate`: 70 and the game's own in turns, a frame pacing
+summary each, to compare them. The other lines say where the grid is:
+
+- `gpu_fog_grid_cells`: the textures' size in cells, each way.
+- `gpu_fog_grid_fog` and `gpu_fog_grid_env`: the two uniform buffers that
+  hold the scale, the one the filling shaders read and the one the shaders
+  that sample the fog read, as the filling shaders have them: their compute
+  slot, the 16-byte vector with the depth slices' near and far ends and
+  power (and which components hold them, in that order), and the vector
+  whose x, y and z are the scale. The two must name the same range, or the
+  game's grid stays.
+- `gpu_fog_grid_shaders`: the compute shaders that begin a frame's fill
+  (`start`) and that fill after them (`fill`), and, with the slot they read
+  the fog buffer from, shaders later in the frame that read it (`after`):
+  if one reads another buffer than the volumes were filled from, the
+  game's grid stays from then on. The lines add up, 16 keys each kind.
+
+Environment buffers bound elsewhere in the frame get the same scale. The
+runtime gives up, with a line in the log, if the game writes a scale with
+GPU commands. Without the lines, or with `gpu_fog_grid = off`, nothing
+changes.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher

@@ -1041,6 +1041,62 @@ def read_skip(path):
     return keys
 
 
+FOG_BUF_RE = re.compile(r"([0-9]|1[0-5]) ([0-9]{1,4})\.[xyzw]{3} ([0-9]{1,4})")
+KEY16_RE = re.compile(r"[0-9a-fA-F]{16}")
+
+
+def read_fog_grid(path):
+    """The profile's 'gpu_fog_grid = off|50..90|alternate' line and the lines
+    that say where the grid is (gpu_fog_grid_cells, _fog, _env, _shaders;
+    docs/profile.md), as game.ini lines; [] without."""
+    out = []
+    lines = read_key_lines(path, "gpu_fog_grid")
+    on = None
+    if lines:
+        at, v = lines[-1]
+        if not (v in ("off", "alternate") or (v.isdigit() and v[0] != "0" and
+                                              50 <= int(v) <= 90)):
+            die("%s: gpu_fog_grid must be off, 50 to 90 or alternate" % at)
+        out.append("gpu_fog_grid = %s" % v)
+        on = (at, v) if v != "off" else None
+    have = set()
+    for key in ("gpu_fog_grid_cells", "gpu_fog_grid_fog", "gpu_fog_grid_env"):
+        lines = read_key_lines(path, key)
+        if not lines:
+            continue
+        at, v = lines[-1]
+        if key == "gpu_fog_grid_cells":
+            w = v.split()
+            ok = len(w) == 3 and all(x.isdigit() and x[0] != "0" and int(x) <= 4096 for x in w)
+            what = "three sizes in cells, 1 to 4096"
+        else:
+            m = FOG_BUF_RE.fullmatch(v)
+            ok = bool(m) and int(m.group(2)) < 4096 and int(m.group(3)) < 4096
+            what = "'<slot 0-15> <vector>.<three of xyzw> <vector>'"
+        if not ok:
+            die("%s: %s must be %s" % (at, key, what))
+        out.append("%s = %s" % (key, v))
+        have.add(key)
+    counts = {"start": 0, "fill": 0, "after": 0}
+    for at, v in read_key_lines(path, "gpu_fog_grid_shaders"):
+        w = v.replace(",", " ").split()
+        role = w[0] if w else ""
+        keys = w[2:] if role == "after" else w[1:]
+        if role not in counts or not keys or not all(KEY16_RE.fullmatch(k) for k in keys) or \
+                (role == "after" and not (w[1].isdigit() and int(w[1]) <= 15)):
+            die("%s: gpu_fog_grid_shaders must be 'start <keys>', 'fill <keys>' or "
+                "'after <slot 0-15> <keys>' (16-digit shader keys)" % at)
+        counts[role] += len(keys)
+        if counts[role] > 16:
+            die("%s: gpu_fog_grid_shaders lists more than 16 %s keys" % (at, role))
+        out.append("gpu_fog_grid_shaders = %s" % " ".join(
+            [role] + ([w[1]] if role == "after" else []) + [k.lower() for k in keys]))
+    if on and (len(have) < 3 or not counts["start"] + counts["fill"]):
+        die("%s: gpu_fog_grid needs gpu_fog_grid_cells, gpu_fog_grid_fog, gpu_fog_grid_env and "
+            "gpu_fog_grid_shaders start or fill lines" % on[0])
+    return out
+
+
 def read_marks(path):
     """The profile's 'gpu_marks = on|off' value (docs/profile.md), or None."""
     lines = read_key_lines(path, "gpu_marks")
@@ -2086,6 +2142,13 @@ def ini_text(profile, exefs=None):
         info += "# Whether ordered-dither tables in shader constants stay (docs/profile.md).\n"
         info += "gpu_ordered_dither = %s\n" % dither
         print("game.ini: gpu_ordered_dither = %s" % dither)
+    fog = read_fog_grid(profile)
+    if fog:
+        info += ("# The game's fog volumes on a smaller grid, and where that grid is\n"
+                 "# (docs/profile.md).\n")
+        info += "".join("%s\n" % line for line in fog)
+        print("game.ini: %s" % fog[0] if fog[0].startswith("gpu_fog_grid =") else
+              "game.ini: gpu_fog_grid's layout, %d line(s)" % len(fog))
     tsize = read_texture_size(profile)
     if tsize:
         info += "# The Texture size setting's default (docs/profile.md).\n"

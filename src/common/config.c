@@ -435,6 +435,104 @@ static bool parse_scene_step(const char *val, O2nGameInfo *gi)
 }
 
 /* <width>x<height>, each 16..4096, and nothing after it. */
+/* gpu_fog_grid_fog and gpu_fog_grid_env: "<slot> <vector>.<abc> <vector>",
+   a compute uniform buffer slot (0 to 15), the depth range's vector with
+   three components of xyzw, and the scale's vector (both below 4096, a
+   uniform buffer's 64 KiB). */
+static bool parse_fog_buf(const char *v, O2nFogLayout *l, uint32_t side)
+{
+    char *end;
+    if (*v < '0' || *v > '9') {
+        return false;
+    }
+    unsigned long slot = strtoul(v, &end, 10);
+    if (*end != ' ' && *end != '\t') {
+        return false;
+    }
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end < '0' || *end > '9') {
+        return false;
+    }
+    unsigned long range = strtoul(end, &end, 10);
+    if (*end != '.') {
+        return false;
+    }
+    end++;
+    uint8_t comp[3];
+    for (uint32_t i = 0; i < 3; i++, end++) {
+        const char *c = *end ? strchr("xyzw", *end) : NULL;
+        if (!c) {
+            return false;
+        }
+        comp[i] = (uint8_t)(c - "xyzw");
+    }
+    if (*end != ' ' && *end != '\t') {
+        return false;
+    }
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end < '0' || *end > '9') {
+        return false;
+    }
+    unsigned long scale = strtoul(end, &end, 10);
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end || slot > 15 || range >= 4096 || scale >= 4096) {
+        return false;
+    }
+    l->buf[side].slot = (uint8_t)slot;
+    l->buf[side].range = (uint16_t)range;
+    memcpy(l->buf[side].comp, comp, sizeof(comp));
+    l->buf[side].scale = (uint16_t)scale;
+    l->buf[side].set = true;
+    return true;
+}
+
+/* gpu_fog_grid_shaders: "start <key> ...", "fill <key> ..." or "after
+   <slot> <key> ...". */
+static bool parse_fog_shaders(const char *v, O2nFogLayout *l)
+{
+    static const char *const k_role[] = {"start ", "fill ", "after "};
+    uint32_t role = 0;
+    while (role < 3 && strncmp(v, k_role[role], strlen(k_role[role])) != 0) {
+        role++;
+    }
+    if (role == 3) {
+        return false;
+    }
+    const char *keys = v + strlen(k_role[role]);
+    if (role == 0) {
+        return o2n_bisect_add_keys(keys, l->start, &l->nstart, O2N_FOG_KEYS_MAX);
+    }
+    if (role == 1) {
+        return o2n_bisect_add_keys(keys, l->fill, &l->nfill, O2N_FOG_KEYS_MAX);
+    }
+    while (*keys == ' ' || *keys == '\t') {
+        keys++;
+    }
+    char *end;
+    if (*keys < '0' || *keys > '9') {
+        return false;
+    }
+    unsigned long slot = strtoul(keys, &end, 10);
+    if (slot > 15 || (*end != ' ' && *end != '\t')) {
+        return false;
+    }
+    const uint32_t from = l->nafter;
+    if (!o2n_bisect_add_keys(end, l->after, &l->nafter, O2N_FOG_KEYS_MAX) ||
+        l->nafter == from) {
+        return false;
+    }
+    for (uint32_t i = from; i < l->nafter; i++) {
+        l->after_slot[i] = (uint8_t)slot;
+    }
+    return true;
+}
+
 static bool parse_wxh(const char *v, uint16_t *w, uint16_t *h)
 {
     return parse_dim(&v, w) && *v++ == 'x' && parse_dim(&v, h) && !*v;
@@ -1568,6 +1666,55 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->kick_split_on = (uint32_t)i2;
             } else if (!gi->kick_split_bad_line) {
                 gi->kick_split_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_fog_grid") == 0) {
+            static const char *const k_fg[] = {"off", "alternate"};
+            int i2 = lookup(val, k_fg, 2);
+            if (i2 >= 0) {
+                gi->fog_grid = i2 ? O2N_FOG_GRID_ALTERNATE : 0;
+                gi->fog_grid_alternate = (uint32_t)i2;
+                gi->fog_grid_line = lineno;
+            } else if (val[0] >= '1' && val[0] <= '9' && parse_u64(val, &u) &&
+                       u >= O2N_FOG_GRID_MIN && u <= O2N_FOG_GRID_MAX) {
+                gi->fog_grid = (uint32_t)u;
+                gi->fog_grid_alternate = 0;
+                gi->fog_grid_line = lineno;
+            } else if (!gi->fog_grid_bad_line) {
+                gi->fog_grid_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_fog_grid_cells") == 0) {
+            char *end = val;
+            uint32_t c[3] = {0}, i = 0;
+            for (; i < 3; i++) {
+                while (*end == ' ' || *end == '\t') {
+                    end++;
+                }
+                if (*end < '1' || *end > '9') {
+                    break;
+                }
+                unsigned long n = strtoul(end, &end, 10);
+                if (n > 4096 || (*end && *end != ' ' && *end != '\t')) {
+                    break;
+                }
+                c[i] = (uint32_t)n;
+            }
+            while (*end == ' ' || *end == '\t') {
+                end++;
+            }
+            if (i == 3 && !*end) {
+                memcpy(gi->fog_layout.cells, c, sizeof(c));
+            } else if (!gi->fog_grid_bad_line) {
+                gi->fog_grid_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_fog_grid_fog") == 0 || strcmp(key, "gpu_fog_grid_env") == 0) {
+            if (!parse_fog_buf(val, &gi->fog_layout,
+                               key[13] == 'f' ? O2N_FOG_IN_FOG : O2N_FOG_IN_ENV) &&
+                !gi->fog_grid_bad_line) {
+                gi->fog_grid_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_fog_grid_shaders") == 0) {
+            if (!parse_fog_shaders(val, &gi->fog_layout) && !gi->fog_grid_bad_line) {
+                gi->fog_grid_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_skip") == 0) {
             if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {

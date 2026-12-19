@@ -15164,6 +15164,272 @@ static inline __attribute__((always_inline)) bool rec_tail(NvnQueueHost *q, uint
     return true;
 }
 
+/* --- a smaller fog grid (gpu_fog_grid) -----------------------------------------------
+ *
+ * Some games fill 3D fog volumes on a compute queue every frame, over a grid
+ * whose scale is in two uniform buffers (o2n/foggrid.h): the fog's own,
+ * which the filling shaders read, and the environment's, which every shader
+ * that samples the volumes multiplies its coordinates by. Zelda: Ocarina of
+ * Time fills 72x40x54 cells of textures of 128x72x96 in handheld play; the
+ * light at half the grid, its mask, the full grid with the frames before
+ * blended in and the sums along the view were the dearest work of that
+ * queue (the fork's EVT128 and EVT131), and the grid at 70% each way saved
+ * some 2 ms a frame (EVT169). Both scales are written by the game's CPU
+ * before the submit, so the replay puts the smaller scale in both: at each
+ * fill, where both are bound, and at the other binds of an environment
+ * buffer (the game may have one a frame, and write them anew). That is
+ * before the list goes to the GPU, like the game's own write, and deko3d
+ * invalidates the L2 cache after every submit. The cells past the grid
+ * return at once in the game's shaders. The profile says where the scales
+ * are and which shaders fill (O2nFogLayout); o2n/foggrid.h holds the
+ * arithmetic and refuses when the two buffers do not belong together.
+ * Service thread. */
+#define FOG_LOG 8u
+#define FOG_SEEN 4u
+#define FOG_HITS 3u /* GPU writes over a scale this many presents in a row turn the switch off */
+static uint32_t g_fog_percent; /* 0 off */
+static bool g_fog_alternate, g_fog_now = true;
+static O2nFogLayout g_fog_l;
+static O2nFogGrid g_fog;
+static struct {
+    uint64_t fog, env_size;      /* the fog buffer of the last fill, and the size of the
+                                    environment buffers */
+    struct {
+        uint64_t fog, env, present;
+    } seen[FOG_SEEN];            /* the pairs of the last fills: a game may take turns */
+    uint64_t present;            /* the present before it + 1 */
+    uint32_t want;               /* the percentage this frame's fill started with */
+    uint64_t bind_env, bind_at;  /* the environment buffer checked last, and when */
+    uint64_t fills, small, differ, binds, changed; /* since the last summary */
+    uint32_t lines;
+    uint32_t hits;    /* presents with a GPU write over a scale, close together; the last + 1 */
+    uint64_t hit_at;
+    bool off; /* the game writes a scale with GPU commands, or reads another grid: not this way */
+} g_fog_st;
+
+void o2n_nvn_set_fog_grid(uint32_t percent, bool alternate, const O2nFogLayout *layout)
+{
+    g_fog_percent = percent;
+    g_fog_alternate = alternate;
+    g_fog_l = *layout;
+    for (uint32_t i = 0; i < 3; i++) {
+        g_fog.dims[i] = (float)layout->cells[i];
+    }
+}
+
+static const uint8_t *gpu_cpu_any(uint64_t gpu, uint64_t n);
+
+/* Vector vec of the uniform buffer {address, size}, as the CPU sees it. */
+static volatile float *fog_vec(const uint64_t b[2], uint32_t vec)
+{
+    if (!b[0] || (b[0] & 15u) || b[1] < (vec + 1u) * 16ull) {
+        return NULL;
+    }
+    return (volatile float *)(uintptr_t)gpu_cpu_any(b[0] + vec * 16ull, 16);
+}
+
+static bool fog_store(volatile float *p, const float v[3])
+{
+    const float was[3] = {p[0], p[1], p[2]};
+    if (!memcmp(was, v, sizeof(was))) {
+        return false;
+    }
+    for (uint32_t i = 0; i < 3; i++) {
+        p[i] = v[i];
+    }
+    armDCacheFlush((void *)(uintptr_t)p, 16); /* if the pool is CPU-cached */
+    return true;
+}
+
+static bool fog_listed(const uint64_t *keys, uint32_t n, uint64_t key)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (keys[i] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Before a dispatch of cs, when it fills the volumes: the scale for both
+   buffers. At every one of them: one that finds the scale already there
+   writes nothing, and one whose buffer the game wrote again in between does
+   not fill the game's grid while the environment buffer names the smaller
+   one. */
+static void fog_fill(const NvnQueueHost *q, const NvnShader *cs)
+{
+    const bool start = fog_listed(g_fog_l.start, g_fog_l.nstart, cs->key);
+    if (!start && !fog_listed(g_fog_l.fill, g_fog_l.nfill, cs->key)) {
+        for (uint32_t k = 0; k < g_fog_l.nafter; k++) {
+            const uint64_t at = q->rs.ubo[NVN_STAGE_COMPUTE][g_fog_l.after_slot[k]][0];
+            if (g_fog_l.after[k] == cs->key && at != g_fog_st.fog && g_fog.percent &&
+                !g_fog_st.off) {
+                g_fog_st.off = true;
+                O2N_INFO("NVN fog grid: shader %016lx reads the grid from 0x%lx, the volumes were "
+                         "filled from 0x%lx: the game's grid stays from here on (gpu_fog_grid)",
+                         (unsigned long)cs->key, (unsigned long)at, (unsigned long)g_fog_st.fog);
+            }
+        }
+        return;
+    }
+    const uint64_t *fog = q->rs.ubo[NVN_STAGE_COMPUTE][g_fog_l.buf[O2N_FOG_IN_FOG].slot];
+    const uint64_t *env = q->rs.ubo[NVN_STAGE_COMPUTE][g_fog_l.buf[O2N_FOG_IN_ENV].slot];
+    /* A fill shader keeps what the start before it took, if a present came
+       between the two and the switch turned. */
+    const bool starts = start || g_fog_st.fog != fog[0];
+    const bool counted = g_fog_st.present == g_presents_seen + 1u && g_fog_st.fog == fog[0];
+    volatile float *fr = fog_vec(fog, g_fog_l.buf[O2N_FOG_IN_FOG].range);
+    volatile float *fs = fog_vec(fog, g_fog_l.buf[O2N_FOG_IN_FOG].scale);
+    volatile float *er = fog_vec(env, g_fog_l.buf[O2N_FOG_IN_ENV].range);
+    volatile float *es = fog_vec(env, g_fog_l.buf[O2N_FOG_IN_ENV].scale);
+    g_fog_st.present = g_presents_seen + 1u;
+    g_fog_st.fog = fog[0];
+    g_fog_st.bind_env = 0;
+    g_fog_st.fills += !counted;
+    if (!fr || !fs || !er || !es) {
+        g_fog.percent = 0;
+        g_fog_st.differ++;
+        ONCE("NVN fog grid: shader %016lx: its fog buffer (0x%lx, 0x%lx bytes) or environment "
+             "buffer (0x%lx, 0x%lx bytes) cannot be read; the game's grid stays",
+             (unsigned long)cs->key, (unsigned long)fog[0], (unsigned long)fog[1],
+             (unsigned long)env[0], (unsigned long)env[1]);
+        return;
+    }
+    if (starts) {
+        g_fog_st.want = g_fog_now ? g_fog_percent : 0u;
+    }
+    const uint32_t percent = g_fog_st.off ? 0u : g_fog_st.want;
+    const uint8_t *cf = g_fog_l.buf[O2N_FOG_IN_FOG].comp, *ce = g_fog_l.buf[O2N_FOG_IN_ENV].comp;
+    const float rf[3] = {fr[cf[0]], fr[cf[1]], fr[cf[2]]};
+    const float re[3] = {er[ce[0]], er[ce[1]], er[ce[2]]};
+    const float f0[3] = {fs[0], fs[1], fs[2]}, e0[3] = {es[0], es[1], es[2]};
+    float f[3], e[3];
+    memcpy(f, f0, sizeof(f));
+    memcpy(e, e0, sizeof(e));
+    const uint32_t was = g_fog.percent;
+    const O2nFogResult r = o2n_fog_fill(&g_fog, rf, re, f, e, percent);
+    fog_store(fs, f);
+    fog_store(es, e);
+    if (r != O2N_FOG_DIFFER) {
+        uint32_t at = 0;
+        for (uint32_t k = 0; k < FOG_SEEN; k++) {
+            if (g_fog_st.seen[k].fog == fog[0] && g_fog_st.seen[k].env == env[0]) {
+                at = k;
+                break;
+            }
+            if (g_fog_st.seen[k].present < g_fog_st.seen[at].present) {
+                at = k;
+            }
+        }
+        g_fog_st.seen[at].fog = fog[0];
+        g_fog_st.seen[at].env = env[0];
+        g_fog_st.seen[at].present = g_fog_st.present;
+        g_fog_st.env_size = env[1];
+    }
+    g_fog_st.small += !counted && r == O2N_FOG_SMALL;
+    g_fog_st.differ += r == O2N_FOG_DIFFER;
+    if ((r == O2N_FOG_DIFFER || g_fog.percent != was) && g_fog_st.lines < FOG_LOG) {
+        uint32_t c[3] = {0}, w[12];
+        o2n_fog_cells(&g_fog, f, c);
+        memcpy(w, rf, 12);
+        memcpy(w + 3, re, 12);
+        memcpy(w + 6, f0, 12);
+        memcpy(w + 9, e0, 12);
+        g_fog_st.lines++;
+        O2N_INFO_LONG("NVN fog grid: present %lu, shader %016lx: %ux%ux%u cells, the game's "
+                      "%ux%ux%u%s; fog buffer 0x%lx, environment buffer 0x%lx (0x%lx bytes); ranges "
+                      "%08x %08x %08x and %08x %08x %08x, scales found %08x %08x %08x and %08x %08x "
+                      "%08x",
+                      (unsigned long)g_presents_seen, (unsigned long)cs->key, c[0], c[1], c[2],
+                      g_fog.cells[0], g_fog.cells[1], g_fog.cells[2],
+                      r == O2N_FOG_DIFFER ? " (the two buffers do not agree: kept)" : "",
+                      (unsigned long)fog[0], (unsigned long)env[0], (unsigned long)env[1], w[0],
+                      w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+    }
+}
+
+/* A bind of a uniform buffer: an environment buffer (one of the size the
+   fills found) gets the scale of the grid the volumes hold. */
+static void fog_bind(const RecBuffer *r)
+{
+    if (!g_fog_st.env_size || r->size != g_fog_st.env_size ||
+        (r->addr == g_fog_st.bind_env && g_fog_st.bind_at == g_presents_seen)) {
+        return;
+    }
+    const uint64_t b[2] = {r->addr, r->size};
+    volatile float *es = fog_vec(b, g_fog_l.buf[O2N_FOG_IN_ENV].scale);
+    if (!es) {
+        return;
+    }
+    g_fog_st.bind_env = r->addr;
+    g_fog_st.bind_at = g_presents_seen;
+    g_fog_st.binds++;
+    float e[3] = {es[0], es[1], es[2]};
+    if (o2n_fog_follow(&g_fog, e)) {
+        g_fog_st.changed += fog_store(es, e);
+    }
+}
+
+/* A uniform buffer update or a copy on the GPU, size bytes at lo: over one of
+   the scales it would come after the CPU's write and undo it in one of the two
+   buffers. Zelda does not (no such write in any recording of its fog queue's
+   records in the fork, EVT109 to EVT149); a game that did would do it in
+   every frame, over a buffer of one of the last frames. One write alone is a
+   change of scene that put something else in that memory, and does not turn
+   the switch off. */
+static void fog_update(uint64_t lo, uint64_t size)
+{
+    if (!g_fog.percent || g_fog_st.off || g_fog_st.hit_at == g_presents_seen + 1u) {
+        return;
+    }
+    bool over = false;
+    for (uint32_t k = 0; k < FOG_SEEN && !over; k++) {
+        const uint64_t f = g_fog_st.seen[k].fog + g_fog_l.buf[O2N_FOG_IN_FOG].scale * 16ull;
+        const uint64_t e = g_fog_st.seen[k].env + g_fog_l.buf[O2N_FOG_IN_ENV].scale * 16ull;
+        over = g_fog_st.seen[k].present && g_fog_st.seen[k].present + 2u >= g_presents_seen &&
+               ((lo < f + 12u && lo + size > f) || (lo < e + 12u && lo + size > e));
+    }
+    if (!over) {
+        return;
+    }
+    g_fog_st.hits = g_fog_st.hit_at + 2u >= g_presents_seen ? g_fog_st.hits + 1u : 1u;
+    g_fog_st.hit_at = g_presents_seen + 1u;
+    if (g_fog_st.hits < FOG_HITS) {
+        return;
+    }
+    g_fog_st.off = true;
+    O2N_INFO("NVN fog grid: the game writes a fog scale with a GPU command (0x%lx, 0x%lx bytes): "
+             "the game's grid stays from here on (gpu_fog_grid)",
+             (unsigned long)lo, (unsigned long)size);
+}
+
+/* With each frame pacing summary (n frames), before the switches turn. */
+static void fog_window_log(uint64_t n)
+{
+    if (!g_fog_percent) {
+        return;
+    }
+    uint32_t c[3];
+    memcpy(c, g_fog.cells, sizeof(c));
+    if (g_fog.percent) {
+        const float one[3] = {1.0f, 1.0f, 1.0f};
+        float f[3];
+        o2n_fog_smaller(&g_fog, one, g_fog.cells, g_fog.percent, f);
+        for (uint32_t i = 0; i < 3; i++) {
+            c[i] = f[i] < 1.0f ? (uint32_t)__builtin_ceilf(f[i] * g_fog.dims[i]) : c[i];
+        }
+    }
+    O2N_INFO_LONG("frame pacing: fog grid %ux%ux%u cells, the game's %ux%ux%u (gpu_fog_grid %u%s, now "
+                  "%s%s): filled %lu times in %lu frames, %lu with the smaller grid, %lu with "
+                  "buffers that did not agree; environment buffers checked %lu, changed at a bind %lu",
+                  c[0], c[1], c[2], g_fog.cells[0], g_fog.cells[1], g_fog.cells[2], g_fog_percent,
+                  g_fog_alternate ? " in turns" : "", g_fog_now ? "on" : "off",
+                  g_fog_st.off ? ", given up" : "", (unsigned long)g_fog_st.fills, (unsigned long)n,
+                  (unsigned long)g_fog_st.small, (unsigned long)g_fog_st.differ,
+                  (unsigned long)g_fog_st.binds, (unsigned long)g_fog_st.changed);
+    g_fog_st.fills = g_fog_st.small = g_fog_st.differ = g_fog_st.binds = g_fog_st.changed = 0;
+}
+
 /* --- gpu_copy_check (a diagnostic, nvn_priv.h NvnCopyCheck) -----------------
  *
  * Each buffer-to-texture copy's source was hashed when the game recorded the
@@ -15685,6 +15951,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             t[r->stage][r->slot][1] = r->size;
             rs->gdirty |= gstage_bit(r->stage);
             rs->dirty |= NVN_DIRTY_GFX | NVN_DIRTY_COMPUTE;
+            if (g_fog_percent && op == OP_UBO) {
+                fog_bind(r);
+            }
         }
         break;
     }
@@ -16007,6 +16276,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             skip_log_dispatch(q, cs, r->words);
             break;
         }
+        if (g_fog_percent && cs) {
+            fog_fill(q, cs);
+        }
         if (c0_cs_groups(cs, r->words) || !cs_bound_by((uint32_t)(q - g_nvn.queues))) {
             rs->dirty |= NVN_DIRTY_COMPUTE;
         }
@@ -16073,6 +16345,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_COPY_BUF: {
         const RecCopyBuf *r = pl;
         fp_note(q, true);
+        if (g_fog_percent) {
+            fog_update(r->dst, r->size);
+        }
         if (r->size && r->size <= 0xFFFFFFFFull) {
             wlog_buf(q, W_BUF, r->dst, r->size);
             dkCmdBufCopyBuffer(cb, r->src, r->dst, (uint32_t)r->size);
@@ -16369,6 +16644,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             skip_log_dispatch(q, cs, NULL);
             break;
         }
+        if (g_fog_percent && cs) {
+            fog_fill(q, cs);
+        }
         if (cs && cs->scratch > q->scratch) {
             /* The big-scratch queue needs the grid size, which is in GPU
                memory here. */
@@ -16403,6 +16681,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_UPDATE_UBO: {
         const RecUpdateUbo *r = pl;
+        if (g_fog_percent) {
+            fog_update(r->ubo + r->off, r->size);
+        }
         /* deko3d's constant update takes the buffer's size in 256-byte
            units. */
         uint32_t usz = (r->ubo_size + 0xFF) & ~0xFFu;
@@ -19766,6 +20047,7 @@ static void fp_pass_log(uint64_t n)
              g_clear_skip_mode == O2N_CLEAR_SKIP_OFF         ? "off"
              : g_clear_skip_mode == O2N_CLEAR_SKIP_ALTERNATE ? "alternate"
                                                              : "on");
+    fog_window_log(n);
     {
         char dis[256];
         size_t dl = 0;
@@ -20949,6 +21231,9 @@ static void fp_window_log(void)
     windows++;
     uint32_t alt = 0;
 #define ALT_FLIP() ((windows & ((1u << alt++) - 1u)) == 0)
+    if (g_fog_alternate && ALT_FLIP()) {
+        g_fog_now = !g_fog_now;
+    }
     if (g_barrier_l2_mode == O2N_BARRIER_L2_ALTERNATE && ALT_FLIP()) {
         g_barrier_l2 = !g_barrier_l2;
     }

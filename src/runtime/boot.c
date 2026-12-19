@@ -1796,6 +1796,22 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_kick_split must be on or off", O2N_GAME_INFO_NAME,
              gi->kick_split_bad_line);
     }
+    if (gi->fog_grid_bad_line) {
+        FAIL("%s line %u: gpu_fog_grid must be off, %u to %u or alternate; gpu_fog_grid_cells "
+             "three sizes, gpu_fog_grid_fog and gpu_fog_grid_env '<slot> <vector>.<xyzw "
+             "components> <vector>', gpu_fog_grid_shaders 'start|fill <keys>' or 'after <slot> "
+             "<keys>' (%u keys each)",
+             O2N_GAME_INFO_NAME, gi->fog_grid_bad_line, O2N_FOG_GRID_MIN, O2N_FOG_GRID_MAX,
+             O2N_FOG_KEYS_MAX);
+    }
+    if (gi->fog_grid &&
+        (!gi->fog_layout.cells[0] || !gi->fog_layout.buf[O2N_FOG_IN_FOG].set ||
+         !gi->fog_layout.buf[O2N_FOG_IN_ENV].set ||
+         !(gi->fog_layout.nstart + gi->fog_layout.nfill))) {
+        FAIL("%s line %u: gpu_fog_grid needs gpu_fog_grid_cells, gpu_fog_grid_fog, "
+             "gpu_fog_grid_env and the shaders that fill the volumes (gpu_fog_grid_shaders)",
+             O2N_GAME_INFO_NAME, gi->fog_grid_line);
+    }
     if (gi->skip_bad_line) {
         FAIL("%s line %u: gpu_skip takes 16-digit shader keys (64 in all)", O2N_GAME_INFO_NAME,
              gi->skip_bad_line);
@@ -2771,6 +2787,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: gpu_kick_split on: the GPU driver gets command entries in parts of 512 "
                  "(can hang a game)",
                  O2N_GAME_INFO_NAME);
+    }
+    if (gi->fog_grid) {
+        o2n_nvn_set_fog_grid(gi->fog_grid, gi->fog_grid_alternate != 0, &gi->fog_layout);
+        O2N_INFO("%s: fog grid at %u%% of the game's each way%s, volumes of %ux%ux%u cells, %u "
+                 "shader(s) fill them (gpu_fog_grid)",
+                 O2N_GAME_INFO_NAME, gi->fog_grid,
+                 gi->fog_grid_alternate ? ", in turns with the game's own" : "",
+                 gi->fog_layout.cells[0], gi->fog_layout.cells[1], gi->fog_layout.cells[2],
+                 gi->fog_layout.nstart + gi->fog_layout.nfill);
     }
     if (gi->skip_n) {
         o2n_nvn_set_skip(gi->skip, gi->skip_n);

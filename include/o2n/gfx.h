@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "o2n/foggrid.h"
 #include "o2n/hook.h"
 
 /* Operations of the service thread. */
@@ -372,6 +373,10 @@ void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
    game that stops on the failed GPU work does not cut it off. */
 void o2n_nvn_fault_report_wait(uint32_t ms);
 void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n);
+/* gpu_fog_grid (o2n/config.h, o2n/foggrid.h): the percentage of the game's
+   fog grid the volumes hold each way (0 off), in turns with the game's own
+   (alternate), and where the grid is. Boot, before the first dispatch. */
+void o2n_nvn_set_fog_grid(uint32_t percent, bool alternate, const O2nFogLayout *layout);
 /* gpu_marks: a GPU timestamp before each draw and dispatch, so a GPU fault
    report names the last one the GPU passed (a diagnostic). Boot. */
 void o2n_nvn_set_marks(bool on);
