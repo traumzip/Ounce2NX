@@ -1074,6 +1074,20 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_present_wait", ("service", "game")))
 
 
+def read_mesh_batch(path):
+    """The profile's 'gpu_mesh_batch = off|on' value (None without) and its
+    'gpu_mesh_batch_tasks = <key> ...' keys."""
+    mode, keys = read_choice(path, "gpu_mesh_batch", ("off", "on")), []
+    for at, v in read_key_lines(path, "gpu_mesh_batch_tasks"):
+        for w in v.replace(",", " ").split():
+            if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
+                die("%s: gpu_mesh_batch_tasks takes 16-digit shader keys" % at)
+            keys.append(w.lower())
+    if len(keys) > 32:
+        die("%s: gpu_mesh_batch_tasks lists %d keys (32 at most)" % (path, len(keys)))
+    return mode, keys
+
+
 def read_choice(path, key, choices):
     """The profile's last '<key> = <choice>' value, or None."""
     lines = read_key_lines(path, key)
@@ -2145,6 +2159,34 @@ def ini_text(profile, exefs=None):
         info += "# A diagnostic: a GPU timestamp before each draw and dispatch (docs/profile.md).\n"
         info += "gpu_marks = %s\n" % marks
         print("game.ini: gpu_marks = %s" % marks)
+    mi = read_choice(profile, "gpu_mesh_indexed", ("off", "on"))
+    if mi:
+        info += ("# Whether mesh draws of triangles are indexed where the shader pack\n"
+                 "# allows (docs/profile.md).\ngpu_mesh_indexed = %s\n" % mi)
+        print("game.ini: gpu_mesh_indexed = %s" % mi)
+    mt = read_choice(profile, "gpu_mesh_task_args", ("off", "on"))
+    if mt:
+        info += ("# Whether task shaders write their mesh draw's arguments\n"
+                 "# (docs/profile.md).\ngpu_mesh_task_args = %s\n" % mt)
+        print("game.ini: gpu_mesh_task_args = %s" % mt)
+    mc = read_choice(profile, "gpu_mesh_cull", ("off", "on"))
+    if mc:
+        info += ("# Whether mesh primitives with a vertex at a zero or not finite position\n"
+                 "# are dropped (docs/profile.md).\ngpu_mesh_cull = %s\n" % mc)
+        print("game.ini: gpu_mesh_cull = %s" % mc)
+    mco = read_choice(profile, "gpu_mesh_cond", ("off", "on"))
+    if mco:
+        info += ("# Whether a mesh draw the game's condition rejects launches no mesh\n"
+                 "# workgroups (docs/profile.md).\ngpu_mesh_cond = %s\n" % mco)
+        print("game.ini: gpu_mesh_cond = %s" % mco)
+    mb, mbkeys = read_mesh_batch(profile)
+    if mb or mbkeys:
+        info += ("# Whether mesh draws' compute steps run in batches, and the task shaders\n"
+                 "# that launch at most one mesh workgroup a thread (docs/profile.md).\n")
+        info += "gpu_mesh_batch = %s\n" % (mb or "off")
+        info += "".join("gpu_mesh_batch_tasks = %s\n" % " ".join(mbkeys[i:i + 4])
+                        for i in range(0, len(mbkeys), 4))
+        print("game.ini: gpu_mesh_batch = %s, %d task shader(s)" % (mb or "off", len(mbkeys)))
     for key, choices in CHOICE_KEYS:
         v = read_choice(profile, key, choices)
         if v:

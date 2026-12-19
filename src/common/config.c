@@ -1569,6 +1569,47 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->kick_split_bad_line) {
                 gi->kick_split_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_mesh_indexed") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->mesh_indexed = (uint32_t)i2;
+            } else if (!gi->mesh_indexed_bad_line) {
+                gi->mesh_indexed_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_task_args") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->mesh_task_args = (uint32_t)i2;
+            } else if (!gi->mesh_task_args_bad_line) {
+                gi->mesh_task_args_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_cull") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->mesh_cull = (uint32_t)i2;
+            } else if (!gi->mesh_cull_bad_line) {
+                gi->mesh_cull_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_cond") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->mesh_cond = (uint32_t)i2;
+            } else if (!gi->mesh_cond_bad_line) {
+                gi->mesh_cond_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_batch") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->mesh_batch = (uint32_t)i2;
+            } else if (!gi->mesh_batch_bad_line) {
+                gi->mesh_batch_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_batch_tasks") == 0) {
+            if (!o2n_bisect_add_keys(val, gi->mesh_batch_tasks, &gi->mesh_batch_ntasks,
+                                     O2N_MESH_BATCH_TASKS_MAX) &&
+                !gi->mesh_batch_bad_line) {
+                gi->mesh_batch_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_skip") == 0) {
             if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
                 gi->skip_bad_line = lineno;
