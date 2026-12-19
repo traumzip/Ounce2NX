@@ -900,14 +900,26 @@ def read_command_min(path):
 
 
 def read_render_condition(path):
-    """The profile's 'gpu_render_condition = on|off|alternate' value, or None."""
+    """The profile's 'gpu_render_condition = on|off|alternate|draws' value, or None."""
     lines = read_key_lines(path, "gpu_render_condition")
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("on", "off", "alternate"):
-        die("%s: gpu_render_condition must be on, off or alternate" % at)
+    if v not in ("on", "off", "alternate", "draws"):
+        die("%s: gpu_render_condition must be on, off, alternate or draws" % at)
+    return v
+
+
+def read_cond_wait(path):
+    """The profile's 'gpu_cond_wait = off|on|needed|stores' value, or None."""
+    lines = read_key_lines(path, "gpu_cond_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "needed", "stores"):
+        die("%s: gpu_cond_wait must be off, on, needed or stores" % at)
     return v
 
 
@@ -2049,6 +2061,12 @@ def ini_text(profile, exefs=None):
                  "# the GPU (docs/profile.md).\n")
         info += "gpu_render_condition = %s\n" % rc
         print("game.ini: gpu_render_condition = %s" % rc)
+    cdw = read_cond_wait(profile)
+    if cdw:
+        info += ("# Whether conditional rendering waits for the counters it compares\n"
+                 "# (docs/profile.md).\n")
+        info += "gpu_cond_wait = %s\n" % cdw
+        print("game.ini: gpu_cond_wait = %s" % cdw)
     sa = read_sync_ahead(profile)
     if sa:
         info += ("# Whether sync waits of frames that are not shown are answered before\n"

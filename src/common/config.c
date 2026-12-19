@@ -1382,12 +1382,20 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->frame_ahead_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_render_condition") == 0) {
-            static const char *const k_rc[] = {"on", "off", "alternate"};
-            int i2 = lookup(val, k_rc, 3);
+            static const char *const k_rc[] = {"on", "off", "alternate", "draws"};
+            int i2 = lookup(val, k_rc, 4);
             if (i2 >= 0) {
                 gi->render_cond = (uint32_t)i2;
             } else if (!gi->render_cond_bad_line) {
                 gi->render_cond_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_cond_wait") == 0) {
+            static const char *const k_cw[] = {"off", "on", "needed", "stores"};
+            int i2 = lookup(val, k_cw, 4);
+            if (i2 >= 0) {
+                gi->cond_wait = (uint32_t)i2;
+            } else if (!gi->cond_wait_bad_line) {
+                gi->cond_wait_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_tiled_cache") == 0) {
             static const char *const k_tc[] = {"off", "on", "alternate"};

@@ -319,6 +319,11 @@ void o2n_nvn_set_async_submit(bool on);
    game. */
 void o2n_nvn_set_render_cond(uint32_t mode);
 
+/* gpu_cond_wait (o2n/config.h, O2N_COND_WAIT_*): whether the first draw or
+   clear under each conditional rendering condition waits for the work
+   before it, always or when needed. Boot, before the game. */
+void o2n_nvn_set_cond_wait(uint32_t mode);
+
 /* gpu_sync_ahead (o2n/config.h, O2N_SYNC_AHEAD_*). Boot, before the game. */
 void o2n_nvn_set_sync_ahead(uint32_t mode);
 /* gpu_frame_ahead (o2n/config.h, O2N_FRAME_AHEAD_*). Boot, before the game. */

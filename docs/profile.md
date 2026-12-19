@@ -83,7 +83,7 @@ the GPU and timing keys:
 
 | Key | What it does |
 |---|---|
-| `gpu_render_condition = on \| off` | the game's occlusion tests reach the GPU, so hidden objects are not drawn (default `on`) |
+| `gpu_render_condition = on \| off \| draws` | the game's occlusion tests reach the GPU, so hidden objects are not drawn (default `on`; `draws`: see [Conditional rendering](#conditional-rendering)) |
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
@@ -164,6 +164,57 @@ old behaviour:
 ```
 caller_priority = current
 ```
+
+## Conditional rendering
+
+A game can make the GPU skip draws and clears unless two counters in memory
+compare as it asks (`nvnCommandBufferSetRenderEnableConditional`), usually
+the results of its occlusion tests. By default the runtime puts the
+condition on the GPU when the game sets it and leaves it there until the
+game ends it. Everything the runtime itself sends through the 3D engine in
+between then follows the condition too, although NVN's conditional
+rendering never covers it: the clears it makes for a `ClearTexture` of 3D
+slices, and memory writes such as a `ClearBuffer`'s first 4 KiB, can be
+skipped while the counters say no.
+
+If a game uses conditional rendering and shows stale buffers, missing
+clears or GPU faults that go away with `gpu_render_condition = off`, try:
+
+```
+gpu_render_condition = draws
+```
+
+The condition then goes on the GPU only around each of the game's draws and
+clears, and is set back to always right after, so the runtime's own work
+always runs. It costs two small commands per draw under a condition. Without
+the line, or with `on`, the condition is held as before.
+
+The GPU reads the two counters when the condition reaches it, but the
+reports that write them land only when the work before them has finished.
+A condition can then read last frame's counters: objects that should be
+drawn are skipped, which shows as black or stale blocks that follow the
+geometry. This line makes the first of the game's draws or clears under
+each condition wait for all the work before it (OpenGL drivers for this GPU
+wait the same way):
+
+```
+gpu_cond_wait = needed
+```
+
+- `on` waits before every condition. It is the safest and the slowest: in
+  one game with about 250 conditions a frame it took frames from about 50
+  to 71 ms.
+- `needed` waits only when the counters may have been written since the
+  queue's last wait: a report to one of them, the game's compute work, or a
+  wait for a sync or an event (another queue's work).
+- `stores` is `needed`, and also waits after a draw whose shaders write to
+  memory, for a game whose shaders write the counters themselves.
+- `off`, the default, never waits.
+
+Any value but `off` also sets the condition around each draw, as
+`gpu_render_condition = draws` does. Start with `needed`; if blocks still
+flash, try `stores`, then `on`. The frame pacing summary in the log says
+how many conditions waited and why.
 
 ## Several updates
 
