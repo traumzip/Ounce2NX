@@ -180,6 +180,13 @@ Marked `Ounce2NX:` in the code.
   indices passes the texture index and sampler index before the mip level.
   The GLSL generator consumes both indices before reading the mip level,
   which previously ran past the two entries in the operand type table.
+- `Instructions/InstEmitAmpere.cs`, `IGpuAccessor.cs`: a task or mesh
+  shader translated as compute (`tools/shaders/o2n_mesh.py`) reads its
+  stage's storage buffer table in bank 0 (0x670 task, 0x770 mesh) where a
+  compute shader reads its own (0x310), when the host names the table
+  (`QueryAmpereStageSsboTable`). The runtime puts the mesh stage's storage
+  buffers in compute's table for the dispatch that runs it. Other shaders
+  translate byte for byte as before.
 
 ## How it is used
 

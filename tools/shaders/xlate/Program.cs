@@ -2,10 +2,10 @@
 // through the Ryujinx shader translation library (third_party/ryujinx-shader), so that uam
 // can compile it for Maxwell. tools/shaders/o2n_shbuild.py writes the jobs and runs it.
 // Usage: o2n_xlate <glsl|spirv> <jobs.json> <out dir> [host.json]
-//   jobs: [{ "key", "stage": "vs|ps|cs|gs|hs|ds", "code": file (0x80-byte SPH + 128-bit
-//            instructions for graphics; instructions for compute), "c1": file (the c1
-//            constant segment), "stage_bank": n, "nvn2_cs": [..], "local": [x, y, z], "lmem": n,
-//            "shared": bytes }]
+//   jobs: [{ "key", "stage": "vs|ps|cs|gs|hs|ds|ts|ms", "code": file (0x80-byte SPH + 128-bit
+//            instructions for graphics; instructions for compute, task and mesh), "c1": file (the
+//            c1 constant segment), "stage_bank": n, "nvn2_cs": [..], "local": [x, y, z], "lmem": n,
+//            "shared": bytes, and for task and mesh shaders "stage_memory": [..], "c0_ssbo": n }]
 //   host:  optional 4th argument, a JSON object {"QueryHostSupportsX": bool, ...} that
 //          overrides the library's default host answers.
 //   out:  <key>.glsl or <key>.spv, and <key>.json (bindings and the translator's notes).
@@ -68,6 +68,10 @@ sealed class Accessor : IGpuAccessor
         return 0;
     }
     public int[] QueryAmpereComputeC0Layout() => _job["nvn2_cs"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;
+    // Task and mesh shaders, translated as compute (tools/shaders/o2n_mesh.py): job "stage_memory", the shared memory offsets of their stage memory, and
+    // "c0_ssbo", the byte offset of their storage buffer table in bank 0 (0x670 task, 0x770 mesh), read where compute reads its own (0x310).
+    public int[] QueryAmpereStageMemory() => _job["stage_memory"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;
+    public int QueryAmpereStageSsboTable() => _job["c0_ssbo"] is JsonNode n ? (int)n : -1;
     public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;
     // Job "ubo_table_cbuf" (o2n_shbuild.py sbuf_retry): uniform-table loads read constant buffers, not storage bindings.
     public bool QueryComputeUniformTableAsConstant() => _job["ubo_table_cbuf"] is JsonNode n && (bool)n;
@@ -192,6 +196,7 @@ static class Program
     static ShaderStage StageOf(string s) => s switch
     {
         "vs" => ShaderStage.Vertex, "ps" => ShaderStage.Fragment, "cs" => ShaderStage.Compute,
+        "ms" or "ts" => ShaderStage.Compute,
         "gs" => ShaderStage.Geometry, "hs" => ShaderStage.TessellationControl,
         "ds" => ShaderStage.TessellationEvaluation, _ => throw new ArgumentException(s),
     };
@@ -216,7 +221,7 @@ static class Program
             {
                 byte[] code = File.ReadAllBytes((string)job["code"]);
                 var acc = new Accessor(code, job, host) { Glsl = glsl };
-                var flags = TranslationFlags.Ampere | (stage == "cs" ? TranslationFlags.Compute : 0) |
+                var flags = TranslationFlags.Ampere | (StageOf(stage) == ShaderStage.Compute ? TranslationFlags.Compute : 0) |
                             (Environment.GetEnvironmentVariable("O2N_DEBUGMODE") == "1" ? TranslationFlags.DebugMode : 0);
                 var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,
                                                   glsl ? TargetApi.OpenGL : TargetApi.Vulkan, flags);

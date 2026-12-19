@@ -991,6 +991,35 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* gpu_mesh_indexed = off | on (off): NVN2 mesh draws of triangles use the
+       indexed pass-through vertex shader of their mesh shader where the
+       shader pack has one (profile shader_mesh = indexed-vs, o2n_meshbuild.py
+       --indexed-vs; others stay unindexed). The GPU's vertex cache then runs
+       that shader about once a vertex instead of once an index (three a
+       triangle). An invalid line sets mesh_indexed_bad_line; the boot
+       refuses. */
+    uint32_t mesh_indexed;
+    uint32_t mesh_indexed_bad_line;
+    /* gpu_mesh_task_args = off | on (off: the runtime's meshfix shader runs
+       between a task dispatch and its mesh dispatch). on: the task shader's
+       last workgroup writes the mesh dispatch's and draw's arguments, which
+       saves a dispatch and a wait for idle in every task-fed mesh draw. It
+       needs a pack whose task shaders were wrapped by a tools/shaders/
+       o2n_mesh.py that has it (an older one leaves the arguments: such draws
+       then draw nothing). An invalid line sets mesh_task_args_bad_line; the
+       boot refuses. */
+    uint32_t mesh_task_args;
+    uint32_t mesh_task_args_bad_line;
+    /* gpu_mesh_cull = off | on (off): after each mesh dispatch a runtime
+       shader drops the primitives with a vertex at an all-zero position (one
+       the mesh shader did not write) or one that is not finite: the Switch 1
+       draws such a triangle as a sliver from the screen's centre. It counts
+       them for each mesh shader in the frame pacing lines. A workaround for
+       mesh shaders that leave vertices unwritten; it costs a small dispatch
+       and a wait in the mesh draws it checks. An invalid line sets
+       mesh_cull_bad_line; the boot refuses. */
+    uint32_t mesh_cull;
+    uint32_t mesh_cull_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */

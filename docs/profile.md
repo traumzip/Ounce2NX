@@ -148,6 +148,69 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Mesh shaders
+
+```
+shader_mesh = on
+```
+
+builds the game's NVN2 task and mesh shaders (`tools/shaders/o2n_mesh.py`)
+into its shader pack. The Switch 1 GPU has no mesh stage: the runtime runs
+them as compute shaders and draws what they write. Without it (`off`, the
+default) the pack has none of them, and the game's mesh draws do nothing.
+Use it for a game whose extraction's `summary.txt` counts programs with a
+mesh shader. Like `shader_host` and `shader_image`, the line is read only
+by the shader pack build (`o2n_shbuild.py --profile`, and so the desktop
+app's Shader pack step), never written to `game.ini`; another value stops
+the build with the file and line.
+
+`shader_mesh = indexed-vs` builds them too, and also, for each mesh shader
+of triangles, an indexed pass-through vertex shader, which the runtime
+draws with when `game.ini` has `gpu_mesh_indexed = on` (see below).
+
+## Mesh draws
+
+A game whose pack has task and mesh shaders (`shader_mesh`, above) has its
+mesh draws run by the runtime as compute work and a draw. These `game.ini`
+lines change how; each is off by default, and a game draws right without
+them.
+
+```
+gpu_mesh_indexed = on
+```
+
+Mesh draws of triangles are drawn indexed, through the indexed vertex
+shader that `shader_mesh = indexed-vs` adds to the pack. The GPU then runs that
+shader about once a vertex, not three times a triangle, which pays off in
+a game that draws much of its scenery with mesh shaders. A mesh shader the
+pack has no indexed vertex shader for (a pack built without
+`indexed-vs`, or a shader with outputs of its own for each primitive) stays
+unindexed.
+
+```
+gpu_mesh_task_args = on
+```
+
+In a mesh draw with a task shader, the task shader writes the mesh step's
+dispatch and draw arguments itself, so the runtime's small fix-up shader
+and one wait for the GPU between the two steps go away. The gain is small
+(a dispatch and a wait a draw). The pack must have been built with tools
+that have it (a pack built before draws nothing in those draws with this
+on).
+
+```
+gpu_mesh_cull = on
+```
+
+If thin streaks or triangles fan out from the centre of the screen in a
+game that draws with mesh shaders (often bright ones, smeared further by
+the game's bloom), some mesh shader leaves vertices unwritten. The Switch 1
+puts such a vertex (an all-zero or not finite position) at the screen's
+centre. This line drops every primitive with such a vertex before it is
+drawn; the frame pacing lines count the drops for each mesh shader. Each
+mesh draw it checks costs a small dispatch and a wait, and shaders that
+drop nothing for a while are checked less often.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher
