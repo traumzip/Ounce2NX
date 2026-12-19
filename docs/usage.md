@@ -104,8 +104,16 @@ this takes depend on the game. Keep the outputs outside the checkout.
    A rerun continues where it stopped. Options: `-j N` processes at once
    (default: every CPU thread but two), `--mem-gib N` memory for compiles
    (default: the free memory minus 2 GiB), `--best-of-two` builds each shader a second way
-   and keeps the better one (much slower, very small gain). Shaders that
-   failed are listed in `<work dir>/failed.txt`.
+   and keeps the better one (much slower, very small gain),
+   `--gfx-scratch-max N` caps the scratch memory per warp the pack asks for
+   (see below). Shaders that failed are listed in `<work dir>/failed.txt`.
+
+   The runtime reserves the scratch memory the pack's largest graphics
+   shader needs before the game asks how much memory it has. A game that
+   sizes its heap from that answer can stop at boot when the pack holds a
+   few large shaders it never draws. `--gfx-scratch-max` (e.g. `0xe000`)
+   caps the reservation; the runtime then refuses, and logs, any graphics
+   shader that needs more.
 
    After a new uam (a new version of Ounce2NX), a rerun compiles only the
    shaders the new uam changes, plus the ones that failed.

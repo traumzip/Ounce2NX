@@ -1,6 +1,6 @@
 """Builds a shader pack (include/o2n/nvn_pack.h) from translated shaders.
 
-usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--base PACK | --fix-pack] <out.pack> <dksh dir>:<meta dir> [...]
+usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--gfx-scratch-max N] [--base PACK | --fix-pack] <out.pack> <dksh dir>:<meta dir> [...]
        python3 -I tools/host/o2n_shpack.py --sbuf-table <out.sbuf> <pack> <meta dir> [...]
 
 Each input pair names a folder of DKSH modules (<key>.dksh, one program each,
@@ -25,6 +25,16 @@ pack's; with no change, the fix pack is removed. An <out.pack> that is
 itself named shaders.fix.pack is written as any pack. shaders.uam.json beside
 a pack names the uam that built it (o2n_shbuild.py writes it after the pack);
 any write here removes it, since this tool does not know the uam.
+
+--gfx-scratch-max N (per warp, e.g. 0xe000): the headers say at most N for
+the graphics modules, so the first queue reserves no more than that, and the
+runtime refuses at load any graphics module that needs more (and logs it).
+Every 0x1000 per warp is about 1 MiB that the runtime holds before the
+game asks how much memory it has. A game that sizes its heap from that
+answer can stop at boot when a few large shaders it never draws make the
+heap smaller (Ocarina of Time: six agl pixel shaders that need 0x10000, with
+0xe000 as the largest the game uses). Without the option the headers say
+what the largest graphics module needs, as before.
 
 A pack larger than --part-mib (default 3584: below FAT32's 4 GiB file limit
 and the format's 32-bit offsets) is written as several parts, each a complete
@@ -264,9 +274,14 @@ def part_name(out, n):
     return "%s.%d.pack" % (base, n)
 
 
+GFX_SCRATCH_MAX = None  # --gfx-scratch-max
+
+
 def gfx_scratch(blobs):
-    """The most scratch per warp any graphics module among the entries needs."""
-    return max([scratch_of(entry_dksh(b)) for b in blobs if b[0] != DK_STAGE["cs"]] or [0])
+    """The most scratch per warp any graphics module among the entries needs,
+    at most --gfx-scratch-max: what a pack's header says."""
+    need = max([scratch_of(entry_dksh(b)) for b in blobs if b[0] != DK_STAGE["cs"]] or [0])
+    return need if GFX_SCRATCH_MAX is None else min(need, GFX_SCRATCH_MAX)
 
 
 def queue_scratch(gfx):
@@ -539,7 +554,8 @@ def main():
     part_bytes = 3584 << 20
     base = None
     fix_mode = False
-    while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"]):
+    global GFX_SCRATCH_MAX
+    while args[:1] in (["--part-mib"], ["--gfx-scratch-max"], ["--base"], ["--fix-pack"]):
         if args[0] == "--fix-pack":
             fix_mode, args = True, args[1:]
             continue
@@ -547,6 +563,13 @@ def main():
             break
         if args[0] == "--part-mib":
             part_bytes = int(args[1]) << 20
+        elif args[0] == "--gfx-scratch-max":
+            try:
+                GFX_SCRATCH_MAX = int(args[1], 0)
+            except ValueError:
+                GFX_SCRATCH_MAX = -1
+            if GFX_SCRATCH_MAX <= 0:
+                sys.exit("--gfx-scratch-max wants a number of bytes per warp, such as 0xe000")
         else:
             base = args[1]
         args = args[2:]

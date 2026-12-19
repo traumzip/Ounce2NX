@@ -39,6 +39,11 @@ options:
                   shaders.fix.pack for a fix pack of the --keys shaders),
                   and shaders.gsfold beside it (tools/shaders/o2n_gsfold.py)
   --part-mib N    pack part size (o2n_shpack.py's default otherwise)
+  --gfx-scratch-max N
+                  o2n_shpack.py's --gfx-scratch-max: the pack's headers ask
+                  for at most N bytes of scratch per warp for graphics
+                  shaders (e.g. 0xe000), and the runtime refuses the ones
+                  that need more. Default: what the largest one needs
   --fix-pack      with --pack naming a pack that is there already, write
                   only the shaders that differ from it, to shaders.fix.pack
                   beside it, and leave its parts as they are (o2n_shpack.py
@@ -532,6 +537,7 @@ class Opts:
     def __init__(self, argv):
         self.keys, self.images = [], []
         self.pack = self.part_mib = self.host = self.profile = None
+        self.gfx_scratch_max = None
         self.fix_pack = False
         self.no_profile = False
         self.second = False
@@ -553,7 +559,8 @@ class Opts:
             elif a == "--fix-pack":
                 self.fix_pack = True
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--timeout",
-                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
+                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile",
+                       "--gfx-scratch-max"):
                 v = next(it, None)
                 if v is None:
                     die("%s needs a value" % a)
@@ -565,6 +572,14 @@ class Opts:
                     self.pack = v
                 elif a == "--part-mib":
                     self.part_mib = v
+                elif a == "--gfx-scratch-max":
+                    try:
+                        ok = int(v, 0) > 0
+                    except ValueError:
+                        ok = False
+                    if not ok:
+                        die("--gfx-scratch-max wants a number of bytes per warp, such as 0xe000")
+                    self.gfx_scratch_max = v
                 elif a == "-j":
                     self.j = int(v)
                 elif a == "--timeout":
@@ -1877,6 +1892,8 @@ def main():
         cmd = [sys.executable, "-I", SHPACK]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
+        if opts.gfx_scratch_max:
+            cmd += ["--gfx-scratch-max", opts.gfx_scratch_max]
         if opts.fix_pack:
             cmd.append("--fix-pack")
         cmd.append(opts.pack)
