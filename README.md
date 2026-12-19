@@ -90,6 +90,7 @@ in [docs/usage.md](docs/usage.md).
 - [docs/usage.md](docs/usage.md): the command line tools
 - [docs/building.md](docs/building.md): building from source
 - [docs/profile.md](docs/profile.md): game profiles
+- [docs/benchmarking.md](docs/benchmarking.md): host tests, benchmarks and profiling
 - [docs/faq.md](docs/faq.md): questions and answers
 - [docs/licences.md](docs/licences.md): third-party licences
 

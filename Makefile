@@ -8,7 +8,7 @@ export DEVKITARM
 export DEVKITA64
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITPRO)/devkitA64/bin:$(PATH)
 
-.PHONY: all app game gui shader-tools check-cave check-public check-host clean
+.PHONY: all app game gui shader-tools check-cave check-public check-host bench-host clean
 
 all: app
 
@@ -52,6 +52,13 @@ check-host:
 	@mkdir -p build
 	$(CC) $(HOST_CFLAGS) -Iinclude tools/host/o2n_commit_test.c src/common/commit.c -o build/o2n_commit_test
 	./build/o2n_commit_test
+
+# Host microbenchmarks for portable runtime hot paths (relative numbers, not
+# console frame times). See docs/benchmarking.md.
+bench-host:
+	@mkdir -p build
+	$(CC) $(HOST_CFLAGS) -Iinclude tools/host/o2n_bench.c src/common/commit.c src/common/nvn_cmd.c src/common/giveback.c src/common/util.c src/common/log.c src/common/dlc.c src/runtime/ipc.c src/runtime/iface.c -o build/o2n_bench
+	./build/o2n_bench
 
 clean:
 	$(MAKE) -C app FRONT=game clean
