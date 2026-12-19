@@ -1819,7 +1819,19 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->stall_dump_bad_line, O2N_PEEK_MAX);
     }
     snprintf(path, sizeof(path), "%s/%s", O2N_GAMES_DIR, game);
-    o2n_nvn_set_game_dir(path); /* the shader pack is read from here */
+    o2n_nvn_set_game_dir(path); /* written files */
+    /* Read-only game files: the RomFS folder when it exists. */
+    {
+        struct stat st;
+        char rom[O2N_PATH_MAX];
+        if (snprintf(rom, sizeof(rom), "%s/%s/%s", O2N_ROMFS_GAMES_DIR, game,
+                     O2N_GAME_INFO_NAME) < (int)sizeof(rom) &&
+            stat(rom, &st) == 0) {
+            snprintf(path, sizeof(path), "%s/%s", O2N_ROMFS_GAMES_DIR, game);
+        }
+    }
+    o2n_nvn_set_assets_dir(path); /* the shader pack is read from here */
+    O2N_INFO("game files: %s", path);
     if (o2n_dump_discover(path, &g_b.dump, err, errsz) != 0) {
         O2N_ERR("boot failed: %s", err);
         goto fail;

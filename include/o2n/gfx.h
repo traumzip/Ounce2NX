@@ -177,6 +177,9 @@ unsigned o2n_nvn_implemented(void);
 void o2n_nvn_set_game_dir(const char *dir);
 /* That folder ("" before boot set it). */
 const char *o2n_nvn_game_dir(void);
+/* Folder the shader pack and its tables are read from; defaults to the game
+   folder. */
+void o2n_nvn_set_assets_dir(const char *dir);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
 void o2n_nvn_selftest(void);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At

@@ -837,10 +837,22 @@ static uint32_t g_code_used[CODE_ARENAS], g_code_size[CODE_ARENAS];
 static uint32_t g_ncode;
 static int32_t g_code_cur = -1; /* the block small shaders go into */
 static char g_game_dir[O2N_PATH_MAX];
+static char g_assets_dir[O2N_PATH_MAX];
 
 void o2n_nvn_set_game_dir(const char *dir)
 {
     snprintf(g_game_dir, sizeof(g_game_dir), "%s", dir);
+}
+
+void o2n_nvn_set_assets_dir(const char *dir)
+{
+    snprintf(g_assets_dir, sizeof(g_assets_dir), "%s", dir);
+}
+
+/* Where the shader pack and its tables are (o2n_nvn_set_assets_dir). */
+static const char *assets_dir(void)
+{
+    return g_assets_dir[0] ? g_assets_dir : g_game_dir;
 }
 
 /* A log or capture file: in the game's log folder (o2n_log_dir). */
@@ -924,7 +936,7 @@ static uint32_t g_sbuf_nfix, g_sbuf_applied;
 static void sbuf_fix_open(void)
 {
     char path[O2N_PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, O2N_SBUF_NAME) >= (int)sizeof(path)) {
+    if (snprintf(path, sizeof(path), "%s/%s", assets_dir(), O2N_SBUF_NAME) >= (int)sizeof(path)) {
         return;
     }
     FILE *f = open_unbuffered(path);
@@ -997,7 +1009,7 @@ bool o2n_nvn_gs_fold_wanted(void)
        fold, so its boot skips the layer probes. */
     char path[O2N_PATH_MAX];
     if (g_gs_fold_mode == O2N_GS_FOLD_OFF ||
-        snprintf(path, sizeof(path), "%s/%s", g_game_dir, O2N_GSFOLD_NAME) >= (int)sizeof(path)) {
+        snprintf(path, sizeof(path), "%s/%s", assets_dir(), O2N_GSFOLD_NAME) >= (int)sizeof(path)) {
         return false;
     }
     FILE *f = fopen(path, "rb");
@@ -1015,7 +1027,7 @@ static void gsfold_open(void)
 {
     char path[O2N_PATH_MAX];
     if (g_gs_fold_mode == O2N_GS_FOLD_OFF ||
-        snprintf(path, sizeof(path), "%s/%s", g_game_dir, O2N_GSFOLD_NAME) >= (int)sizeof(path)) {
+        snprintf(path, sizeof(path), "%s/%s", assets_dir(), O2N_GSFOLD_NAME) >= (int)sizeof(path)) {
         return;
     }
     FILE *f = open_unbuffered(path);
@@ -1064,7 +1076,7 @@ static void pack_open(void)
     gsfold_open();
     warm_read();
     char path[O2N_PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, O2N_PACK_FIX_NAME) < (int)sizeof(path) &&
+    if (snprintf(path, sizeof(path), "%s/%s", assets_dir(), O2N_PACK_FIX_NAME) < (int)sizeof(path) &&
         pack_open_part(path, false, &g_packs[g_npacks])) {
         g_npacks++; /* searched first: its entries replace the parts' */
         g_fix_open = true;
@@ -1076,7 +1088,7 @@ static void pack_open(void)
         } else {
             snprintf(name, sizeof(name), O2N_PACK_PART_FMT, n);
         }
-        if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, name) >= (int)sizeof(path)) {
+        if (snprintf(path, sizeof(path), "%s/%s", assets_dir(), name) >= (int)sizeof(path)) {
             O2N_ERR("NVN: shader pack path too long");
             return;
         }

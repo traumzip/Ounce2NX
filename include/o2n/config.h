@@ -39,6 +39,10 @@
 
 #define O2N_SD_ROOT "sdmc:/switch/ounce2nx"
 #define O2N_GAMES_DIR O2N_SD_ROOT "/games"
+/* Game files in the title's RomFS, same layout as O2N_GAMES_DIR. Searched
+   first; written files stay on the SD card. */
+#define O2N_ROMFS_ROOT "romfs:/ounce2nx"
+#define O2N_ROMFS_GAMES_DIR O2N_ROMFS_ROOT "/games"
 /* Shared logs: a title that did not find its folder, and titles built
    before each game had its own (O2N_GAME_LOG_DIR). */
 #define O2N_LOG_DIR O2N_SD_ROOT "/logs"
