@@ -329,6 +329,11 @@ void o2n_nvn_set_clear_skip(uint32_t mode);
 
 /* gpu_tiled_cache (o2n/config.h, O2N_TILED_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_tiled_cache(uint32_t mode);
+
+/* tex_bind_convert (o2n/config.h): whether textures the game writes and never
+   flushes are converted when a command binds them. Boot, before the game. */
+void o2n_nvn_raw_on(bool on);
+
 /* gpu_cached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */
 void o2n_nvn_set_cached_pools(uint32_t mode);
 /* gpu_uncached_pools (o2n/config.h, O2N_CACHED_POOLS_*). Boot, before the game. */

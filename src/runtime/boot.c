@@ -1642,6 +1642,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: scene_fxaa must be one line, [@<option>] on, its option declared above",
              O2N_GAME_INFO_NAME, gi->scene_fxaa_bad_line);
     }
+    if (gi->tex_bind_bad_line) {
+        FAIL("%s line %u: tex_bind_convert must be on or off", O2N_GAME_INFO_NAME,
+             gi->tex_bind_bad_line);
+    }
     if (gi->barrier_l2_bad_line) {
         FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
              gi->barrier_l2_bad_line);
@@ -2595,6 +2599,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME,
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "" : ", in turns (alternate)",
                  gi->tiled_cache == O2N_TILED_CACHE_ON ? "on" : "alternate");
+    }
+    o2n_nvn_raw_on(gi->tex_bind);
+    if (gi->tex_bind) {
+        O2N_INFO("%s: textures the game writes and never flushes are converted when a command "
+                 "binds them (tex_bind_convert on)",
+                 O2N_GAME_INFO_NAME);
     }
     o2n_nvn_set_cached_pools(gi->cached_pools);
     o2n_nvn_set_uncached_pools(gi->uncached_pools);

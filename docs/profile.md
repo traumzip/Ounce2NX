@@ -165,6 +165,25 @@ old behaviour:
 caller_priority = current
 ```
 
+## Textures the game writes after their init
+
+The Switch 2 and the Switch 1 order the bytes inside each 512-byte block of
+a tiled texture differently. The runtime converts a texture's data when the
+game makes the texture and when the game flushes what it wrote. Some games
+write a texture after making it and never flush it, since the Switch 2's GPU
+reads through the CPU's caches; that data then reaches the GPU in the wrong
+order. In Zelda: Ocarina of Time this showed as spikes and steps in the
+ground and magenta blocks. If a game shows textures like that, this line
+makes the runtime also convert a texture when a command binds it, a block
+at a time, and only the blocks the game wrote since:
+
+```
+tex_bind_convert = on
+```
+
+It costs the graphics service thread some CPU time each frame for the
+textures it watches, so leave it off where nothing looks wrong.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a
