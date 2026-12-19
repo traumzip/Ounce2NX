@@ -87,6 +87,7 @@ the GPU and timing keys:
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
+| `gpu_skip = <key> ...` | the draws and dispatches that use one of the listed shaders (16-digit keys, up to 64, over as many lines as needed) are left out; so are the mesh draws whose mesh or task shader is listed. Made for finding which shader draws what, it also takes out a costly effect a game can do without |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's frames not shown run the game's logic only instead) |
 
@@ -147,6 +148,22 @@ scene_fxaa = @aa:fxaa on
 
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
+
+## Mesh shaders
+
+```
+shader_mesh = on
+```
+
+builds the game's NVN2 task and mesh shaders (`tools/shaders/o2n_mesh.py`)
+into its shader pack. The Switch 1 GPU has no mesh stage: the runtime runs
+them as compute shaders and draws what they write. Without it (`off`, the
+default) the pack has none of them, and the game's mesh draws do nothing.
+Use it for a game whose extraction's `summary.txt` counts programs with a
+mesh shader. Like `shader_host` and `shader_image`, the line is read only
+by the shader pack build (`o2n_shbuild.py --profile`, and so the desktop
+app's Shader pack step), never written to `game.ini`; another value stops
+the build with the file and line.
 
 ## Thread priorities after a graphics wait
 

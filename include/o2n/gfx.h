@@ -365,8 +365,9 @@ void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n);
 /* gpu_bisect (o2n/bisect.h): the listed shaders and the phase length. Boot,
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
-/* gpu_skip: draws and compute dispatches that use one of these shaders are
-   left out (a diagnostic). Boot, before the first draw. */
+/* gpu_skip: draws and compute dispatches that use one of these shaders,
+   and mesh draws whose mesh or task shader is one, are left out (a
+   diagnostic). Boot, before the first draw. */
 #define O2N_SKIP_MAX 64u
 /* Waits up to ms while the replay thread writes a GPU fault report, so a
    game that stops on the failed GPU work does not cut it off. */

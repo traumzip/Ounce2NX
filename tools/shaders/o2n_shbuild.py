@@ -123,6 +123,18 @@ not, while the first version compiled with it. b/pick/ holds the modules taken, 
 first version's in the pack; results.tsv names each and summary.txt counts
 them. Off by default: it costs a second translation of every shader and
 the compiles of those that differ, and it rarely finds a better one.
+
+Task and mesh shaders (stages ts and ms of the extraction) are NVN2 stages
+the Switch 1 GPU lacks; the runtime runs them as compute shaders
+(tools/shaders/o2n_mesh.py). They are never in the other shaders' build,
+and only built when the profile says so: its line shader_mesh = on (read
+like shader_host; off, the default, leaves them out, and the pack is as
+before; another value stops the build). Then their translator jobs
+(o2n_mesh.py) go to <work dir>/mesh/in, their GLSL to mesh/glsl, and
+o2n_meshbuild.py's modules to mesh/out, which go into the pack ahead of
+the other shaders.
+With --keys, only the listed ones. A rerun with the same tools, host
+answers and shaders keeps mesh/out.
 """
 import collections
 import concurrent.futures as cf
@@ -141,6 +153,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SHPACK = os.path.join(ROOT, "tools", "host", "o2n_shpack.py")
+MESHBUILD = os.path.join(ROOT, "tools", "shaders", "o2n_meshbuild.py")
 GSFOLD = os.path.join(ROOT, "tools", "shaders", "o2n_gsfold.py")
 UAM_CHANGES = os.path.join(ROOT, "tools", "shaders", "uam", "changes.json")
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom", "hs": "tess_ctrl",
@@ -594,6 +607,7 @@ class Opts:
         if self.profile and self.no_profile:
             die("--profile and --no-profile do not go together")
         self.swaps = profile_swaps(self.profile) if self.profile else {}
+        self.mesh = profile_mesh(self.profile) if self.profile else "off"
         prof_host, self.profile_images = (profile_shader_lines(self.profile) if self.profile
                                           else ({}, set()))
         self.host_answers = {}
@@ -768,12 +782,16 @@ def build_swaps(opts, jobs, comp, fails):
 
 # --- jobs --------------------------------------------------------------------------
 
+MESH_STAGES = ("ts", "ms")  # task and mesh shaders: tools/shaders/o2n_mesh.py and o2n_meshbuild.py build them
+
+
 def load_extract(d):
+    """The extraction's shaders but its task and mesh ones, which need the mesh build."""
     rows = {}
     with open(os.path.join(d, "shaders.tsv")) as f:
         for line in f:
             p = line.rstrip("\n").split("\t")
-            if p[0] == "key" or len(p) < 6:
+            if p[0] == "key" or len(p) < 6 or p[1] in MESH_STAGES:
                 continue
             rows[p[0]] = (p[1], p[2], int(p[3]), int(p[4]), int(p[5]))
     return rows
@@ -1705,12 +1723,145 @@ def norm(msg):
     return re.sub(r"'[^']*'", "'X'", msg)[:160]
 
 
+MESH_MODES = ("off", "on")  # the profile's shader_mesh values; off is the default
+
+
+def profile_mesh(path):
+    """The profile's shader_mesh value (MESH_MODES), "off" without the line.
+    Stops at another value, naming the profile's file and line."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import o2n_profile
+    try:
+        lines = o2n_profile.lines(path)
+    except o2n_profile.ProfileError as e:
+        die(str(e))
+    mode = "off"
+    for at, line in lines:
+        k, v = line.split("=", 1)
+        if k.strip() == "shader_mesh":
+            mode = " ".join(v.split(" #", 1)[0].split())
+            if mode not in MESH_MODES:
+                die("%s: shader_mesh must be %s" % (at, " | ".join(MESH_MODES)))
+    return mode
+
+
+def mesh_rows(d):
+    """The extraction's task and mesh shaders: (key, stage, part, offset, control length, code length)."""
+    rows = []
+    with open(os.path.join(d, "shaders.tsv")) as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if p[0] != "key" and len(p) >= 6 and p[1] in MESH_STAGES:
+                rows.append((p[0], p[1], p[2], int(p[3]), int(p[4]), int(p[5])))
+    return rows
+
+
+def mesh_build(opts):
+    """The task and mesh shaders (see the docstring): <work dir>/mesh/out, or
+    None when they are not built (shader_mesh = off, the default) or there are none."""
+    if opts.mesh != "on":
+        return None
+    rows = mesh_rows(opts.extract)
+    if opts.keys:
+        want = set()
+        for path in opts.keys:
+            with open(path) as f:
+                want.update(w[0] for w in (line.split() for line in f) if w and KEY.fullmatch(w[0]))
+        rows = [r for r in rows if r[0] in want]
+    if not rows:
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import o2n_mesh as om
+    md = os.path.join(opts.work, "mesh")
+    ind, gd, out = (os.path.join(md, s) for s in ("in", "glsl", "out"))
+    shutil.rmtree(ind, ignore_errors=True)
+    os.makedirs(ind)
+    jobs, skipped, h = [], [], hashlib.sha256()
+    parts = {}
+    try:
+        for k, st, part, off, nctl, ncode in sorted(rows):
+            p = parts.get(part) or parts.setdefault(part, open(os.path.join(opts.extract, "parts", part), "rb"))
+            p.seek(off)
+            ctl = p.read(nctl)
+            area = p.read(ncode)
+            h.update(k.encode() + ctl + area)
+            i, why = (om.mesh_info if st == "ms" else om.task_info)(ctl, area)
+            if why:
+                skipped.append("%s %s %s" % (k, st, why))
+                continue
+            a, e = struct.unpack_from("<II", ctl, 0x40)
+            base = os.path.join(ind, k)
+            for ext, data in ((".code", area[om.SPH:i["ilen"]]), (".ctl", ctl), (".area", area)):
+                with open(base + ext, "wb") as f:
+                    f.write(data)
+            c1 = None
+            if a < e <= len(area):
+                c1 = base + ".c1"
+                with open(c1, "wb") as f:
+                    f.write(area[a:e])
+            j = (om.job if st == "ms" else om.task_job)(k, i, base + ".code", c1)
+            j["ctl"], j["area"] = base + ".ctl", base + ".area"
+            jobs.append(j)
+    finally:
+        for f in parts.values():
+            f.close()
+    here = os.path.dirname(os.path.abspath(__file__))
+    stamp = {"uam": opts.tools["uam"], "xlate": opts.tools["xlate"],
+             "tools": file_hash([os.path.join(here, f) for f in ("o2n_mesh.py", "o2n_meshbuild.py")]),
+             "shaders": h.hexdigest()}
+    stamp_path = os.path.join(md, "stamp.json")
+    if read_json(stamp_path) == stamp and os.path.isdir(os.path.join(out, "dksh")):
+        shutil.rmtree(ind, ignore_errors=True)
+        print("o2n_shbuild: %d task and mesh shaders: kept from the last build" % len(jobs), flush=True)
+        return out
+    with contextlib.suppress(OSError):
+        os.unlink(stamp_path)
+    for d in (gd, out):
+        shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(gd)
+    jp = os.path.join(md, "jobs.json")
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    with open(os.path.join(md, "skipped.txt"), "w") as f:
+        f.writelines(s + "\n" for s in skipped)
+    print("o2n_shbuild: %d task and mesh shaders (%d left out, mesh/skipped.txt): translating" % (
+        len(jobs), len(skipped)), flush=True)
+    # The same host answers as the other shaders (--host): raw global memory,
+    # for one, reaches the same runtime binding.
+    r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] + ([opts.host] if opts.host else []),
+                       capture_output=True, text=True)
+    failed = [line.split("\t")[1] for line in r.stderr.splitlines() if line.startswith("FAIL\t")]
+    if r.returncode not in (0, 1) and not failed:
+        die("the translator failed on the task and mesh shaders: %s" % r.stderr.strip()[-500:])
+    if failed:
+        print("o2n_shbuild: %d task and mesh shaders did not translate (first: %s)" % (
+            len(failed), failed[0]), flush=True)
+    jobs = [j for j in jobs if os.path.exists(os.path.join(gd, j["key"] + ".glsl"))]
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    print("o2n_shbuild: building them with o2n_meshbuild.py", flush=True)
+    r = subprocess.run([sys.executable, "-I", MESHBUILD, opts.uam, jp, gd, out],
+                       capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        if line.startswith(("mesh and task shaders built", "FAIL")):
+            print("o2n_shbuild: " + line, flush=True)
+    if not os.path.isdir(os.path.join(out, "dksh")):
+        die("o2n_meshbuild.py made nothing: %s" % (r.stdout + r.stderr).strip()[-500:])
+    shutil.rmtree(ind, ignore_errors=True)
+    with open(stamp_path, "w") as f:
+        json.dump(stamp, f, sort_keys=True)
+    return out
+
+
 def main():
     opts = Opts(sys.argv[1:])
     for sub in ("glsl", "dksh", "comp"):
         os.makedirs(os.path.join(opts.work, sub), exist_ok=True)
     rows = load_extract(opts.extract)
     keys, unknown = wanted(opts, rows)
+    if unknown:  # task and mesh shaders are in the extraction, for the mesh step
+        mesh = set(r[0] for r in mesh_rows(opts.extract))
+        unknown = [k for k in unknown if k not in mesh]
     if unknown:
         print("o2n_shbuild: %d listed key(s) are not in the extraction (first: %s)" % (
             len(unknown), unknown[0]), flush=True)
@@ -1871,6 +2022,7 @@ def main():
     for sub in ("in", "tmp"):
         with contextlib.suppress(OSError):
             os.rmdir(os.path.join(opts.work, sub))
+    mesh_out = mesh_build(opts)
 
     if opts.pack:
         os.makedirs(os.path.dirname(os.path.abspath(opts.pack)), exist_ok=True)
@@ -1880,6 +2032,8 @@ def main():
         if opts.fix_pack:
             cmd.append("--fix-pack")
         cmd.append(opts.pack)
+        if mesh_out:  # ahead of the rest: their vertex shaders' keys are their own
+            cmd.append("%s:%s" % (os.path.join(mesh_out, "dksh"), os.path.join(mesh_out, "meta")))
         if picked:  # the second version's modules taken, ahead of the first version's
             cmd.append("%s:%s" % (os.path.join(opts.work, "b", "pick"),
                                   os.path.join(opts.work, "b", "glsl")))
