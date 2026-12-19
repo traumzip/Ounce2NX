@@ -148,6 +148,45 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Mesh shaders
+
+```
+shader_mesh = on
+```
+
+builds the game's NVN2 task and mesh shaders (`tools/shaders/o2n_mesh.py`)
+into its shader pack. The Switch 1 GPU has no mesh stage: the runtime runs
+them as compute shaders and draws what they write. Without it (`off`, the
+default) the pack has none of them, and the game's mesh draws do nothing.
+Use it for a game whose extraction's `summary.txt` counts programs with a
+mesh shader. Like `shader_host` and `shader_image`, the line is read only
+by the shader pack build (`o2n_shbuild.py --profile`, and so the desktop
+app's Shader pack step), never written to `game.ini`; another value stops
+the build with the file and line.
+
+`shader_mesh = indexed-vs` builds them too, and also, for each mesh shader
+of triangles, an indexed pass-through vertex shader, which the runtime
+draws with when `game.ini` has `gpu_mesh_indexed = on` (see below).
+
+## Mesh draws
+
+A game whose pack has task and mesh shaders (`shader_mesh`, above) has its
+mesh draws run by the runtime as compute work and a draw. These `game.ini`
+lines change how; each is off by default, and a game draws right without
+them.
+
+```
+gpu_mesh_indexed = on
+```
+
+Mesh draws of triangles are drawn indexed, through the indexed vertex
+shader that `shader_mesh = indexed-vs` adds to the pack. The GPU then runs that
+shader about once a vertex, not three times a triangle, which pays off in
+a game that draws much of its scenery with mesh shaders. A mesh shader the
+pack has no indexed vertex shader for (a pack built without
+`indexed-vs`, or a shader with outputs of its own for each primitive) stays
+unindexed.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher

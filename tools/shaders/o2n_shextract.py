@@ -19,6 +19,8 @@ Writes into <out dir>:
                  the keys of their vertex, hull, domain, geometry and pixel
                  shaders, '-' for a stage they do not have; one line per
                  program of two or more stages, each once
+  mesh-programs.tsv  the programs with a mesh shader: the keys of their task
+                 (or '-'), mesh and pixel (or '-') shaders, each once
   summary.txt    shaders per stage and per source, and what was skipped
 
 The key is the runtime's (src/runtime/nvn.c shader_key): the first 16 hex
@@ -56,10 +58,13 @@ Where the shaders are looked for:
 An archive of these two engines whose file table cannot be read (encrypted,
 or another version) is read as plain data, like any other file; the summary
 says why.
-Shaders of other stages than vertex, hull, domain, geometry, pixel and
-compute (task, mesh, ray tracing), GLSLC outputs of the Switch 1's format
-and files in containers not listed here are not taken; the summary counts
-what was skipped. Containers of other engines need a reader of their own.
+Task and mesh shaders are taken too (stage ts and ms in shaders.tsv):
+tools/shaders/o2n_meshbuild.py builds them, o2n_shbuild.py leaves them out of
+the other shaders' build. An NVN2 BNSH program holds them at stage pointers 7
+and 8 (after compute at 5). Shaders of other stages (ray tracing), GLSLC
+outputs of the Switch 1's format and files in containers not listed here are
+not taken; the summary counts what was skipped. Containers of other engines
+need a reader of their own.
 
 The readers are ported from nxnative's shader extractor
 (dm/gfx/tools/shader_split.py), which documents each format with the games it
@@ -99,8 +104,9 @@ NVN2_VERSION = 0xC9
 NVN2_CTL_MAGIC = CTL_MAGIC + struct.pack("<I", NVN2_VERSION)
 KEY_CTL = 0x48
 STAGES = ("vs", "hs", "ds", "gs", "ps", "cs")  # BNSH program stage order
+MESH_PTRS = ((7, "ts"), (8, "ms"))  # an NVN2 BNSH program's task and mesh stage pointers
 SPH_STAGE = {1: "vs", 2: "hs", 3: "ds", 4: "gs", 5: "ps"}
-TAKEN = set(STAGES)
+TAKEN = set(STAGES) | {"ts", "ms"}
 
 
 # --- decompressors -------------------------------------------------------------
@@ -211,7 +217,7 @@ class Found:
         self.part_path = part_path
         self.part = None
         self.index = {}  # key -> (stage, offset, control length, code length, source)
-        self.programs = set()  # (vs, hs, ds, gs, ps) keys, "-" for none
+        self.programs = set()  # (vs, hs, ds, gs, ps) or (ts, ms, ps) keys, "-" for none
         self.skipped = collections.Counter()
 
     def close(self):
@@ -242,8 +248,13 @@ class Found:
         return st, k
 
     def program(self, taken):
-        """One container's program from the add() results of its stages."""
+        """One container's program from the add() results of its stages: a
+        graphics one (5 keys), or one with a mesh shader (task, mesh, pixel)."""
         stages = dict(t for t in taken if t and t[0] != "cs")
+        if "ms" in stages:
+            self.programs.add((stages.get("ts", "-"), stages["ms"], stages.get("ps", "-")))
+            return
+        stages.pop("ts", None)
         if len(stages) >= 2:
             self.programs.add(tuple(stages.get(st, "-") for st in STAGES[:5]))
 
@@ -327,6 +338,21 @@ def bnsh_shaders(d, base, label, found):
                 continue
             taken.append(found.add("%s#BNSH@%#x#var%d" % (label, base, v), d[a:a + nctl],
                                    d[b:b + ncode]))
+        if any(taken):
+            # An NVN2 program's task and mesh stages, read only where a
+            # pointer leads to an NVN2 control section (older BNSH records
+            # may hold other fields there).
+            for si, _st in MESH_PTRS:
+                sc = q(base + prog + 8 + 8 * si)
+                if not sc or base + sc + 0x20 > len(d):
+                    continue
+                pctl, pcode, ncode, nctl = struct.unpack_from("<QQII", d, base + sc + 8)
+                a, b = base + pctl, base + pcode
+                if (nctl < KEY_CTL or a + nctl > len(d) or b + ncode > len(d) or
+                        d[a:a + 4] != CTL_MAGIC):
+                    continue
+                taken.append(found.add("%s#BNSH@%#x#var%d" % (label, base, v), d[a:a + nctl],
+                                       d[b:b + ncode]))
         found.program(taken)
 
 
@@ -1374,14 +1400,23 @@ def main():
         f.write("key\tstage\tpart\toffset\tcontrol\tcode\tsource\n")
         for k in sorted(keys):
             f.write("%s\t%s\t%s\t%d\t%d\t%d\t%s\n" % keys[k])
+    graphics = sorted(p for p in programs if len(p) == 5)
+    mesh = sorted(p for p in programs if len(p) == 3)
     with open(os.path.join(out, "programs.tsv"), "w") as f:
         f.write("\t".join(STAGES[:5]) + "\n")
-        for prog in sorted(programs):
+        for prog in graphics:
+            f.write("\t".join(prog) + "\n")
+    with open(os.path.join(out, "mesh-programs.tsv"), "w") as f:
+        f.write("ts\tms\tps\n")
+        for prog in mesh:
             f.write("\t".join(prog) + "\n")
     by_stage = collections.Counter(v[1] for v in keys.values())
     lines = ["shaders: %d (%s)" % (len(keys), ", ".join("%s %d" % (s, by_stage[s])
-                                                         for s in STAGES if by_stage[s]))]
-    lines.append("graphics programs of two or more stages in the containers: %d" % len(programs))
+                                                         for s in STAGES + ("ts", "ms")
+                                                         if by_stage[s]))]
+    lines.append("graphics programs of two or more stages in the containers: %d" % len(graphics))
+    lines.append("programs with a mesh shader: %d (%d with a task shader)" % (
+        len(mesh), sum(p[0] != "-" for p in mesh)))
     lines.append("by source (where each key was first found):")
     for label, n in per_src.most_common():
         lines.append("  %7d %s" % (n, label))
