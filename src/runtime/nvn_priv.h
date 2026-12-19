@@ -100,6 +100,7 @@ enum {
     OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
     OP_DEFER,         /* NVN2 Bind*Deferred, Push*ConstantsDeferred: RecDefer */
     OP_PUSH_CONST,    /* nvnCommandBufferPush{Graphics,Compute}Constants: RecPush */
+    OP_MESH_DRAW,     /* NVN2 nvnCommandBufferDrawMeshTasks{,Indirect}: RecMeshDraw */
     OP_COUNT
 };
 
@@ -261,6 +262,13 @@ typedef struct {
     uint64_t addr;
     uint32_t n, reserved;
 } RecPool;
+
+/* An NVN2 mesh draw: count workgroups from first, or (ind != 0) the GPU's
+   {count, first} record at ind (nvn_dk.c mesh_draw). */
+typedef struct {
+    uint32_t first, count;
+    uint64_t ind;
+} RecMeshDraw;
 
 typedef struct {
     uint32_t prim, first, count, base_instance, instances, reserved;
@@ -750,11 +758,30 @@ typedef struct {
        distances (byte 0x48). For the geometry shader fold (nvn_dk.c
        fold_*). */
     uint8_t sv_in, sv_out, clip_out;
+    /* A mesh shader's compute form (O2N_PACK_MESH, tools/shaders/o2n_mesh.py):
+       the words of a vertex it writes, 0 for any other shader. Never bound as
+       the game's compute shader (nvn_dk.c mesh_draw runs it). */
+    uint8_t mesh;
+    /* A task shader's compute form (O2N_PACK_TASK): never bound as the
+       game's compute shader either. */
+    uint8_t task;
     /* A pass-through geometry shader's fold recipe (o2n/gsfold.h, the
        pack's shaders.gsfold), NULL none. */
     const O2nGsFold *fold;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
+
+/* An NVN2 program with a mesh shader (nvn.c nvnProgramSetShaders, from the
+   control sections; tools/shaders/o2n_mesh.py mesh_info reads the same):
+   mesh_i the mesh stage's index + 1 (0: none), task_i the task stage's; the
+   vertices of a primitive, the words of a vertex (the pack entry's, set by
+   nvn_dk.c prog_load), the most vertices and primitives of a workgroup; the
+   task shader's payload bytes and threads (control +0x5a, +0x58). */
+typedef struct {
+    uint8_t mesh_i, task_i, verts, words;
+    uint16_t max_v, max_p;
+    uint16_t t_payload, t_threads;
+} NvnMeshInfo;
 
 typedef struct {
     uint32_t used;
@@ -774,6 +801,10 @@ typedef struct {
     /* With present_gate_keep (nvn_dk.c keep_draw): 0 not looked up since
        the load, 1 a shader of it is listed, 2 none is. Service thread. */
     uint8_t pg_keep;
+    NvnMeshInfo mi;
+    /* The mesh shader's pass-through vertex shader (nvn_dk.c prog_load),
+       NULL when the program has none or the pack lacks it. */
+    NvnShader *mesh_vs;
 } NvnProgHost;
 
 #define NVN_DIRTY_GFX 1u
@@ -799,6 +830,7 @@ typedef struct {
        program), 0 none. */
     uint32_t gprog[DkStage_MaxGraphics];
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
+    uint32_t mprog;          /* the last program with a mesh shader bound (mesh draws) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
     uint64_t samp_pool[2];   /* a dispatch on the big-scratch queue) */
@@ -912,6 +944,9 @@ typedef struct {
     /* The bound render targets and scissor 0, put back after a texture
        clear (nvn_dk.c clear_texture). */
     uint8_t have_rt, have_sc0;
+    /* gpu_skip_shadow: the bound targets are a shadow map, whose draws and
+       mesh draws are left out (nvn_dk.c OP_RENDER_TARGETS). */
+    uint8_t shadow_rt;
     RecRenderTargets last_rt;
     /* The gen of each of last_rt's textures when they were bound (0: the
        depth target, then the colour targets): the put-back after a texture
@@ -974,6 +1009,10 @@ typedef struct {
        0), the last list sent did (bit 1). Another queue's later list may
        signal it, so the service thread does not wait for this queue. */
     uint8_t ev_wait;
+    /* Mesh draws (nvn_dk.c mesh_draw): the queue's ring of mesh outputs, made
+       at its first mesh draw, and the next free byte in it. */
+    DkMemBlock mesh_mem;
+    uint32_t mesh_off;
 } NvnQueueHost;
 
 /* Swapchain images at most: as many as the game's window has textures

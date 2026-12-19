@@ -815,6 +815,16 @@ typedef struct {
        target_barrier_bad_line; the boot refuses. */
     uint32_t target_barrier;
     uint32_t target_barrier_bad_line;
+    /* gpu_skip_shadow = off | on | <size> ... (off, the default, is 0): every
+       draw and mesh draw into a depth-only render target that is square is
+       left out, if it is 512 pixels or more on a side (on, 1) or one of the
+       sizes given (2; skip_shadow_size, up to 4, 64 to 8192): a shadow map
+       (nvn_dk.c OP_RENDER_TARGETS). The game's clears of it still run. A
+       bad value sets skip_shadow_bad_line; the boot refuses. */
+    uint32_t skip_shadow;
+    uint32_t skip_shadow_sizes;
+    uint16_t skip_shadow_size[4];
+    uint32_t skip_shadow_bad_line;
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each
        L2 cache flush inside a list, as the Switch 1 driver sends it at a
        game barrier (deko3d sends the flush alone); bit 2 also at the end of

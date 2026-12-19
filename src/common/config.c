@@ -1529,6 +1529,41 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->target_barrier_bad_line) {
                 gi->target_barrier_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_skip_shadow") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->skip_shadow = (uint32_t)i2;
+                gi->skip_shadow_sizes = 0;
+            } else {
+                /* Sizes: up to 4 numbers, 64 to 8192. */
+                const char *at = val;
+                uint32_t n = 0;
+                uint16_t sz[4] = {0};
+                bool ok = true;
+                while (ok && *at) {
+                    while (*at == ' ' || *at == '\t') {
+                        at++;
+                    }
+                    if (!*at) {
+                        break;
+                    }
+                    char *end = NULL;
+                    unsigned long v = strtoul(at, &end, 10);
+                    ok = end != at && v >= 64u && v <= 8192u && n < 4u &&
+                         (*end == 0 || *end == ' ' || *end == '\t');
+                    if (ok) {
+                        sz[n++] = (uint16_t)v;
+                        at = end;
+                    }
+                }
+                if (ok && n) {
+                    gi->skip_shadow = 2u;
+                    gi->skip_shadow_sizes = n;
+                    memcpy(gi->skip_shadow_size, sz, sizeof(sz));
+                } else if (!gi->skip_shadow_bad_line) {
+                    gi->skip_shadow_bad_line = lineno;
+                }
+            }
         } else if (strcmp(key, "gpu_l2_wait") == 0) {
             static const char *const k_l2w[] = {"off", "barriers", "lists"};
             int i2 = lookup(val, k_l2w, 3);
