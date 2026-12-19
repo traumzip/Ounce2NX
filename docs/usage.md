@@ -146,6 +146,13 @@ For a game that loads code at run time, fetch its modules first (as for the
 shader pack). Set `movie_pack = <work dir>/movies.pack` in `local.ini`, then
 run `sdftp.py push-movies games/<folder>`.
 
+## Smaller textures and models
+
+A game that runs out of memory with its own files may have a `romfs.ini` in
+its profile: then `tools/romfs-prep/o2n_romfs_prep.py` makes a smaller copy
+of its RomFS from your dump, as a pack for the card
+([romfs-prep.md](romfs-prep.md)). `push-romfs` is not used for it.
+
 ## Copying to the console
 
 `scripts/sdftp.py` writes only under `sdmc:/switch/ounce2nx/`. It uses FTP
