@@ -52,8 +52,16 @@ Where the shaders are looked for:
     and code sections) as well as embedded GLSLC outputs and BNSH files;
   - Unreal Engine .pak archives (versions 10 and 11): uncompressed v2
     .ushaderbytecode shader archives, decompressing LZ4 entries and reading
-    LSLGS* NVN2, GLSLC and BNSH shaders.
-An archive of these two engines whose file table cannot be read (encrypted,
+    LSLGS* NVN2, GLSLC and BNSH shaders;
+  - phx engine archives (magic PDAT: Kirby Air Riders'
+    Asset/assets_a000.dat), read in byte ranges without the catalog: each
+    zstd frame whose flatbuffer tag (+4) is PMAP is one program, its NVN2
+    control sections 8-aligned, each followed by its code area (vertex +
+    pixel [+ geometry], or one compute shader); control sections stored
+    outside the frames are read one by one;
+  - agl's NDSR packs (Bin/*.ndsr: the upscaler): the record table from +0x10
+    or +0x14 naming each control section and code area.
+A KPKA archive or an Unreal pak whose file table cannot be read (encrypted,
 or another version) is read as plain data, like any other file; the summary
 says why.
 Shaders of other stages than vertex, hull, domain, geometry, pixel and
@@ -93,6 +101,7 @@ SDF_MAGIC = b"SDF\0"
 UE_PAK_MAGIC = b"\xe1\x12\x6f\x5a"
 UE_SHADER_ENTRY = struct.Struct("<QIIB")
 SHN_MAGIC = b"SHN!"
+NDSR_MAGIC = b"NDSR"
 KPKA_SPLIT_MIN_BYTES = 16 << 20
 UE_PAK_SPLIT_MIN_BYTES = 16 << 20
 NVN2_VERSION = 0xC9
@@ -742,6 +751,9 @@ def scan_file(job):
         elif isinstance(extra, tuple) and len(extra) == 3 and extra[0] == "ue":
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
                 ue_pak_shaders(d, label.split("[", 1)[0], found, extra[1], extra[2])
+        elif isinstance(extra, tuple) and len(extra) == 3 and extra[0] == "pdat":
+            with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+                pdat_shaders(d, label.split("[", 1)[0], extra[1], extra[2], found)
         elif extra is not None:
             cra_shaders(path, label.split("[", 1)[0], extra, found)
         else:
@@ -1199,6 +1211,119 @@ def ue_pak_shaders(d, label, found, archives, entries=None):
         start = end
 
 
+# --- phx's PDAT archives (Kirby Air Riders) and agl's NDSR packs --------------
+# Ported from nxnative's shader_split.py (pdat_jobs, pdat_shaders, ndsr_shaders).
+
+PDAT_MAGIC, PDAT_PMAP = b"PDAT", b"PMAP"
+PDAT_SPAN = 1 << 20  # a PMAP frame never takes up 1 MB (largest: 186 KB inflated)
+ZSTD_FIRST_BLOCK = 0x21000  # a frame's header and whole first block
+
+
+def pdat_program(x, where, found):
+    """A PMAP record: NVN2 control sections 8-aligned in the flatbuffer, each
+    directly followed by its code area (vertex + pixel [+ geometry], or one
+    compute shader)."""
+    taken = []
+    for m in re.finditer(re.escape(NVN2_CTL_MAGIC), x):
+        c = m.start()
+        if c & 7 or c + KEY_CTL > len(x):
+            continue
+        nctl = struct.unpack_from("<I", x, c + 0x30)[0]
+        ncode = struct.unpack_from("<I", x, c + 0x44)[0]
+        if nctl < KEY_CTL or c + nctl + ncode > len(x):
+            found.skipped["PMAP control section runs past its record"] += 1
+            continue
+        taken.append(found.add("%s@%#x" % (where, c), x[c:c + nctl],
+                               x[c + nctl:c + nctl + ncode]))
+    found.program(taken)
+
+
+def pdat_shaders(d, label, start, end, found):
+    """A byte range of a PDAT archive (d: the whole file). Records are found
+    by what they are: a zstd frame whose flatbuffer tag (+4) is PMAP, or a
+    control section stored as it is, outside those frames. Each belongs to
+    the range it starts in."""
+    if _zstd is None:
+        found.skipped["PDAT archive (no zstd module)"] += 1
+        return
+    frames = []
+    # From 1 MB before the range: a frame that starts there is read with that
+    # range, but its end is needed here, to leave it out of the scan below.
+    p = d.find(ZSTD_MAGIC, max(start - PDAT_SPAN, 0), end + 3)
+    while p >= 0:
+        try:
+            z = _zstd.ZstdDecompressor()
+            head = z.decompress(d[p:p + ZSTD_FIRST_BLOCK], max_length=8)
+        except _zstd.ZstdError:
+            head = b""
+        if head[4:8] == PDAT_PMAP:
+            raw = d[p:p + PDAT_SPAN]
+            z = _zstd.ZstdDecompressor()
+            try:
+                x = z.decompress(raw)
+            except _zstd.ZstdError:
+                if p >= start:
+                    found.skipped["PMAP frame not decoded"] += 1
+            else:
+                frames.append((p, p + len(raw) - len(z.unused_data)))
+                if p >= start:
+                    if not z.eof:
+                        found.skipped["PMAP frame longer than 1 MB"] += 1
+                    pdat_program(x, "%s#PMAP@%#x" % (label, p), found)
+        p = d.find(ZSTD_MAGIC, p + 4, end + 3)
+    c = d.find(NVN2_CTL_MAGIC, start, end + 7)
+    while c >= 0:
+        if c + KEY_CTL <= len(d) and not any(a <= c < b for a, b in frames):
+            nctl = struct.unpack_from("<I", d, c + 0x30)[0]
+            ncode = struct.unpack_from("<I", d, c + 0x44)[0]
+            if nctl + ncode > PDAT_SPAN:
+                found.skipped["PMAP control section runs past its record"] += 1
+            else:
+                pdat_program(d[c:c + nctl + ncode], "%s#PMAP@%#x" % (label, c), found)
+        c = d.find(NVN2_CTL_MAGIC, c + 8, end + 7)
+
+
+def pdat_jobs(path, label, parts=64):
+    """A PDAT archive in byte ranges of equal length (16 MB at least)."""
+    n = os.path.getsize(path)
+    step = max(n // parts, 1 << 24)
+    return [(path, "%s[%d-%d]" % (label, a, min(a + step, n)), ("pdat", a, min(a + step, n)),
+             min(a + step, n) - a) for a in range(0, n, step)]
+
+
+def ndsr_shaders(d, label, found):
+    """agl's NDSR pack (the upscaler): 'NDSR', then 16-byte records from +0x10
+    or +0x14 up to a zero one: control offset, control length << 4 | type,
+    code offset, code length. Non-shader records hold constant data."""
+    if d[:4] != NDSR_MAGIC or len(d) < 0x20:
+        return
+
+    def records_from(o):
+        count = min(16, (len(d) - o) // 16)
+        recs = struct.iter_unpack("<4I", d[o:o + 16 * count])
+        return sum(1 for c, _, _, _ in recs if c + KEY_CTL <= len(d) and nvn2_ctl(d[c:c + KEY_CTL]))
+
+    o = max((0x10, 0x14), key=records_from)
+    taken = []
+    while o + 16 <= len(d):
+        c, cl, k, w = struct.unpack_from("<4I", d, o)
+        if not (c or cl or k or w):
+            break
+        if not (c + KEY_CTL <= len(d) and nvn2_ctl(d[c:c + KEY_CTL])):
+            # Data records may be 8 bytes, which shifts the next shader by 8
+            # (as nxnative's ndsr_shaders reads them).
+            o += 8
+            continue
+        o += 16
+        ctl = d[c:c + max(cl >> 4, KEY_CTL)]
+        code = d[k:k + struct.unpack_from("<I", ctl, 0x44)[0]]
+        t = found.add("%s#NDSR@%#x" % (label, c), ctl, code)
+        taken.append(t)
+        if t and t[0] == "ps":
+            found.program(taken)
+            taken = []
+
+
 def archive_shaders(d, head, label, found):
     """Reads a KPKA archive or an Unreal pak through its file table; False for
     any other file. An archive whose table cannot be read is read as plain
@@ -1233,6 +1358,11 @@ def scan_one(path, label, found):
         head = f.read(16)
     if head[:8] in (IDRK, PDRK):
         idrk_shaders(path, label, found)
+    elif head[:4] == NDSR_MAGIC:
+        with open(path, "rb") as f:
+            d = f.read()
+        ndsr_shaders(d, label, found)
+        scan_blob(d, label, found)
     elif head[:4] == SHN_MAGIC:
         with open(path, "rb") as f:
             shn_shaders(f.read(), label, found)
@@ -1321,6 +1451,9 @@ def main():
                       "with scripts/sdftp.py pull-modules <profile>" % r, file=sys.stderr)
             else:
                 jobs += cj
+            continue
+        if head == PDAT_MAGIC:
+            jobs += pdat_jobs(p, r)
             continue
         if head == KPKA_MAGIC:
             kj = kpka_jobs(p, r, max(jobs_n, 8))
