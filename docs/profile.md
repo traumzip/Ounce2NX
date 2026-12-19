@@ -148,6 +148,22 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Mesh shaders
+
+```
+shader_mesh = on
+```
+
+builds the game's NVN2 task and mesh shaders (`tools/shaders/o2n_mesh.py`)
+into its shader pack. The Switch 1 GPU has no mesh stage: the runtime runs
+them as compute shaders and draws what they write. Without it (`off`, the
+default) the pack has none of them, and the game's mesh draws do nothing.
+Use it for a game whose extraction's `summary.txt` counts programs with a
+mesh shader. Like `shader_host` and `shader_image`, the line is read only
+by the shader pack build (`o2n_shbuild.py --profile`, and so the desktop
+app's Shader pack step), never written to `game.ini`; another value stops
+the build with the file and line.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher
