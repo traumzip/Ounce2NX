@@ -3137,6 +3137,24 @@ void o2n_nvn_set_map_headroom(uint32_t mib)
     g_map_headroom = (uint64_t)mib << 20;
 }
 
+/* gpu_pool_parts (o2n/config.h), in bytes; 0: none. A whole-pool block maps
+   all of a pool's memory for the GPU, and the kernel keeps memory a device
+   maps: over lazy memory every chunk of the pool is mapped for good,
+   written or not. The game asks for a pool's address to name ranges of it
+   in binds; a pool it uses a part of (one title: 59 of 202 MiB) then costs
+   its whole size. Such a pool is treated as shader code pools are
+   (pool_block): its address is made up and never reaches the GPU, and what
+   the game uses in it gets partial blocks, the address of a bind moved to
+   them (nvn.c shader_pool_data). */
+static uint64_t g_pool_parts;
+static uint32_t g_pool_parts_n;
+static uint64_t g_pool_parts_bytes;
+
+void o2n_nvn_set_pool_parts(uint32_t mib)
+{
+    g_pool_parts = (uint64_t)mib << 20;
+}
+
 /* gpu_uncached_pools (o2n/config.h). */
 static uint32_t g_uncached_pools;
 
@@ -5429,11 +5447,33 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     if (h->state != 0) {
         return h->state == 1 ? 0 : k_fail;
     }
+    /* gpu_pool_parts: from here on the pool is handled as a shader code pool
+       is, wherever its flags are read (they are the game's again when the
+       slot is next initialized). */
+    bool parts = g_pool_parts && h->cpu && h->size >= g_pool_parts && !h->alias &&
+                 !(h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL | NVN_POOL_CPU_NO_ACCESS)) &&
+                 o2n_commit_inside(&g_o2n_commit, (uint64_t)(uintptr_t)h->cpu);
+    if (parts) {
+        h->flags |= NVN_POOL_SHADER_CODE;
+        h->parts = true;
+        g_pool_parts_n++;
+        g_pool_parts_bytes += h->size;
+    }
     if (h->flags & NVN_POOL_SHADER_CODE) {
         h->mb = NULL;
         h->gpu = NVN_SHADER_POOL_GPU(slot); /* nvn_priv.h */
         o2n_nvn_gpu_span_add(slot, h->gpu, h->size, 0);
         __atomic_store_n(&h->state, 1, __ATOMIC_RELEASE);
+        if (parts) {
+            O2N_INFO("NVN: memory pool %u (0x%lx bytes of lazy memory, flags 0x%x): the game asks "
+                     "for its address; no whole-pool GPU block (gpu_pool_parts), address 0x%lx is "
+                     "made up and what the game uses in it gets partial blocks (%u such pools, "
+                     "%lu MiB)",
+                     slot, (unsigned long)h->size, h->flags & ~NVN_POOL_SHADER_CODE,
+                     (unsigned long)h->gpu, g_pool_parts_n,
+                     (unsigned long)(g_pool_parts_bytes >> 20));
+            return 0;
+        }
         O2N_INFO("NVN: memory pool %u holds shader code: no GPU memory block (the code never "
                  "runs); address 0x%lx names its shaders",
                  slot, (unsigned long)h->gpu);
@@ -8013,7 +8053,9 @@ static uint64_t g_presents_seen; /* the game's presents so far (pass_present) */
    block, else per run of a pool's windows on one partial block (clipped to
    the run, so entries never overlap). By GPU address, for the addresses the
    runtime hands out (GetBufferAddress, BufferGetAddress): an entry per
-   whole-pool block, partial block and virtual pool. Window 0 starts at the
+   whole-pool block, partial block and virtual pool, and for a pool
+   gpu_pool_parts gave a made-up address, an entry per run of its windows
+   by that address. Window 0 starts at the
    lowest block, window 1 (O2N_PACK_SBUF_RAW2) at the lowest block reaching
    past window 0's 4 GiB; a window 1 entry's delta adds 1 << 32, so the
    moved address's high word names the window. Blocks past both are left
@@ -8069,10 +8111,19 @@ static void raw_build(DkCmdBuf cb)
     for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
         const NvnPoolHost *h = &g_nvn.pools[i];
         uint64_t c = (uint64_t)(uintptr_t)h->cpu;
-        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) || (h->flags & NVN_POOL_SHADER_CODE)) {
+        /* A pool gpu_pool_parts made a shader code pool (parts) holds data
+           and has no whole-pool block: its made-up address (nvn_priv.h
+           NVN_SHADER_POOL_GPU), which is what the game stores in memory
+           for it, goes to its partial blocks below, as its CPU address
+           does. */
+        bool parts = h->parts;
+        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) ||
+            ((h->flags & NVN_POOL_SHADER_CODE) && !parts)) {
             continue;
         }
-        bool whole = __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 && h->gpu;
+        bool given = __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 && h->gpu;
+        bool whole = given && !parts;
+        uint64_t made = given && parts ? h->gpu : 0;
         if (whole) {
             raw_add(e, &n, &lost, h->gpu, h->gpu + h->size, h->gpu);
         }
@@ -8097,6 +8148,9 @@ static void raw_build(DkCmdBuf cb)
             hi = r && r->hi < hi ? r->hi : hi;
             if (r && lo < hi) {
                 raw_add(e, &n, &lost, c + lo, c + hi, r->gpu + (lo - r->lo));
+                if (made) {
+                    raw_add(e, &n, &lost, made + lo, made + hi, r->gpu + (lo - r->lo));
+                }
             }
         }
     }

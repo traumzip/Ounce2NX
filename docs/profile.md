@@ -148,6 +148,28 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Large pools the game uses only a part of
+
+With lazy memory, a memory pool gets its memory only where the game
+touches it. But when the game asks for a pool's GPU address, the pool gets
+one GPU block over all of it, and the kernel then keeps every page of the
+pool mapped, used or not. A game that asks for the address of a large pool
+it fills only partly (a terrain pool of 202 MiB with 59 MiB used, say) pays
+for the whole pool. This line gives pools over lazy memory of at least that
+many MiB GPU blocks only where the game uses them, as shader code pools
+get:
+
+```
+gpu_pool_parts = 64
+```
+
+The address the game gets is made up, and the runtime moves it to the
+partial blocks wherever the game passes it to a command. The value is 16
+to 4096 (MiB). Without the line, such pools get the whole-pool block, as
+before. Use it when the memory status lines show a large pool mapped in
+lazy memory that the game uses only a part of, and the game runs short of
+memory.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher
