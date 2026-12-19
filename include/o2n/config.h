@@ -991,6 +991,14 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* memory_game_budget_mib = <MiB>, 0 or 512..16384 (0: no budget, the
+       default): with lazy memory, the free memory the game is told of is at
+       most this less what it maps itself (o2n/membudget.h), so a game that
+       keeps old scenes until little is free drops them before the real
+       memory is gone. An invalid line sets memory_budget_bad_line; the boot
+       refuses. */
+    uint32_t memory_budget_mib;
+    uint32_t memory_budget_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */

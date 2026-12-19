@@ -1133,6 +1133,18 @@ def read_spin_sleep(path):
     return v
 
 
+def read_memory_budget(path):
+    """The profile's 'memory_game_budget_mib = <MiB>' value (0 or 512 to
+    16384), or None."""
+    lines = read_key_lines(path, "memory_game_budget_mib")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    if not v.isdigit() or not (int(v) == 0 or 512 <= int(v) <= 16384):
+        die("%s: memory_game_budget_mib must be MiB, 0 or 512 to 16384" % at)
+    return int(v)
+
+
 def read_scene_fxaa(path, opts):
     """The profile's one 'scene_fxaa = [@<option>] on' line for game.ini (an
     option must be declared above), or None."""
@@ -2118,6 +2130,12 @@ def ini_text(profile, exefs=None):
         info += "# Whether a game thread that only waits for a spinlock sleeps between its tries.\n"
         info += "spin_sleep = %s\n" % sl
         print("game.ini: spin_sleep = %s" % sl)
+    mb = read_memory_budget(profile)
+    if mb is not None:
+        info += ("# The most the game may map itself before it is told no memory is free\n"
+                 "# (docs/profile.md).\n")
+        info += "memory_game_budget_mib = %d\n" % mb
+        print("game.ini: memory_game_budget_mib = %d" % mb)
     fxaa = read_scene_fxaa(profile, options)
     if fxaa:
         info += ("# FXAA on the DLSS stand-in's input, with an option only while it is on\n"
