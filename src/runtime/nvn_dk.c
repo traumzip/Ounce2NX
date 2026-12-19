@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "nvn_priv.h"
@@ -1256,6 +1257,88 @@ static void note_missing(uint64_t key)
     if ((g_missing_n & 31) == 1) {
         fflush(g_missing_file);
     }
+}
+
+/* shader_dumps (o2n/config.h): a shader the pack lacks, kept for the next
+   offline build: its control section and code area as the game gave them,
+   one file per key, logs/shader-dumps/<key>.bin (control first, its length
+   at control +0x30; the code area's at control +0x44). Some games build
+   shaders at run time that no file of the game holds, so this is the only
+   way to get them. The program notes where they are when the game sets it
+   (no file calls on game threads: libnx's need the runtime's own); the
+   service thread writes the file when it first loads the program and the
+   pack lacks the key (prog_load). The first DUMP_MAX keys of a run, only
+   while logging is on. */
+#define DUMP_MAX 1024
+static bool g_dumps_on;
+static uint64_t g_dump[DUMP_MAX];
+static uint32_t g_ndump;
+
+void o2n_nvn_set_shader_dumps(bool on)
+{
+    g_dumps_on = on;
+}
+
+bool o2n_nvn_shader_dumps(void)
+{
+    return g_dumps_on;
+}
+
+bool o2n_nvn_pack_lacks(uint64_t key)
+{
+    PackPart *part;
+    return key && g_npacks && !pack_find(key, &part) && !pack_find(swap_key(key), &part);
+}
+
+/* Service thread: shader i of program p, which the pack lacks, to its file
+   (once a key). Its code was kept for this (nvn.c shader_key). */
+static void dump_write(const NvnProgHost *p, uint32_t i)
+{
+    if (!g_dumps_on || o2n_log_get_level() == O2N_LOG_OFF || g_ndump >= DUMP_MAX) {
+        return;
+    }
+    uint64_t key = p->key[i];
+    const uint8_t *ctl = p->dctl[i], *code = p->dcode[i];
+    uint32_t ncode = p->dncode[i];
+    for (uint32_t k = 0; k < g_ndump; k++) {
+        if (g_dump[k] == key) {
+            return;
+        }
+    }
+    g_dump[g_ndump++] = key;
+    uint32_t nctl = 0;
+    if (ctl) {
+        o2n_memcpy(&nctl, ctl + 0x30, 4);
+    }
+    if (ctl && (nctl < 0x48 || nctl > 0x1000)) {
+        /* A control section the game made itself can leave its length 0:
+           write 0x200 bytes (the largest of one game's packs is 0x158), not
+           past the page it starts in, but 0xe0 at least: no NVN2 control
+           section is shorter, and a compute shader's fields reach +0xba (a
+           compute shader cut at 0x58 bytes could not be translated). */
+        uint32_t room = 0x1000 - (uint32_t)((uintptr_t)ctl & 0xfff);
+        nctl = room < 0x200 ? (room < 0xe0 ? 0xe0 : room) : 0x200;
+    }
+    if (!ctl || !code || !ncode || o2n_nvn_code_gone((uint64_t)(uintptr_t)code, ncode)) {
+        O2N_INFO("NVN: shader %016lx (not in the pack): not written (control %s, length 0x%x; "
+                 "code %s, 0x%x bytes)",
+                 (unsigned long)key, ctl ? "kept" : "none", nctl, code ? "kept" : "none", ncode);
+        return;
+    }
+    char path[O2N_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/shader-dumps", o2n_log_dir());
+    mkdir(path, 0777);
+    snprintf(path, sizeof(path), "%s/shader-dumps/%016lx.bin", o2n_log_dir(),
+             (unsigned long)key);
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return;
+    }
+    bool ok = fwrite(ctl, 1, nctl, f) == nctl && fwrite(code, 1, ncode, f) == ncode;
+    fclose(f);
+    O2N_INFO("NVN: shader %016lx (not in the pack): control 0x%x and code 0x%x bytes written to "
+             "%s%s (shader_dumps)",
+             (unsigned long)key, nctl, ncode, path, ok ? "" : " (the write failed)");
 }
 
 /* Every distinct key loaded goes to logs/shaders-loaded.txt with the file it
@@ -2595,6 +2678,7 @@ static bool prog_load(NvnProgHost *p)
         g_ld_ticks += armGetSystemTick() - t0;
         g_ld_n++;
         if (!s) {
+            dump_write(p, i);
             g_nvn.programs_missing++;
             return false;
         }

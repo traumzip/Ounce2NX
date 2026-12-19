@@ -1707,6 +1707,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_uncached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->uncached_pools_bad_line);
     }
+    if (gi->shader_dumps_bad_line) {
+        FAIL("%s line %u: shader_dumps must be off or on", O2N_GAME_INFO_NAME,
+             gi->shader_dumps_bad_line);
+    }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
              "declared above, two different keys of 16 hex digits, at most %u lines)",
@@ -2658,6 +2662,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             }
         }
         o2n_nvn_set_shader_swaps(from, to, n);
+    }
+    o2n_nvn_set_shader_dumps(gi->shader_dumps);
+    if (gi->shader_dumps) {
+        O2N_INFO("%s: shaders the pack lacks keep their code and are written to "
+                 "logs/shader-dumps (shader_dumps)",
+                 O2N_GAME_INFO_NAME);
     }
     if (gi->shader_depth_off_count) {
         uint64_t keys[O2N_SHADER_DEPTH_OFF_MAX];

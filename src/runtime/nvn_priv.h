@@ -771,6 +771,12 @@ typedef struct {
        back) is used first. */
     uint64_t c1[NVN_STAGES];
     uint32_t c1n[NVN_STAGES];
+    /* shader_dumps (o2n/config.h): where each shader's control section and
+       code were when the program was set; a shader the pack lacks is
+       written to logs/shader-dumps from them (nvn_dk.c dump_write). Set
+       only while shader_dumps is on. */
+    const uint8_t *dctl[NVN_STAGES], *dcode[NVN_STAGES];
+    uint32_t dncode[NVN_STAGES];
     /* With present_gate_keep (nvn_dk.c keep_draw): 0 not looked up since
        the load, 1 a shader of it is listed, 2 none is. Service thread. */
     uint8_t pg_keep;
@@ -1518,6 +1524,11 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size);
    later (shader code, the levels a texture leaves out; game threads). */
 bool o2n_nvn_code_gone(uint64_t addr, uint64_t size);
 bool o2n_nvn_may_drop(uint64_t addr);
+/* shader_dumps (o2n/config.h): whether it is on, and whether the shader
+   pack lacks key (and its shader_swap replacement). A shader the pack lacks
+   keeps its code while dumps are on, so it can be written out. */
+bool o2n_nvn_shader_dumps(void);
+bool o2n_nvn_pack_lacks(uint64_t key);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);

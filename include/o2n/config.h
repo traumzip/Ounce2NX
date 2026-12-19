@@ -924,6 +924,13 @@ typedef struct {
     O2nShaderSwap shader_swap[O2N_SHADER_SWAP_MAX];
     uint32_t shader_swap_count;
     uint32_t shader_swap_bad_line;
+    /* shader_dumps = off | on (off): with logging on, each shader the pack
+       lacks keeps its code and is written to logs/shader-dumps/<key>.bin
+       (control section, then code; the first 1024 keys of a run), for
+       games that build shaders no file of theirs holds. An invalid line
+       sets shader_dumps_bad_line; the boot refuses. */
+    bool shader_dumps;
+    uint32_t shader_dumps_bad_line;
     /* shader_depth_off = [@<option>] <key> [note]: the pixel shader with
        that key is loaded without its depth output (O2nShaderDepthOff). An
        invalid or excess line, a key named twice, or an option not declared

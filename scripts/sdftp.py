@@ -1189,6 +1189,18 @@ def read_texture_size(path):
     return v
 
 
+def read_shader_dumps(path):
+    """The profile's 'shader_dumps = off|on' value, or None."""
+    lines = read_key_lines(path, "shader_dumps")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on"):
+        die("%s: shader_dumps must be off or on" % at)
+    return v
+
+
 def read_language(path):
     """The profile's 'language = ...' value, or None."""
     lines = read_key_lines(path, "language")
@@ -2140,6 +2152,11 @@ def ini_text(profile, exefs=None):
         info += "".join("gpu_skip = %s\n" % " ".join(skeys[i:i + 16])
                         for i in range(0, len(skeys), 16))
         print("game.ini: gpu_skip with %d shader(s)" % len(skeys))
+    sdump = read_shader_dumps(profile)
+    if sdump:
+        info += "# A diagnostic: shaders the pack lacks go to logs/shader-dumps (docs/profile.md).\n"
+        info += "shader_dumps = %s\n" % sdump
+        print("game.ini: shader_dumps = %s" % sdump)
     marks = read_marks(profile)
     if marks:
         info += "# A diagnostic: a GPU timestamp before each draw and dispatch (docs/profile.md).\n"
