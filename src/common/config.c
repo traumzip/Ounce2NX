@@ -1147,6 +1147,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             if (on < 0 && !gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "memory_used_trim_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 64) {
+                gi->memory_used_trim_mib = (uint32_t)u;
+            } else if (!gi->memory_used_trim_bad_line) {
+                gi->memory_used_trim_bad_line = lineno;
+            }
         } else if (strcmp(key, "reclaim_urgent_below_mib") == 0) {
             if (parse_u64(val, &u) && u <= 1024) {
                 gi->reclaim_urgent_below_mib = (uint32_t)u;

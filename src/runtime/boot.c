@@ -1813,6 +1813,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: spin_sleep must be on or off", O2N_GAME_INFO_NAME,
              gi->spin_sleep_bad_line);
     }
+    if (gi->memory_used_trim_bad_line) {
+        FAIL("%s line %u: memory_used_trim_mib must be MiB, 0 to 64", O2N_GAME_INFO_NAME,
+             gi->memory_used_trim_bad_line);
+    }
     if (gi->stall_dump_bad_line) {
         FAIL("%s line %u: stall_dump must be '<module>+0x<offset> x<19..28><steps>:0x<size>' "
              "(include/o2n/peek.h), at most %u lines",
@@ -2909,6 +2913,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         uint32_t shift = 10;
         while ((1u << (shift - 10)) < gi->lazy_chunk_kib) {
             shift++;
+        }
+        /* Read when lazy memory starts (gate.c o2n_gate_lazy_setup). */
+        g_o2n_gate.used_trim = (uint64_t)gi->memory_used_trim_mib << 20;
+        if (gi->memory_used_trim_mib) {
+            O2N_INFO("%s: memory_used_trim_mib %u: the used and total memory the game is told "
+                     "of are that much lower",
+                     O2N_GAME_INFO_NAME, gi->memory_used_trim_mib);
         }
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift, gi->lazy_alias)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");

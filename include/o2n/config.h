@@ -991,6 +991,15 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* memory_used_trim_mib = <MiB>, 0..64 (0, the default): with lazy memory
+       the used and total memory the game is told of (GetInfo 6, 7, 21, 22)
+       are that much lower, so the free memory it sees stays the same. For a
+       game that checks its used memory against a limit at boot and stops
+       past it, when the runtime's own memory, which counts as the game's,
+       takes it over. An invalid line sets memory_used_trim_bad_line; the
+       boot refuses. */
+    uint32_t memory_used_trim_mib;
+    uint32_t memory_used_trim_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
