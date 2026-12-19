@@ -18550,6 +18550,7 @@ typedef struct {
     bool cs;                /* repeated clears were left out (gpu_clear_skip) */
     bool tb;                /* barriers at render target changes were on (gpu_target_barrier) */
     bool valid;             /* presented, with the totals above */
+    uint32_t faces;         /* environment map faces drawn in it (cf_bind) */
 } FpFrame;
 
 static struct {
@@ -18623,6 +18624,83 @@ static struct {
 static FpFrame *fp_cur(void)
 {
     return &g_fp.f[g_fp.frame % FP_RING];
+}
+
+/* --- the environment map's faces (cube_faces, gpu_probe_every, o2n/cubefaces.h) ---
+   The game's thread decides which frames draw one. Here the frames that did
+   are told by their targets (one square colour target of six layers, a cube
+   map, with a depth target: the copies into the filtered map have none), so
+   what a face costs is measured against the frame next to it, in every run,
+   and what gpu_probe_every saved follows from it. Service thread. */
+static bool g_cf_alternate, g_cf_on = true;
+static O2nCubeCost g_cf_cost;
+static uint64_t g_cf_faces, g_cf_frames; /* drawn since the last summary; frames with any */
+
+void o2n_nvn_set_cube_alternate(bool on)
+{
+    g_cf_alternate = on;
+}
+
+/* A render-target bind of the queue that presents. A face bound again in the
+   same frame is the same one (a pass in several parts). */
+static void cf_bind(const RecRenderTargets *r, const NvnTexHost *c, uint32_t n, bool has_depth)
+{
+    static uint64_t seen, frame;
+    if (n != 1 || !has_depth || !c || c->layers != O2N_CUBE_FACES || c->width != c->height) {
+        return;
+    }
+    const NvnView *v = &r->color[0].view;
+    uint64_t key = (uint64_t)r->color[0].tex << 16 |
+                   (v->set & NVN_VIEW_LAYERS ? v->min_layer : 0u);
+    if (key == seen && frame == g_fp.frame) {
+        return;
+    }
+    seen = key;
+    frame = g_fp.frame;
+    fp_cur()->faces++;
+}
+
+/* With each frame pacing summary of n frames, when game.ini has a
+   cube_faces line. */
+static void cf_window_log(uint64_t n)
+{
+    static O2nCubeCounts last;
+    static int32_t cost; /* hundredths of a ms a face, as last measured */
+    O2nCubeCounts now;
+    if (!n || !o2n_probe_cube_counts(&now)) {
+        return;
+    }
+    O2nCubeCounts d = {now.updates - last.updates, now.pending - last.pending,
+                       now.skipped - last.skipped, now.faces - last.faces,
+                       now.bursts - last.bursts,   now.whole - last.whole,
+                       now.fresh - last.fresh};
+    last = now;
+    uint32_t pairs;
+    int32_t c = o2n_cube_cost_take(&g_cf_cost, &pairs);
+    if (pairs >= 8) {
+        cost = c > 0 ? c : 0;
+    }
+    uint32_t own = o2n_cube_own_rate(&d, n);
+    uint64_t rate = g_cf_faces * 1000u / n;
+    uint64_t left = own > rate ? own - rate : 0;
+    uint64_t saved = left * (uint32_t)cost / 1000u, spent = rate * (uint32_t)cost / 1000u;
+    O2N_INFO("frame pacing: environment map: %lu faces drawn in %lu of %lu frames; a face takes "
+             "%d.%02d ms of GPU time (%u neighbouring frames compared%s), so %lu.%02lu ms a "
+             "frame",
+             (unsigned long)g_cf_faces, (unsigned long)g_cf_frames, (unsigned long)n, cost / 100,
+             cost % 100, pairs, pairs < 8 ? ", too few: the figure of an earlier summary" : "",
+             (unsigned long)(spent / 100), (unsigned long)(spent % 100));
+    O2N_INFO_LONG("frame pacing:   asked in %lu frames, %lu with a face to draw: %lu drew none, "
+                  "%lu faces let through one by one, %lu times whole maps at once, %lu maps "
+                  "done, %lu new places; the game alone would draw %u.%03u faces a frame, so "
+                  "about %lu.%02lu ms a frame saved "
+                  "(gpu_probe_every%s, now %s)",
+                  (unsigned long)d.updates, (unsigned long)d.pending, (unsigned long)d.skipped,
+                  (unsigned long)d.faces, (unsigned long)d.bursts, (unsigned long)d.whole,
+                  (unsigned long)d.fresh, own / 1000, own % 1000, (unsigned long)(saved / 100),
+                  (unsigned long)(saved % 100), g_cf_alternate ? " alternate" : "",
+                  g_cf_on ? "on" : "off");
+    g_cf_faces = g_cf_frames = 0;
 }
 
 /* Frame `frame` gets only the submit timestamps: every frame without the
@@ -18742,6 +18820,7 @@ static void fp_bind(NvnQueueHost *q, const RecRenderTargets *r, uint32_t n, bool
     }
     const NvnTexHost *c = n ? nvn_tex_host(r->color[0].tex) : NULL;
     const NvnTexHost *d = has_depth ? nvn_tex_host(r->depth.tex) : NULL;
+    cf_bind(r, c, n, has_depth);
     O2nPassShape sh = {g_rt_w, g_rt_h, c ? c->format : 0, d ? d->format : 0, n, 0, 0};
     /* The how-manieth bind of this shape in the frame: passes into targets
        of one shape get entries of their own. */
@@ -19766,6 +19845,7 @@ static void fp_pass_log(uint64_t n)
              g_clear_skip_mode == O2N_CLEAR_SKIP_OFF         ? "off"
              : g_clear_skip_mode == O2N_CLEAR_SKIP_ALTERNATE ? "alternate"
                                                              : "on");
+    cf_window_log(n);
     {
         char dis[256];
         size_t dl = 0;
@@ -20974,6 +21054,10 @@ static void fp_window_log(void)
             bc_clear(i);
         }
     }
+    if (g_cf_alternate && ALT_FLIP()) {
+        g_cf_on = !g_cf_on;
+        o2n_probe_cube_on(g_cf_on);
+    }
     if (g_target_barrier_mode == O2N_TARGET_BARRIER_ALTERNATE && ALT_FLIP()) {
         g_target_barrier = !g_target_barrier;
     }
@@ -21206,6 +21290,9 @@ static void fp_read(uint64_t r)
     g_fp.w.gf_frames += b->gf;
     g_fp.w.cs_frames += b->cs;
     g_fp.w.tb_frames += b->tb;
+    g_cf_faces += b->faces;
+    g_cf_frames += b->faces != 0;
+    o2n_cube_cost_note(&g_cf_cost, r, b->faces, late || !timed ? 0 : fp_gpu_us(busy));
     static const uint32_t edges[6] = {20, 34, 50, 67, 100, 200};
     uint32_t k = 0;
     while (k < 6 && ms >= edges[k]) {
@@ -21569,6 +21656,7 @@ static void fp_present(uint32_t qslot)
        thread. */
     const uint32_t old = n->marks < g_fp.cap ? n->marks : g_fp.cap;
     n->marks = 0;
+    n->faces = 0;
     for (uint32_t i = 0; old && i < FP_REPORTS; i++) {
         memset((void *)(g_fp.cpu + (i * FP_RING + g_fp.frame % FP_RING) * g_fp.cap), 0,
                old * sizeof(FpMark));

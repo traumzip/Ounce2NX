@@ -25,8 +25,9 @@
 #define O2N_GAME_LOG_MAX 4
 #define O2N_PROBE_MAX 8
 /* Probe veneers: the probes, the present gate (present_gate), the scene
-   GPU time (scene_gpu_time) and the frame steps (frame_steps). */
-#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 3)
+   GPU time (scene_gpu_time), the environment map's faces (cube_faces) and
+   the frame steps (frame_steps). */
+#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 4)
 /* Option sets (game.ini "option" lines): how many, and the longest name and
    label (bytes with the terminator). */
 #define O2N_OPTION_MAX 48
@@ -908,6 +909,26 @@ typedef struct {
     uint32_t scene_gpu_time_bad_line;
     uint16_t scene_gpu_over, scene_gpu_under, scene_gpu_hold; /* per mille; 0: no hold */
     uint8_t scene_gpu_over_n, scene_gpu_under_n;
+    /* cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]:
+       an instruction that runs once a frame for each environment map the
+       game is making, after it read how many more faces to draw now into
+       w<a> (w0..w15) and the faces drawn so far into w<b>; w<c> is the map's
+       place in the list, rising from 0, and x<d> the list's address (these
+       three 0..28; o2n/cubefaces.h). The runtime counts the faces asked for
+       and drawn and what a face costs, for the frame pacing summaries. No
+       line: no hook.
+       gpu_probe_every = <n> [alternate]: 1 to O2N_CUBE_EVERY_MAX (1, the
+       default: every frame, as the game does it). Above 1 the game draws
+       such a face only in every n-th frame; alternate turns that off and on
+       with the frame pacing summaries. It needs the cube_faces line. An
+       invalid or second cube_faces line, an invalid gpu_probe_every, or one
+       above 1 without the hook, sets cube_faces_bad_line; the boot refuses. */
+    O2nPatch cube_faces;
+    uint8_t cube_faces_reg[4]; /* more, done, place, list */
+    bool has_cube_faces;
+    uint32_t cube_every; /* 0 (no line) and 1: as the game does it */
+    bool cube_alternate;
+    uint32_t cube_faces_bad_line;
     O2nPeekCond probe_if[O2N_PROBE_MAX];
     uint32_t probe_if_count;
     uint32_t probe_if_bad_line;
