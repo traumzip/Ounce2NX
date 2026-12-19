@@ -8,7 +8,7 @@ export DEVKITARM
 export DEVKITA64
 export PATH := $(DEVKITPRO)/tools/bin:$(DEVKITPRO)/devkitA64/bin:$(PATH)
 
-.PHONY: all app game gui shader-tools check-cave check-public clean
+.PHONY: all app game gui shader-tools check-cave check-public check-host clean
 
 all: app
 
@@ -44,6 +44,14 @@ check-cave:
 # No private data, local paths or game files in the tree.
 check-public:
 	./scripts/check-public-tree.sh
+
+# Portable runtime tests on the host (no Switch, no game files).
+CC ?= cc
+HOST_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
+check-host:
+	@mkdir -p build
+	$(CC) $(HOST_CFLAGS) -Iinclude tools/host/o2n_commit_test.c src/common/commit.c -o build/o2n_commit_test
+	./build/o2n_commit_test
 
 clean:
 	$(MAKE) -C app FRONT=game clean
