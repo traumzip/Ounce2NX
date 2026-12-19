@@ -244,6 +244,32 @@ static void *arena_alloc(size_t align, size_t size)
     return p;
 }
 
+/* A block of the program or texture table (1024 entries, never freed):
+   from the GPU arena, zeroed, else from the runtime heap. The runtime heap
+   is fixed (O2N_LAUNCHER_HEAP) and fills up in long play; a table block
+   that cannot be made there fails nvnProgramSetShaders or nvnTextureInit,
+   and a game that uses the program or texture anyway crashes. The arena
+   grows on demand (lazy memory only; without it this is the heap's calloc
+   as before). what: "program" or "texture", for the log. */
+static void *table_block(size_t size, const char *what)
+{
+    void *p = arena_alloc(64, size);
+    if (p) {
+        memset(p, 0, size); /* arena memory may have been used before */
+    } else {
+        p = calloc(1, size);
+    }
+    if (!p) {
+        struct mallinfo mi = mallinfo();
+        O2N_ERR("NVN: a %s table block (%lu KiB) could not be made: the GPU arena and the runtime "
+                "heap are full (heap: %lu KiB from the system, %lu KiB in use, %lu KiB free "
+                "inside it)",
+                what, (unsigned long)(size >> 10), (unsigned long)(mi.arena >> 10),
+                (unsigned long)(mi.uordblks >> 10), (unsigned long)(mi.fordblks >> 10));
+    }
+    return p;
+}
+
 /* Gives the arena's free end back to the system, in GPU_ARENA_STEP steps
    (after a big-scratch queue is released). */
 static void arena_trim(void)
@@ -5882,7 +5908,7 @@ static uint32_t tex_init(NvnCall *c)
         NvnTexHost *blk = g_nvn.tex[b];
         if (!blk) {
             o2n_spin_unlock(&g_nvn.lock);
-            blk = calloc(NVN_TEX_BLOCK, sizeof(NvnTexHost));
+            blk = table_block((size_t)NVN_TEX_BLOCK * sizeof(NvnTexHost), "texture");
             o2n_spin_lock(&g_nvn.lock);
             if (!blk) {
                 break;
@@ -23401,7 +23427,7 @@ static uint32_t service_call(NvnCall *c)
     case NC_PROG_BLOCK: {
         uint32_t b = (uint32_t)c->a[0];
         if (b < NVN_PROG_BLOCKS && !g_nvn.prog[b]) {
-            NvnProgHost *blk = calloc(NVN_PROG_BLOCK, sizeof(NvnProgHost));
+            NvnProgHost *blk = table_block((size_t)NVN_PROG_BLOCK * sizeof(NvnProgHost), "program");
             if (blk) {
                 __atomic_store_n(&g_nvn.prog[b], blk, __ATOMIC_RELEASE);
             } else {
