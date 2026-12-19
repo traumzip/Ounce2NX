@@ -398,6 +398,7 @@ enum {
     H_NV_INIT_CHECK,
     H_VI_BUFFER_MAX,
     H_VI_SWAP_EXT,
+    H_VI_HDR_PAPER_WHITE,
     H_VI_VSYNC_EVENT,
     H_VI_CREATE_LAYER_SIZE,
     H_VI_CREATE_LAYER_SETTINGS,
@@ -860,32 +861,53 @@ static uint32_t hk_vi_swap_ext(void *layer, int32_t a, int32_t b)
 /* nn::vi::ClearLayerExtendedSwapInterval(Layer *): back to the layer's
    normal present rate. The SDK's version jumps through a pointer that is
    0 on the Switch 1; the runtime paces presents itself (fps_limit), so it
-   only logs. */
-static void hk_vi_swap_ext_clear(void *layer)
+   only logs. It answers 0 (success), so a game that reads a result finds
+   one and not whatever x0 held. */
+static uint32_t hk_vi_swap_ext_clear(void *layer)
 {
     if (first_call(H_VI_SWAP_EXT_CLEAR)) {
         O2N_INFO("nn::vi::ClearLayerExtendedSwapInterval(%s): the runtime paces presents "
                  "(fps_limit); logged only",
                  layer == (void *)&g_layer ? "the game's layer" : "another layer");
     }
+    return 0;
 }
 
 /* nn::vi::QueryDisplayHdrStatus(bool *, HdrOutputFormat *, uint16_t *, const
-   Display *) and QueryDisplayVrrSupported(bool *, const Display *). The SDK
-   answers only for its own display (0x272 for the runtime's). The Switch 1
-   puts out neither HDR nor VRR: both answer no. The format and the third
-   value are left as the game set them (no HDR output to describe). */
-static uint32_t hk_vi_hdr_status(bool *on, void *format, uint16_t *value, const void *display)
+   Display *), QueryDisplayHdrPaperWhite(uint16_t *, const Display *) and
+   QueryDisplayVrrSupported(bool *, const Display *). The SDK answers only
+   for its own display (0x272 for the runtime's). The Switch 1 puts out
+   neither HDR nor VRR, so they answer what a Switch 1 has: SDR output
+   (format 0, luminance 0, paper white at the SDR reference white) and no
+   VRR. Every output is written, so a game never reads a value it did not
+   set up; a NULL output is left out, not an error. */
+static uint32_t hk_vi_hdr_status(bool *on, int32_t *format, uint16_t *luminance,
+                                 const void *display)
 {
-    (void)format;
-    (void)value;
     (void)display;
-    if (!on) {
-        return RC_BAD_INPUT;
+    if (on) {
+        *on = false;
     }
-    *on = false;
+    if (format) {
+        *format = 0;
+    }
+    if (luminance) {
+        *luminance = 0;
+    }
     if (first_call(H_VI_HDR_STATUS)) {
         O2N_INFO("nn::vi::QueryDisplayHdrStatus: no HDR output on the Switch 1");
+    }
+    return 0;
+}
+
+static uint32_t hk_vi_hdr_paper_white(uint16_t *nits, const void *display)
+{
+    (void)display;
+    if (nits) {
+        *nits = 203; /* the SDR reference white (ITU-R BT.2408) */
+    }
+    if (first_call(H_VI_HDR_PAPER_WHITE)) {
+        O2N_INFO("nn::vi::QueryDisplayHdrPaperWhite: answered 203 nits (no HDR)");
     }
     return 0;
 }
@@ -893,10 +915,9 @@ static uint32_t hk_vi_hdr_status(bool *on, void *format, uint16_t *value, const 
 static uint32_t hk_vi_vrr_supported(bool *out, const void *display)
 {
     (void)display;
-    if (!out) {
-        return RC_BAD_INPUT;
+    if (out) {
+        *out = false;
     }
-    *out = false;
     if (first_call(H_VI_VRR_SUPPORTED)) {
         O2N_INFO("nn::vi::QueryDisplayVrrSupported: no VRR on the Switch 1");
     }
@@ -1033,6 +1054,8 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
                          FN(hk_vi_buffer_max)},
     [H_VI_SWAP_EXT] = {"_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii",
                        FN(hk_vi_swap_ext)},
+    [H_VI_HDR_PAPER_WHITE] = {"_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE",
+                              FN(hk_vi_hdr_paper_white)},
     [H_VI_VSYNC_EVENT] = {"_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7"
                           "DisplayE",
                           FN(hk_vi_vsync_event)},
