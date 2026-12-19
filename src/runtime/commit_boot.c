@@ -140,6 +140,11 @@ static const char *check_regs(const uint8_t *d, uint64_t addr, char *buf, size_t
     if (nzcv != 0x60000000u) {
         bad_reg(buf, bufsz, &count, "NZCV = 0x%lx", (unsigned long)nzcv);
     }
+    uint64_t fpsr = o2n_rd64(d + 0x108), fpcr = o2n_rd64(d + 0x110);
+    if (fpsr != 0x0800009fu || fpcr != 0x00c00000u) {
+        bad_reg(buf, bufsz, &count, "FPSR = 0x%lx, FPCR = 0x%lx", (unsigned long)fpsr,
+                (unsigned long)fpcr);
+    }
     for (unsigned n = 0; n < 32; n++) {
         uint64_t lo = o2n_rd64(d + 0x200 + 16 * n), hi = o2n_rd64(d + 0x208 + 16 * n);
         if (lo != 0x5100u + n || hi != 0x5100u + n) {
@@ -151,7 +156,9 @@ static const char *check_regs(const uint8_t *d, uint64_t addr, char *buf, size_t
         return NULL;
     }
     size_t len = strlen(buf);
-    snprintf(buf + len, bufsz - len, " (%u wrong; expected x_n = 0xa500+n, q_n = 0x5100+n)",
+    snprintf(buf + len, bufsz - len,
+             " (%u wrong; expected x_n = 0xa500+n, q_n = 0x5100+n, FPSR = 0x800009f, FPCR = "
+             "0xc00000)",
              count);
     return buf;
 }

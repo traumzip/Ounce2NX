@@ -963,16 +963,22 @@ o2n_commit_svc_unmap:
 
 /*
  * void o2n_commit_test_regs(uint64_t addr): the boot self-test of resuming.
- * Loads known values into x1..x30 (not x18), v0..v31 and NZCV, stores to
- * addr (unmapped: the entry above must map it and resume), then dumps them
- * at addr: x0 at +0, x_n at +8n, NZCV at +0x100, q_n at +0x200 + 16n.
+ * Loads known values into x1..x30 (not x18), v0..v31, NZCV, FPSR and FPCR,
+ * reads the word at addr into x18 (unmapped: the entry above must map it
+ * and resume the load), then dumps them at addr: x0 at +0, x_n at +8n,
+ * NZCV at +0x100, FPSR at +0x108, FPCR at +0x110, q_n at +0x200 + 16n. The
+ * caller's FPSR and FPCR are put back before it returns.
+ * A load, not a store: games touch fresh memory with loads as well, and a
+ * resumed load must still write its register. FPSR and FPCR: the entry
+ * saves and restores them around its C calls, and a game's rounding mode
+ * and sticky flags must come back as they were.
  */
     .section .text.o2n_commit_test_regs, "ax", %progbits
     .global o2n_commit_test_regs
     .type   o2n_commit_test_regs, %function
     .balign 4
 o2n_commit_test_regs:
-    stp     x29, x30, [sp, #-0xa0]!
+    stp     x29, x30, [sp, #-0xb0]!
     stp     x19, x20, [sp, #0x10]
     stp     x21, x22, [sp, #0x20]
     stp     x23, x24, [sp, #0x30]
@@ -982,18 +988,26 @@ o2n_commit_test_regs:
     stp     d10, d11, [sp, #0x70]
     stp     d12, d13, [sp, #0x80]
     stp     d14, d15, [sp, #0x90]
+    mrs     x2, fpsr
+    mrs     x3, fpcr
+    stp     x2, x3, [sp, #0xa0]
 
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     mov     x1, #(0x5100 + \n)
     dup     v\n\().2d, x1
     .endr
+    mov     x1, #0x9f               /* every exception flag, and QC */
+    movk    x1, #0x0800, lsl #16
+    msr     fpsr, x1
+    mov     x1, #0x00c00000         /* round towards zero */
+    msr     fpcr, x1
     mov     x1, #0x60000000         /* Z and C set */
     msr     nzcv, x1
     .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30
     mov     x\n, #(0xa500 + \n)
     .endr
 
-    str     xzr, [x0]               /* first touch */
+    ldr     x18, [x0]               /* first touch */
 
     str     x0, [x0]
     stp     x1, x2, [x0, #0x08]
@@ -1014,6 +1028,12 @@ o2n_commit_test_regs:
     str     x30, [x0, #0xf0]
     mrs     x1, nzcv
     str     x1, [x0, #0x100]
+    mrs     x1, fpsr
+    mrs     x2, fpcr
+    stp     x1, x2, [x0, #0x108]
+    ldp     x1, x2, [sp, #0xa0]
+    msr     fpsr, x1
+    msr     fpcr, x2
     add     x1, x0, #0x200
     stp     q0, q1, [x1, #0x000]
     stp     q2, q3, [x1, #0x020]
@@ -1041,7 +1061,7 @@ o2n_commit_test_regs:
     ldp     x23, x24, [sp, #0x30]
     ldp     x25, x26, [sp, #0x40]
     ldp     x27, x28, [sp, #0x50]
-    ldp     x29, x30, [sp], #0xa0
+    ldp     x29, x30, [sp], #0xb0
     ret
     .size   o2n_commit_test_regs, . - o2n_commit_test_regs
 
