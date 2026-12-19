@@ -148,6 +148,26 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Buffers whose window finds no room
+
+The runtime gives a pool's buffers GPU memory in 2 MiB windows of lazy
+memory, and keeps `gpu_map_headroom_mib` (128 MiB by default) free for the
+game's own heap. When a window would cut into that, it is refused, and
+every buffer in it reads a stand-in block for its life: a few small
+buffers can then draw large black or wrong areas. This line gives such a
+buffer a GPU block of its own, over only the 256 KiB pieces it lies in,
+while that many MiB stay free:
+
+```
+gpu_map_buffer_headroom_mib = 64
+```
+
+The block is tried after the window's own reclaim pass, at most 256 are
+made, and a status line counts the blocks made and refused. The value is 0
+to 1024 (MiB); 0, or no line, keeps the stand-in, as before. Use it when the
+log shows a pool's window refused with some memory still free, and the
+game draws black or garbage areas from then on.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher
