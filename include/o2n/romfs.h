@@ -122,6 +122,12 @@ bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t
 #define O2N_ROMFS_PACK_DIR 1u
 #define O2N_ROMFS_PACK_MAX_ENTRIES (1u << 20)
 
+/* A RomFS image: the folder <romfs folder>.o2n-image holds the whole RomFS,
+   its tables built on the PC (tools/host/o2n_romfs_image.c), in parts 0, 1,
+   ...; served as it is, before a pack and the folder (romfs_boot.c). The
+   romfs folder itself need not be there. */
+#define O2N_ROMFS_IMAGE_SUFFIX ".o2n-image"
+
 typedef struct {
     uint32_t count, parts;
     uint64_t data_size;

@@ -226,6 +226,9 @@ PART_MAX = 64
 ROMFS_PACK_SUFFIX = ".o2n-pack"
 ROMFS_PACK_DIR = "romfs" + ROMFS_PACK_SUFFIX
 ROMFS_PACK_INDEX = "index"
+# The RomFS image (tools/host/o2n_romfs_image.c), copied by hand; rm-game
+# deletes it with the romfs.
+ROMFS_IMAGE_DIR = "romfs.o2n-image"
 ROMFS_FOLDER_MAX = 32768
 ROMFS_PACK_ABOVE = 4096
 
@@ -2562,7 +2565,7 @@ def rm_targets(card, folder, title, parts):
             for v in folders:
                 # A version's own game.ini (a profile of several) goes with
                 # its code.
-                add(part, v, ["romfs", ROMFS_PACK_DIR] if part == "romfs" else
+                add(part, v, ["romfs", ROMFS_PACK_DIR, ROMFS_IMAGE_DIR] if part == "romfs" else
                     ["exefs", "game.ini"], card.list(v))
             if part == "code":
                 add(part, game, ["modules"], top)

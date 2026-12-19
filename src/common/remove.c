@@ -330,6 +330,7 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
         for (int v = 0; v < nv; v++) {
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs");
             add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs" O2N_ROMFS_PACK_SUFFIX);
+            add(&b, O2N_RM_ROMFS, "%s/%s", versions[v], "romfs" O2N_ROMFS_IMAGE_SUFFIX);
         }
     }
     if (parts & O2N_RM_BIT(O2N_RM_DLC)) {

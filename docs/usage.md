@@ -226,6 +226,40 @@ The other direction, also by hand:
   `<dump>/updates/<version>/modules/`.
 - Logs: `/switch/ounce2nx/games/<folder>/logs/` (each game's own).
 
+## A RomFS image
+
+For a game of a hundred thousand files or more, the RomFS can go to the card
+as one image instead of the folder or the pack (`romfs.o2n-pack`, which
+`push-romfs` makes on its own past 32768 files). The runtime serves the
+image as it is: it lists no folder, reads no index and builds no tables at
+boot, and keeps no memory per file. For Zelda: Ocarina of Time (186,583
+files) that is about 30 MiB the pack's tables and per-file entries would
+keep for the whole run, and a start in about 10 ms. The image costs the
+same disk and copy time as the pack (a full copy of the data). Unlike the
+folder and the pack, `romfs_hide` does not apply to it and the per-file read
+log stays empty; `movies.pack` still applies.
+
+```bash
+make romfs-tools                                         # build/host/o2n_romfs_image
+build/host/o2n_romfs_image <dump>/updates/<version>/romfs <work>/romfs.o2n-image
+```
+
+The tool takes any romfs folder and follows links, so a tree of links (the
+dump's files with some replaced) works too. It writes parts `0`, `1`, ...
+of 4294901760 bytes each, the last one shorter. `sdftp.py` does not copy
+it; put the card in a card reader:
+
+| On the PC | On the SD card |
+|---|---|
+| `<work>/romfs.o2n-image/0`, `1`, ... | `/switch/ounce2nx/games/<folder>/updates/<version>/romfs.o2n-image/` |
+
+No `romfs` folder is needed beside it; if there is one (or a
+`romfs.o2n-pack`), the image goes before them. The log names it
+(`romfs image: <folder>, N parts, ...`). To go back, delete
+`romfs.o2n-image`; removing the game's data (the settings app's Remove,
+`sdftp.py rm-game`) deletes it too. The image holds your game's data: do
+not share it.
+
 ## Settings app
 
 Start **Ounce2NX** from the homebrew menu. It lists the games; each has

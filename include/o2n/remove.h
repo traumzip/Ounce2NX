@@ -21,7 +21,8 @@
 #include "o2n/config.h"
 
 enum {
-    O2N_RM_ROMFS,    /* Game data: every version's romfs/, parked ones too */
+    O2N_RM_ROMFS,    /* Game data: every version's romfs/ (and romfs.o2n-pack,
+                        romfs.o2n-image), parked ones too */
     O2N_RM_OTHER,    /* Other versions: every parked version folder (base.off*,
                         updates/<n>.off*), whole, or only those of the versions
                         chosen (O2nRemoveItems); the one the runtime boots stays */
