@@ -354,7 +354,18 @@ enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE =
 enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER_ALTERNATE = 2 };
 enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
 enum { O2N_FRAME_AHEAD_OFF = 0, O2N_FRAME_AHEAD_ON = 1, O2N_FRAME_AHEAD_ALTERNATE = 2 };
-enum { O2N_RENDER_COND_ON = 0, O2N_RENDER_COND_OFF = 1, O2N_RENDER_COND_ALTERNATE = 2 };
+enum {
+    O2N_RENDER_COND_ON = 0,
+    O2N_RENDER_COND_OFF = 1,
+    O2N_RENDER_COND_ALTERNATE = 2,
+    O2N_RENDER_COND_DRAWS = 3
+};
+enum {
+    O2N_COND_WAIT_OFF = 0,
+    O2N_COND_WAIT_ON = 1,
+    O2N_COND_WAIT_NEEDED = 2,
+    O2N_COND_WAIT_STORES = 3
+};
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
 enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
@@ -640,16 +651,49 @@ typedef struct {
        frame_ahead_bad_line; the boot refuses. */
     uint32_t frame_ahead;
     uint32_t frame_ahead_bad_line;
-    /* gpu_render_condition = on | off | alternate: whether the game's
-       conditional rendering (nvnCommandBufferSetRenderEnableConditional:
-       its occlusion tests) reaches the GPU (O2N_RENDER_COND_*). On by
-       default. Off draws everything, as when the call was not supported:
+    /* gpu_render_condition = on | off | alternate | draws: whether the
+       game's conditional rendering
+       (nvnCommandBufferSetRenderEnableConditional: its occlusion tests)
+       reaches the GPU (O2N_RENDER_COND_*). On by default: the condition is
+       held on the GPU from the game's call to the next one or to
+       SetRenderEnable, so it also covers the runtime's own work in
+       between. Off draws everything, as when the call was not supported:
        to tell whether a picture fault comes from the condition.
        alternate switches with every frame pacing summary, like
-       gpu_barrier_l2. An invalid line sets render_cond_bad_line; the boot
-       refuses. */
+       gpu_barrier_l2. draws is on, but the condition is set on the GPU
+       only around each of the game's draws and clears, and the runtime's
+       own work in between (its memory writes and clears) always runs. An
+       invalid line sets render_cond_bad_line; the boot refuses. */
     uint32_t render_cond;
     uint32_t render_cond_bad_line;
+    /* gpu_cond_wait = off | on | needed | stores (O2N_COND_WAIT_*): whether
+       the first of the game's draws or clears under a condition it set with
+       SetRenderEnableConditional waits for all the work before it (a full
+       barrier), so the two counters the condition compares have landed.
+       The GPU's front end reads the counters when the condition gets there,
+       but the reports that write them are written only when the work before
+       them finishes. off, the default, never waits. on always does (in the
+       fork, Zelda: Ocarina of Time's temple: about 225 waits a frame, frames
+       from about 50 to 71 ms). needed waits only when the counters may have
+       been written since the queue's last full wait: a report to them, the
+       game's compute work, a wait on a sync or an event, or more reports
+       than the runtime tracks. stores is needed plus the game's draws whose
+       shaders store to memory (buffers, images, atomics: the hardware
+       header's does-global-store bit), for counters a shader writes. Any
+       value but off sets the condition around each draw, as
+       gpu_render_condition draws does. An invalid line sets
+       cond_wait_bad_line; the boot refuses. */
+    uint32_t cond_wait;
+    uint32_t cond_wait_bad_line;
+    /* gpu_clear_known = off | on (off): a clear under a condition "differs"
+       on a flag that the same submit of queue 1 already reported 0 (a
+       pipeline-top timestamp report), with 0 also in the value 16 bytes
+       after it, is known not to run. on leaves it out with its condition
+       and, with gpu_cond_wait, the wait before it (nvn_dk.c ck_known). A
+       flag written by a shader or another queue is not noticed. An invalid
+       line sets clear_known_bad_line; the boot refuses. */
+    uint32_t clear_known;
+    uint32_t clear_known_bad_line;
     /* gpu_tiled_cache = off | on | alternate: whether the game's
        nvnCommandBufferSetTiledCacheAction calls reach the GPU's tiled cache
        (binning) (O2N_TILED_CACHE_*). off drops them, as deko3d never turns

@@ -750,6 +750,10 @@ typedef struct {
        distances (byte 0x48). For the geometry shader fold (nvn_dk.c
        fold_*). */
     uint8_t sv_in, sv_out, clip_out;
+    /* A graphics shader whose hardware header says it stores to memory
+       (CommonWord0 bit 16, does-global-store: uam sets it for buffer and
+       image stores and atomics; nvn_dk.c sh_attrs). gpu_cond_wait stores. */
+    uint8_t stores;
     /* A pass-through geometry shader's fold recipe (o2n/gsfold.h, the
        pack's shaders.gsfold), NULL none. */
     const O2nGsFold *fold;
@@ -891,8 +895,14 @@ typedef struct {
     uint8_t depth_clamp;
     /* SetRenderEnableConditional: the 3D engine's condition mode (3 or 4;
        0 none) and its counters' address, set again at each list's start
-       and taken off at its end (nvn_dk.c replay_list). */
+       and taken off at its end (nvn_dk.c replay_list). With cond_draws
+       (gpu_render_condition draws) it is not held on the GPU: it is set
+       around each of the game's draws and clears only (nvn_dk.c rc_begin). */
     uint8_t cond_mode;
+    uint8_t cond_draws;
+    /* gpu_cond_wait: the condition was set and none of the game's draws or
+       clears has run under it yet (nvn_dk.c rc_begin waits once). */
+    uint8_t cond_wait;
     uint64_t cond_addr;
     /* NVN2 SetProvokingVertexMode: 0 as the polygon state says, 1 the first
        vertex, 2 the last (nvn_dk.c rast_bind). */
