@@ -1147,6 +1147,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             if (on < 0 && !gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "reclaim_section_wait") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->section_wait = (uint32_t)i2;
+            } else if (!gi->section_wait_bad_line) {
+                gi->section_wait_bad_line = lineno;
+            }
         } else if (strcmp(key, "reclaim_urgent_below_mib") == 0) {
             if (parse_u64(val, &u) && u <= 1024) {
                 gi->reclaim_urgent_below_mib = (uint32_t)u;

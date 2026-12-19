@@ -44,6 +44,10 @@
 #define RECLAIM_PAUSE_NS (8ull * 1000000ull)
 #define RECLAIM_GAP_NS (2ull * 1000000ull)
 #define RECLAIM_BG_PAUSE_NS (4ull * 1000000ull)
+/* reclaim_section_wait: a pause waits this long for a thread to leave a
+   preemption-free section of the SDK (microseconds long), then gives up
+   (pause_thread). */
+#define PAUSE_SECTION_NS (500ull * 1000ull)
 #define RECLAIM_BG_GAP_NS (25ull * 1000000ull)
 /* A pass no game thread waits for keeps the background form at any free
    memory, at the pace o2n/rpace.h sets (probation, no squeezes of chunks
@@ -136,6 +140,10 @@ static struct {
     /* Of those given back, runs the game had made a pool over again (only
        for a map that failed), and runs left because of that. */
     uint64_t kept_reused_runs, kept_reused_left;
+    /* reclaim_section_wait: pauses given up for a thread that stayed in a
+       section, and threads paused the plain way with their count left set
+       while they did not run (pause_thread). */
+    uint64_t sections, held_set;
 } g_stat;
 
 void o2n_pause_lock(void)
@@ -707,6 +715,60 @@ static uint64_t g_zc[ZRAM_BATCH], g_zcursor;
 static uint32_t g_zr[ZRAM_BATCH], g_nzc;
 static u64 g_zlap;
 
+/* reclaim_section_wait. Pauses a game thread (handle, and its place from
+   o2n_gate_threads_at), under the pause lock. The kernel pauses a thread that
+   is pinned in one of the SDK's preemption-free sections only once the
+   section ends, and makes the caller wait for that: for good, if the section
+   waits for the caller in turn (a thread that faulted in one waits for the
+   user exception, which a thread this pass paused may hold; a fault helper's
+   map may wait for this very pass, o2n/pinfault.h). So the section's end
+   is waited for here first, wait_ns at most. A thread found with the count
+   set at every try for two seconds, and never pinned, does not run: it waits
+   in the kernel with the count left set. It is paused the plain way then,
+   which does not wait for a thread that is not pinned; without that, one
+   such thread would refuse every pass for the rest of the run. 0;
+   PAUSE_SECTION if the section did not end, with nothing asked; or the
+   kernel's result. */
+#define PAUSE_SECTION 0xfffffffeu
+#define HELD_NS 2000000000ull
+#define HELD_TRIES 16u
+static struct {
+    u64 since;
+    uint32_t n;
+} g_held_sec[O2N_GATE_MAX_THREADS];
+
+static uint32_t pause_thread(uint32_t handle, uint8_t at, uint64_t wait_ns)
+{
+    const u64 t0 = armGetSystemTick();
+    uint32_t v;
+    while ((v = o2n_gate_in_section(at)) != 0) {
+        const u64 now = armGetSystemTick();
+        if (armTicksToNs(now - t0) < wait_ns) {
+            continue;
+        }
+        if (at >= O2N_GATE_MAX_THREADS) {
+            return PAUSE_SECTION;
+        }
+        if (v >> 16) { /* pinned: the kernel would make this thread wait for it */
+            g_held_sec[at].n = 0;
+            return PAUSE_SECTION;
+        }
+        if (!g_held_sec[at].n++) {
+            g_held_sec[at].since = now;
+        }
+        if (g_held_sec[at].n < HELD_TRIES ||
+            armTicksToNs(now - g_held_sec[at].since) < HELD_NS) {
+            return PAUSE_SECTION;
+        }
+        g_stat.held_set++;
+        return svcSetThreadActivity(handle, ThreadActivity_Paused);
+    }
+    if (at < O2N_GATE_MAX_THREADS) {
+        g_held_sec[at].n = 0;
+    }
+    return svcSetThreadActivity(handle, ThreadActivity_Paused);
+}
+
 /* One pause: the game's threads stopped, the runs from *next on reclaimed
    until the time is up or want is met (kept: the data finalized pools left
    instead, 1 without the reused runs and 2 with them, *more as kept_batch
@@ -716,8 +778,9 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
                   int *more)
 {
     uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint8_t at[O2N_GATE_MAX_THREADS];
     bool paused[O2N_GATE_MAX_THREADS];
-    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    uint32_t n = o2n_gate_threads_at(handles, at, O2N_GATE_MAX_THREADS);
     bool ok = true;
     u64 self = 0;
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
@@ -734,7 +797,16 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
             ok = false;
             continue;
         }
-        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        Result rc = g_o2n_gate.section_wait
+                        ? pause_thread(handles[i], at[i], PAUSE_SECTION_NS)
+                        : svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        if (rc == PAUSE_SECTION) { /* the pass stops, and the game goes on */
+            g_stat.last_rc = rc;
+            g_stat.sections++;
+            n = i;
+            ok = false;
+            break;
+        }
         paused[i] = R_SUCCEEDED(rc);
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue; /* a closed handle: the thread exited */
@@ -1564,6 +1636,11 @@ void o2n_reclaim_log_status(bool final)
              (unsigned long)g_stat.oom_passes, (unsigned long)g_stat.yielded,
              (unsigned long)(free_bytes() >> 20),
              (unsigned long)(resource_left() >> 10), final ? "; final" : "");
+    if (g_stat.sections || g_stat.held_set) {
+        O2N_INFO("memory reclaim: %lu pauses given up for a thread in a preemption-free section, "
+                 "%lu threads paused with their count left set (reclaim_section_wait)",
+                 (unsigned long)g_stat.sections, (unsigned long)g_stat.held_set);
+    }
     if (g_stat.zr_rounds) {
         O2N_INFO("memory reclaim: background RAM compression rounds %lu, %lu us of work a round "
                  "on average; urgent passes %lu (%lu for a thread waiting or a failed map)",

@@ -959,6 +959,18 @@ def read_tiled_cache(path):
     return v
 
 
+def read_section_wait(path):
+    """The profile's 'reclaim_section_wait = off|on' value, or None."""
+    lines = read_key_lines(path, "reclaim_section_wait")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on"):
+        die("%s: reclaim_section_wait must be on or off" % at)
+    return v
+
+
 def read_cached_pools(path):
     """The profile's 'gpu_cached_pools = uncached|cached' value, or None."""
     lines = read_key_lines(path, "gpu_cached_pools")
@@ -2071,6 +2083,11 @@ def ini_text(profile, exefs=None):
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"
         info += "gpu_cached_pools = %s\n" % cp
         print("game.ini: gpu_cached_pools = %s" % cp)
+    sw = read_section_wait(profile)
+    if sw:
+        info += "# Whether a reclaim pause waits for a thread to leave an SDK section (o2n/config.h).\n"
+        info += "reclaim_section_wait = %s\n" % sw
+        print("game.ini: reclaim_section_wait = %s" % sw)
     up = read_uncached_pools(profile)
     if up:
         info += "# How the GPU maps the game's GPU-uncached memory pools (docs/profile.md).\n"

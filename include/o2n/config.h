@@ -471,6 +471,17 @@ typedef struct {
        supervisor for a reclaim pass at once instead of at its round (100 ms
        without diagnostics). A bad value sets mem_bad_line. */
     bool memory_wait_wake;
+    /* reclaim_section_wait = off | on (default off): before a reclaim pass
+       pauses a game thread, it waits up to 0.5 ms for the thread to leave
+       one of the SDK's preemption-free sections, and gives the pass up if
+       it does not (reclaim.c pause_thread); the gate notes each game
+       thread's TLS for that. Without it, pausing a thread the kernel has
+       pinned in such a section waits until the section ends, which is never
+       when the section waits for a thread the pass has paused already (a
+       fault in a section waits for the user exception that thread holds).
+       An invalid line sets section_wait_bad_line; the boot refuses. */
+    uint32_t section_wait;
+    uint32_t section_wait_bad_line;
     /* The first line of a key the runtime no longer takes (1-based, 0 if
        none) and which key it is (o2n_config_gone names it and says why):
        the boot refuses it. */
