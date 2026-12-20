@@ -15456,6 +15456,29 @@ static void copy_check_present(void)
              (unsigned long)k->lag_gpu[1], (unsigned long)k->lag_gpu[2]);
 }
 
+/* tex_bind_convert: a command binds the texture of handle h. Data the game left
+   in it in the Switch 2's order is converted now, before the GPU gets the
+   command; what the GPU's caches hold of it goes. An image binding is a write
+   by the GPU: its texture is no candidate any more. */
+static inline void raw_bind(NvnQueueHost *q, uint64_t h, bool image)
+{
+    if (!g_nvn_raw_bind) {
+        return;
+    }
+    uint32_t id = (uint32_t)(h & 0xFFFFFu);
+    const NvnRegEntry *e = image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
+    NvnTexHost *t = e ? nvn_tex_host(e->slot) : NULL;
+    uint8_t raw = t ? __atomic_load_n(&t->raw, __ATOMIC_RELAXED) : NVN_RAW_NO;
+    if (raw == NVN_RAW_NO || raw == NVN_RAW_INIT) {
+        return;
+    }
+    if (image) {
+        o2n_nvn_raw_image(e->slot, t);
+    } else if (raw == NVN_RAW_WAITS && o2n_nvn_raw_bound(e->slot, t, g_presents_seen)) {
+        dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    }
+}
+
 /* Inlined into the walk's loop (replay_list): the prologue and the call
    come once a list, not once a record. */
 static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t op,
@@ -15702,6 +15725,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_TEXTURE:
     case OP_IMAGE: {
         const RecHandle *r = pl;
+        raw_bind(q, r->handle, op == OP_IMAGE);
         if (r->stage < NVN_STAGES) {
             if (op == OP_TEXTURE && r->slot < 32) {
                 rs->tex[r->stage][r->slot] = r->handle;
@@ -15720,6 +15744,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecHandle *r = pl;
         if (r->stage < NVN_STAGES && r->slot < O2N_PACK_C2_SEP_SLOTS) {
             if (op == OP_SEP_TEXTURE) {
+                raw_bind(q, r->handle, false);
                 rs->septex[r->stage][r->slot] = (uint32_t)r->handle;
                 c2_touch(rs, r->stage, O2N_PACK_C2_SEPTEX + 8 * r->slot);
             } else {

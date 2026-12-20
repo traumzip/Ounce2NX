@@ -991,6 +991,15 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* tex_bind_convert = off | on (off): some games write a texture's data
+       after nvnTextureInitialize and never flush it, so neither the
+       conversion at init nor the one at a flush puts it in the X1's order.
+       on: the runtime converts it when a command binds the texture, 512
+       bytes (a GOB) at a time, and keeps a hash of each so that none is
+       converted twice (nvn.c raw_bound). An invalid line sets
+       tex_bind_bad_line; the boot refuses. */
+    bool tex_bind;
+    uint32_t tex_bind_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
