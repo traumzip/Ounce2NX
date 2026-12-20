@@ -165,6 +165,22 @@ old behaviour:
 caller_priority = current
 ```
 
+## Shader pack keys
+
+Lines that only the shader pack build reads (`o2n_shbuild.py --profile`,
+and so the desktop app's Shader pack step), as it reads `shader_host` and
+`shader_image`; they are never written to `game.ini`. They hold what the
+game's pack needs beyond the defaults, so a plain build makes the pack the
+game runs with. A bad value stops the build with the file and line.
+
+| Key | What it does |
+|---|---|
+| `shader_gfx_scratch_max = 0xe000` | as `--gfx-scratch-max`: the pack asks for at most that much scratch per warp for graphics shaders. Use it when the game stops at boot because the pack holds a few graphics shaders with a large scratch need that the game never draws: the runtime reserves scratch for the largest one before the game sizes its heap |
+| `shader_maxregs = <file>` | a file in the profile folder with `<key> <registers>` lines, as `--maxregs`: those shaders get fewer registers, so more of them run at once |
+
+The command line's `--gfx-scratch-max`, and a `--maxregs` cap of the same
+shader, win over these lines.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a
