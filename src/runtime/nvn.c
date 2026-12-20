@@ -1036,6 +1036,262 @@ const uint8_t *o2n_nvn_gpu_to_cpu(uint64_t gpu, uint64_t size)
     return 0;
 }
 
+/* As o2n_nvn_gpu_to_cpu, also in pools mapped in parts (gpu_pool_parts): the
+   partial block over a window of the pool that holds [gpu, gpu + size). The
+   index of GPU blocks names the pool, so only its windows are looked at;
+   when the index cannot tell, every pool's. */
+const uint8_t *o2n_nvn_gpu_to_cpu_any(uint64_t gpu, uint64_t size)
+{
+    int slot = o2n_nvn_gpu_pool(gpu);
+    if (!slot) {
+        return NULL;
+    }
+    const uint32_t first = slot > 0 ? (uint32_t)slot - 1 : 0;
+    const uint32_t ptop = slot > 0 ? (uint32_t)slot : nvn_pools_top();
+    for (uint32_t i = first; i < ptop; i++) {
+        NvnPoolHost *h = &g_nvn.pools[i];
+        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) || !h->cpu) {
+            continue;
+        }
+        if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 && gpu >= h->gpu &&
+            gpu - h->gpu + size <= h->size) {
+            return h->cpu + (gpu - h->gpu);
+        }
+        NvnRange **win = __atomic_load_n(&h->win, __ATOMIC_ACQUIRE);
+        for (uint32_t w = 0; win && w < h->nwin; w++) {
+            const NvnRange *e = __atomic_load_n(&win[w], __ATOMIC_ACQUIRE);
+            if (e && gpu >= e->gpu && gpu - e->gpu + size <= e->hi - e->lo &&
+                e->lo + (gpu - e->gpu) + size <= h->size) {
+                return h->cpu + e->lo + (gpu - e->gpu);
+            }
+        }
+    }
+    return NULL;
+}
+
+/* --- readbacks the CPU reads (gpu_readback_cached) ----------------------------------
+ *
+ * A texture copied into a CPU-cached pool made for it: the pool has a GPU
+ * memory block, whose pages are uncached for the CPU (gpu_cached_pools), so
+ * each byte the game reads of the picture is a trip to memory. A game can
+ * pack a picture that way: a copy into its own pool, a wait for the queue
+ * (nvnQueueFinish), then a loop over the bytes. In the fork, Zelda: Ocarina
+ * of Time packs its save's picture like this (a 1080p copy into a pool of
+ * 8.4 MiB, read twice with a JPEG encoder over it): 1.6 s of CPU time on a
+ * worker the frame waited for.
+ * Such a copy of 1 MiB or more that fills 7/8 of the pool is followed: the
+ * thread that records it submits it and waits for the queue; from then on the
+ * GPU is done with the pool, and with gpu_readback_cached = on its pages are
+ * cached for the CPU until the pool ends (libnx makes them cached there
+ * anyway) or such a copy into it is recorded again. A pool that gets a second
+ * copy before that wait, or one from another thread, stays uncached: the wait
+ * seen may not cover it. Other GPU writes into the pool after that are not
+ * seen here: a game with a pool for both must leave this off. Followed and
+ * timed (RB_LINES lines a run) only with the setting on: with it off nothing
+ * is recorded, the other steps see an empty table and return at once, and
+ * the log is the same as without the setting. Game threads; the lock covers
+ * the table, and an entry's steps are its thread's. */
+#define RB_MAX 8u
+#define RB_MIN_BYTES (1ull << 20)
+#define RB_LINES 24u
+enum { RB_FREE, RB_RECORDED, RB_SUBMITTED, RB_DONE, RB_REUSED };
+typedef struct {
+    uint32_t state, slot, serial, queue;
+    uint64_t tid, tick, cpu; /* at RB_DONE: the time, and the thread's CPU time */
+    uint8_t *mem;
+    uint64_t size;
+    bool cached;
+} Readback;
+static Readback g_rb[RB_MAX];
+static uint32_t g_rb_lock, g_rb_live, g_rb_told;
+static bool g_rb_on;
+
+void o2n_nvn_set_readback_cached(bool on)
+{
+    g_rb_on = on;
+}
+
+static uint64_t rb_self(uint64_t *cpu)
+{
+    u64 tid = 0, t = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    if (cpu) {
+        svcGetInfo(&t, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX);
+        *cpu = t;
+    }
+    return tid;
+}
+
+/* The pool's pages cached for the CPU, or uncached again. The cache holds
+   nothing of them that is newer than memory while they are uncached (libnx
+   cleaned them when it made them so); lines of older data go. */
+static bool rb_attr(uint8_t *mem, uint64_t size, bool cached)
+{
+    if (!cached) {
+        dcache_flush(mem, size);
+    }
+    Result rc = svcSetMemoryAttribute(mem, size, MemAttr_IsUncached,
+                                      cached ? 0 : MemAttr_IsUncached);
+    if (R_FAILED(rc)) {
+        static uint32_t bad;
+        if (__atomic_fetch_add(&bad, 1, __ATOMIC_RELAXED) < 4) {
+            O2N_ERR("NVN: readback: making 0x%lx bytes at 0x%lx %s for the CPU failed: 0x%x",
+                    (unsigned long)size, (unsigned long)(uintptr_t)mem,
+                    cached ? "cached" : "uncached", rc);
+        }
+        return false;
+    }
+    if (cached) {
+        dcache_flush(mem, size);
+    }
+    return true;
+}
+
+/* A texture copy of n bytes to GPU address dst was recorded, into a pool's
+   whole block or a partial one (o2n_nvn_gpu_to_cpu_any). Nothing with
+   gpu_readback_cached off: no entry, so rb_submitted, rb_finished and
+   rb_pool_gone (g_rb_live 0) do nothing and log nothing either. */
+static void rb_recorded(uint64_t dst, uint64_t n)
+{
+    if (!g_rb_on) {
+        return;
+    }
+    const uint8_t *c = n >= RB_MIN_BYTES ? o2n_nvn_gpu_to_cpu_any(dst, n) : NULL;
+    const NvnPoolHost *h = NULL;
+    uint32_t slot = 0;
+    for (uint32_t i = 0, ptop = nvn_pools_top(); c && !slot && i < ptop; i++) {
+        h = &g_nvn.pools[i];
+        if (h->used && h->cpu && (h->flags & NVN_POOL_CPU_CACHED) &&
+            !(h->flags & (NVN_POOL_VIRTUAL | NVN_POOL_SHADER_CODE)) && !h->alias && c >= h->cpu &&
+            h->size >= n && (uint64_t)(c - h->cpu) <= h->size - n && h->size - n <= h->size / 8u) {
+            slot = i + 1;
+        }
+    }
+    if (!slot || o2n_nvn_pool_cpu_cached(h->flags)) {
+        return;
+    }
+    const uint64_t tid = rb_self(NULL);
+    Readback *e = NULL;
+    bool undo = false;
+    post_lock(&g_rb_lock);
+    for (uint32_t i = 0; i < RB_MAX; i++) {
+        Readback *x = &g_rb[i];
+        if (x->state != RB_FREE && x->slot == slot && x->serial == h->serial) {
+            e = x;
+            break;
+        }
+        if (x->state == RB_FREE && !e) {
+            e = x;
+        }
+    }
+    if (e && e->state == RB_FREE) {
+        *e = (Readback){.state = RB_RECORDED,
+                        .slot = slot,
+                        .serial = h->serial,
+                        .tid = tid,
+                        .mem = h->cpu,
+                        .size = h->size};
+        __atomic_fetch_add(&g_rb_live, 1, __ATOMIC_RELEASE);
+    } else if (e && (e->state != RB_RECORDED || e->tid != tid)) {
+        undo = e->cached; /* a pool used again: uncached from here on */
+        e->cached = false;
+        e->state = RB_REUSED;
+    }
+    post_unlock(&g_rb_lock);
+    if (undo) {
+        (void)rb_attr(h->cpu, h->size, false);
+    }
+}
+
+/* The calling thread submitted to queue slot q. */
+static void rb_submitted(uint32_t q)
+{
+    if (!__atomic_load_n(&g_rb_live, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    const uint64_t tid = rb_self(NULL);
+    post_lock(&g_rb_lock);
+    for (uint32_t i = 0; i < RB_MAX; i++) {
+        if (g_rb[i].state == RB_RECORDED && g_rb[i].tid == tid) {
+            g_rb[i].state = RB_SUBMITTED;
+            g_rb[i].queue = q;
+        }
+    }
+    post_unlock(&g_rb_lock);
+}
+
+/* The calling thread saw queue slot q finish what it had. */
+static void rb_finished(uint32_t q)
+{
+    if (!__atomic_load_n(&g_rb_live, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t cpu = 0;
+    const uint64_t tid = rb_self(&cpu);
+    for (uint32_t i = 0; i < RB_MAX; i++) {
+        post_lock(&g_rb_lock);
+        Readback e = g_rb[i];
+        const bool mine = e.state == RB_SUBMITTED && e.tid == tid && e.queue == q;
+        post_unlock(&g_rb_lock);
+        if (!mine) {
+            continue;
+        }
+        const bool cached = g_rb_on && rb_attr(e.mem, e.size, true);
+        bool undo = false;
+        post_lock(&g_rb_lock);
+        if (g_rb[i].slot == e.slot && g_rb[i].serial == e.serial) {
+            if (g_rb[i].state == RB_SUBMITTED) {
+                g_rb[i].state = RB_DONE;
+                g_rb[i].cached = cached;
+                g_rb[i].tick = armGetSystemTick();
+                g_rb[i].cpu = cpu;
+            } else {
+                /* Another thread recorded a copy into it meanwhile. */
+                undo = cached && g_rb[i].state == RB_REUSED;
+            }
+        }
+        post_unlock(&g_rb_lock);
+        if (undo) {
+            (void)rb_attr(e.mem, e.size, false);
+        }
+    }
+}
+
+/* The game ends pool slot (serial). */
+static void rb_pool_gone(uint32_t slot, uint32_t serial)
+{
+    if (!__atomic_load_n(&g_rb_live, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    Readback e = {0};
+    post_lock(&g_rb_lock);
+    for (uint32_t i = 0; i < RB_MAX; i++) {
+        if (g_rb[i].state != RB_FREE && g_rb[i].slot == slot && g_rb[i].serial == serial) {
+            e = g_rb[i];
+            g_rb[i].state = RB_FREE;
+            __atomic_fetch_sub(&g_rb_live, 1, __ATOMIC_RELEASE);
+        }
+    }
+    post_unlock(&g_rb_lock);
+    if (e.state != RB_DONE || __atomic_fetch_add(&g_rb_told, 1, __ATOMIC_RELAXED) >= RB_LINES) {
+        return;
+    }
+    uint64_t cpu = 0;
+    const uint64_t tid = rb_self(&cpu);
+    s32 prio = -1;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    char used[48] = "";
+    if (tid == e.tid) {
+        o2n_snprintf(used, sizeof(used), ", %lu ms of CPU time",
+                     (unsigned long)(armTicksToNs(cpu - e.cpu) / 1000000ull));
+    }
+    O2N_INFO("NVN: readback: pool %u (0x%lx bytes) stood %lu ms after the GPU was done with it, "
+             "%s for the CPU; thread %lu%s (priority %d)",
+             slot, (unsigned long)e.size,
+             (unsigned long)(armTicksToNs(armGetSystemTick() - e.tick) / 1000000ull),
+             e.cached ? "cached" : "uncached", (unsigned long)tid, used, (int)prio);
+}
+
 /* gpu_cached_pools (o2n/config.h). The Switch 2 NVN driver's
    nvnMemoryPoolFlushMappedRange and InvalidateMappedRange return at once
    (both are a bare ret), so its games treat CPU-cached pools as coherent
@@ -1077,10 +1333,12 @@ static void cache_flush(const NvnPool *p, int64_t off, size_t n)
        clean or invalidate: memory a GPU block covers is uncached for the
        CPU, and memory no block covers is cleaned when one is made (libnx's
        nvMapCreate, and the kernel when it changes the attribute). Unless a
-       block stayed cached (g_cached_left). */
+       block stayed cached (g_cached_left), or gpu_readback_cached may have
+       made a readback pool cached for the CPU (rb_finished): the game's
+       flushes of CPU-cached pools then run, as before that setting. */
     bool cached = o2n_nvn_pool_cpu_cached(h ? h->flags : 0) ||
                   (h && (h->flags & NVN_POOL_CPU_CACHED) &&
-                   __atomic_load_n(&g_cached_left, __ATOMIC_RELAXED));
+                   (__atomic_load_n(&g_cached_left, __ATOMIC_RELAXED) || g_rb_on));
     if (!h || !h->cpu || !cached || off < 0 || (uint64_t)off >= h->size || !n) {
         return; /* no CPU memory (a virtual pool) or nothing cached */
     }
@@ -3020,6 +3278,7 @@ static void nvnQueueSubmitCommands(NvnQueue *q, int n, const uint64_t *h)
     if (!post(&c, h, (uint32_t)n, 0)) {
         rpc(&c);
     }
+    rb_submitted(q->slot);
 }
 
 static void nvnQueueFlush(NvnQueue *q)
@@ -3038,7 +3297,11 @@ static void nvnQueueFinish(NvnQueue *q)
        threads between them. */
     for (uint64_t again = 0;; again = 1) {
         NvnCall c = {.op = NC_QUEUE_FINISH, .a = {q->slot, again}};
-        if (rpc(&c) != 1) {
+        uint32_t rc = rpc(&c);
+        if (rc != 1) {
+            if (rc == 0) {
+                rb_finished(q->slot);
+            }
             return;
         }
     }
@@ -3609,6 +3872,7 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
     if (!h) {
         return;
     }
+    rb_pool_gone(p->slot, h->serial);
     /* Also with mapped virtual pool pages anywhere: this pool's may be among
        them, and they must be unmapped before the game frees its memory. The
        service thread also puts converted textures back in the Switch 2's
@@ -7680,6 +7944,7 @@ static void nvnCommandBufferCopyTextureToBuffer(O2nNvnCmd *c, const NvnTex *t, c
     r->dst = dst;
     r->row = c->copy_row;
     r->image = c->copy_image;
+    rb_recorded(dst, n);
 }
 
 static void put2(O2nNvnCmd *c, uint32_t op, uint32_t a, uint32_t b, uint32_t d)

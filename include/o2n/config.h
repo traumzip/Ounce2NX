@@ -966,6 +966,15 @@ typedef struct {
     bool scene_fxaa;
     uint32_t scene_fxaa_opt;
     uint32_t scene_fxaa_bad_line;
+    /* gpu_readback_cached = off | on (off): a CPU-cached pool that one
+       texture copy of 1 MiB or more fills becomes cached for the CPU once the
+       thread that recorded the copy has seen the queue finish (nvn.c, the
+       readbacks), so the game reads the picture at cache speed. For games
+       that make such a pool for one copy, as some do for a save's picture.
+       No effect with gpu_cached_pools = cached. An invalid line sets
+       readback_cached_bad_line; the boot refuses. */
+    uint32_t readback_cached;
+    uint32_t readback_cached_bad_line;
     /* caller_priority = current | own (own): the priority a game thread
        gets back after a wait for the graphics service thread, during which
        it runs a step higher (gfx.c boost_caller). own: the one the game gave
