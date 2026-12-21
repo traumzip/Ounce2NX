@@ -165,6 +165,26 @@ old behaviour:
 caller_priority = current
 ```
 
+## Room kept for render targets
+
+When the runtime maps lazy memory for the GPU, it keeps
+`gpu_map_headroom_mib` (128 MiB by default) free for the game's own heap.
+A map that would cut into it first waits for a reclaim pass, and is
+refused if no room comes. The pages of a virtual memory pool are where
+games keep their render targets and depth buffers; a refused run of them
+leaves a render target on unmapped pages, and the GPU faults the first
+time it draws there, which stops the game. This line keeps a smaller
+headroom for those runs only:
+
+```
+gpu_map_vpool_headroom_mib = 16
+```
+
+The value is 0 to 1024 (MiB). Without the line, those runs keep
+`gpu_map_headroom_mib`, as before. Use it when the log shows a virtual
+pool's run refused, or slow to map, with tens of MiB free; the log counts
+the runs that were mapped only thanks to it.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

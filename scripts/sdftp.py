@@ -971,6 +971,18 @@ def read_cached_pools(path):
     return v
 
 
+def read_vpool_headroom(path):
+    """The profile's 'gpu_map_vpool_headroom_mib = <MiB>' value (0..1024), or None."""
+    lines = read_key_lines(path, "gpu_map_vpool_headroom_mib")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if not v.isdigit() or int(v) > 1024:
+        die("%s: gpu_map_vpool_headroom_mib must be MiB, 0 to 1024" % at)
+    return v
+
+
 def read_uncached_pools(path):
     """The profile's 'gpu_uncached_pools = uncached|cached' value, or None."""
     lines = read_key_lines(path, "gpu_uncached_pools")
@@ -2071,6 +2083,12 @@ def ini_text(profile, exefs=None):
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"
         info += "gpu_cached_pools = %s\n" % cp
         print("game.ini: gpu_cached_pools = %s" % cp)
+    vh = read_vpool_headroom(profile)
+    if vh:
+        info += ("# MiB left free for the game when a virtual pool's pages (render targets)\n"
+                 "# are mapped for the GPU (docs/profile.md).\n")
+        info += "gpu_map_vpool_headroom_mib = %s\n" % vh
+        print("game.ini: gpu_map_vpool_headroom_mib = %s" % vh)
     up = read_uncached_pools(profile)
     if up:
         info += "# How the GPU maps the game's GPU-uncached memory pools (docs/profile.md).\n"
