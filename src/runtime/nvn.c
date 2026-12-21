@@ -5444,6 +5444,12 @@ static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
                 } else {
                     k = key_of(head, code, ncode);
                 }
+                if (o2n_nvn_shader_dumps() && o2n_nvn_pack_lacks(k)) {
+                    /* Its code stays for logs/shader-dumps (shader_dumps):
+                       keyed when the game sets it. */
+                    skipped++;
+                    continue;
+                }
                 if (!shader_cache(data, ncode, hh, &k, 2, scpu, same, NULL)) {
                     skipped++; /* the table is full: its code stays */
                     continue;
@@ -5552,7 +5558,10 @@ static bool shader_key(const NvnShaderData *sd, uint64_t *key, uint64_t *c1, uin
     }
     uint64_t k = key_of(head, code, ncode);
     *key = k;
-    bool may_go = o2n_nvn_may_drop(cpu);
+    /* With shader_dumps, a shader the pack lacks keeps its code: it is
+       written to logs/shader-dumps when its program is first drawn
+       (nvn_dk.c prog_load). */
+    bool may_go = o2n_nvn_may_drop(cpu) && !(o2n_nvn_shader_dumps() && o2n_nvn_pack_lacks(k));
     if (shader_cache(sd->data, ncode, hh, key, 1, may_go ? cpu : 0, same, NULL)) {
         /* The service thread keeps the shader's own constants (the code
            pages may be given back after this) and gives back the code if
@@ -5593,6 +5602,23 @@ static bool nvnProgramSetShaders(NvnProg *p, int n, const NvnShaderData *sd)
     h->n = (uint32_t)n;
     for (int i = 0; i < n; i++) {
         h->keyed[i] = shader_key(&sd[i], &h->key[i], &h->c1[i], &h->c1n[i]);
+        if (o2n_nvn_shader_dumps()) {
+            /* Where its control section and code are, for logs/shader-dumps
+               if the pack lacks it. */
+            const uint8_t *code = NULL;
+            uint32_t ncode = 0;
+            const uint8_t *ctl = (const uint8_t *)sd[i].control;
+            if (h->keyed[i] && ctl) {
+                o2n_memcpy(&ncode, ctl + 0x44, 4);
+                code = ncode && ncode < (1u << 24) ? o2n_nvn_gpu_to_cpu(sd[i].data, ncode) : NULL;
+                if (code && o2n_nvn_code_gone((uint64_t)(uintptr_t)code, ncode)) {
+                    code = NULL; /* given back: its bytes are no longer the shader's */
+                }
+            }
+            h->dctl[i] = h->keyed[i] ? ctl : NULL;
+            h->dcode[i] = code;
+            h->dncode[i] = ncode;
+        }
         if (!h->keyed[i]) {
             /* Its draws are skipped: the first 8 and every power of two
                after, with the code address (a made-up shader code pool

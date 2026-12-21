@@ -165,6 +165,28 @@ old behaviour:
 caller_priority = current
 ```
 
+## Shaders the pack lacks
+
+Some games build shaders while they run, so no file of the game holds
+them and the shader pack cannot have them; their draws are skipped. The
+log names their keys in `logs/shaders-missing.txt`. With this line the
+runtime also keeps the code of each such shader and writes it to
+`logs/shader-dumps/<key>.bin`, the first time a program with it is drawn:
+
+```
+shader_dumps = on
+```
+
+A file holds the shader's control section, then its code (the control
+section's length is at its offset 0x30, the code's at 0x44), as the game
+gave them: the layout of one entry of `o2n_shextract.py`'s parts. Adding
+them to an extraction, so `o2n_shbuild.py --keys` can build a fix pack
+(`shaders.fix.pack`) of them, is a manual step for now. At most 1024
+shaders are written in a run, and none while `log_level` is off. The files
+go to the SD card from the graphics thread while the game plays, and the
+code of those shaders stays in memory, so turn it off again once the dumps
+are in. Without the line, or with `off`, nothing is written, as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

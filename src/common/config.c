@@ -1729,6 +1729,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->heap_free_bad_line) {
                 gi->heap_free_bad_line = lineno;
             }
+        } else if (strcmp(key, "shader_dumps") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->shader_dumps = on == 1;
+            } else if (!gi->shader_dumps_bad_line) {
+                gi->shader_dumps_bad_line = lineno;
+            }
         } else if (strcmp(key, "shader_swap") == 0) {
             if (gi->shader_swap_count < O2N_SHADER_SWAP_MAX &&
                 parse_shader_swap(gi, val, &gi->shader_swap[gi->shader_swap_count])) {

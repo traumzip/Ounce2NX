@@ -358,6 +358,9 @@ void o2n_nvn_set_timestamps(uint32_t mode);
 /* Shader swaps in effect (game.ini shader_swap lines whose option is on):
    the game's shader with key from[i] is loaded as the pack's module to[i]. */
 void o2n_nvn_set_shader_swaps(const uint64_t *from, const uint64_t *to, uint32_t n);
+/* shader_dumps (o2n/config.h): shaders the pack lacks are written to
+   logs/shader-dumps. Boot, before the game. */
+void o2n_nvn_set_shader_dumps(bool on);
 /* Pixel shaders loaded without their depth output (game.ini
    shader_depth_off lines whose option is on, o2n/config.h). Boot, before
    the game. */
