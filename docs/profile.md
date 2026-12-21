@@ -165,6 +165,29 @@ old behaviour:
 caller_priority = current
 ```
 
+## A memory budget for the game
+
+Some games keep the scenes and resources they no longer use until little
+memory is free, and drop them only then. With lazy memory the game is told
+a Switch 2's memory totals, and what the runtime compresses or gives back
+looks free to it, so such a game can fill the console's memory before it
+ever drops anything. This line tells the game that no more is free than the
+budget less what it maps itself (with MapPhysicalMemory, for its virtual
+address memory), in MiB:
+
+```
+memory_game_budget_mib = 1856
+```
+
+Nothing is refused: past the budget the game is told none is free, and its
+maps go on as before. The budget starts once the game has mapped 256 MiB
+itself, after it has sized its heaps. Pick a budget a little above what one
+scene needs, with room left for the runtime: Zelda: Ocarina of Time needs
+some 1640 MiB for a scene and uses 1856. The log's "game memory" lines count
+how often the game was told of less. Without the line, or with `0`, the
+game is told all that looks free, as before. It does nothing with
+`memory = real`.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a
