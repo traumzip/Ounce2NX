@@ -273,6 +273,13 @@ static uint32_t g_dlc_reads_logged[O2N_DLC_MAX];
 static uint32_t g_dlc_opens_logged[O2N_DLC_MAX];
 #define DLC_LOGS 4u /* reads and opens logged per DLC */
 
+static uint32_t g_rom_trace_all; /* ipc_trace = all (o2n_ipc_set_rom_trace) */
+
+void o2n_ipc_set_rom_trace(bool all)
+{
+    __atomic_store_n(&g_rom_trace_all, all ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs)
 {
     __atomic_store_n(&g_rom, rs, __ATOMIC_RELEASE);
@@ -2618,6 +2625,11 @@ static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcM
                      "mode %u) -> 0x%x",
                      c->name, c->req.object_id, (unsigned long)off, (unsigned long)size,
                      (unsigned long)addr, (unsigned long)cap, m->recv_mode, *result);
+        } else if (__atomic_load_n(&g_rom_trace_all, __ATOMIC_RELAXED)) {
+            /* ipc_trace = all: a short line for each later read too. The call
+               trace names the command only; the offsets show which files a
+               scene loads. */
+            O2N_INFO("romfs read 0x%lx+0x%lx", (unsigned long)off, (unsigned long)size);
         }
     } else if (__atomic_fetch_add(&g_dlc_reads_logged[slot], 1, __ATOMIC_RELAXED) < DLC_LOGS ||
                *result) {
@@ -2626,6 +2638,9 @@ static bool rom_storage_command(const O2nIpcCall *c, uint32_t cmd, const O2nIpcM
                  c->name, c->req.object_id, (unsigned long)dlc->items[slot].id,
                  (unsigned long)off, (unsigned long)size, (unsigned long)addr,
                  (unsigned long)cap, *result);
+    } else if (__atomic_load_n(&g_rom_trace_all, __ATOMIC_RELAXED)) {
+        O2N_INFO("romfs read (DLC %016lx) 0x%lx+0x%lx", (unsigned long)dlc->items[slot].id,
+                 (unsigned long)off, (unsigned long)size);
     }
     return true;
 }

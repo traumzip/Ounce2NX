@@ -8,7 +8,7 @@ version = 3
 log_level = info
 # off | first | all
 svc_trace = first
-# off | first | all
+# off | first | all (all also logs every read of the game's RomFS and DLC)
 ipc_trace = first
 # selftest | map | run
 boot_stop = run
