@@ -691,6 +691,15 @@ typedef struct {
        texture_size_bad_line; the boot refuses. */
     uint32_t texture_size;
     uint32_t texture_size_bad_line;
+    /* texture_own_blocks = off | on (off): with texture_size, each texture in
+       a pool of lazy memory the CPU fills gets a deko3d memory block of its
+       own over its 64 KiB chunks, instead of sharing the pool's 2 MiB
+       windows, so the memory of the levels it leaves out (and of the gaps
+       around it) can be given back. More blocks: each costs some of the GPU
+       driver's memory and time to make. An invalid line sets
+       texture_own_blocks_bad_line; the boot refuses. */
+    bool texture_own_blocks;
+    uint32_t texture_own_blocks_bad_line;
     /* ram_compression = on | off: the RAM compression setting's default for
        this game (off without the line; an invalid one counts as off and
        sets mem_bad_line). */

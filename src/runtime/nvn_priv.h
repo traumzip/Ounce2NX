@@ -425,6 +425,10 @@ typedef struct NvnRange {
     DkMemBlock mb;
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
+    /* A texture's own block (nvn_dk.c range_get_tex, texture_own_blocks)
+       that only textures use so far: no address in it was handed out, so
+       the raw global memory table leaves it out (raw_build). */
+    bool tex_only;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
     struct NvnRange *next;
 } NvnRange;

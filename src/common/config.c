@@ -1595,6 +1595,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->texture_size_bad_line) {
                 gi->texture_size_bad_line = lineno;
             }
+        } else if (strcmp(key, "texture_own_blocks") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->texture_own_blocks = on == 1;
+            } else if (!gi->texture_own_blocks_bad_line) {
+                gi->texture_own_blocks_bad_line = lineno;
+            }
         } else if (strcmp(key, "render") == 0) {
             uint16_t w = 0, h = 0;
             if (parse_wxh(val, &w, &h)) {
