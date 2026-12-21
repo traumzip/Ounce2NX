@@ -1293,6 +1293,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->barrier_l2_bad_line) {
                 gi->barrier_l2_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_event_equal_wait") == 0) {
+            static const char *const k_ew[] = {"equal", "at_least"};
+            int i2 = lookup(val, k_ew, 2);
+            if (i2 >= 0) {
+                gi->event_equal_wait = (uint32_t)i2;
+            } else if (!gi->event_equal_wait_bad_line) {
+                gi->event_equal_wait_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_bind_cache") == 0) {
             static const char *const k_bc[] = {"off", "on", "alternate"};
             int i2 = lookup(val, k_bc, 3);

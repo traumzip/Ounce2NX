@@ -304,6 +304,10 @@ void o2n_nvn_set_discard_pool(uint32_t slot);
 /* gpu_barrier_l2 (o2n/config.h, O2N_BARRIER_L2_*). Boot, before the game. */
 void o2n_nvn_set_barrier_l2(uint32_t mode);
 
+/* gpu_event_equal_wait (o2n/config.h): an NVN event wait for an equal value
+   runs as greater or equal. Boot, before the game. */
+void o2n_nvn_set_event_equal_wait(bool at_least);
+
 /* gpu_bind_cache (o2n/config.h, O2N_BIND_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_bind_cache(uint32_t mode);
 

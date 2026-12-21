@@ -148,6 +148,24 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+## Event waits that never end
+
+A game can make one GPU queue wait until an event holds an exact value that
+another queue writes, such as a frame number. On a Switch 2 the queues run
+side by side. On a Switch 1 they take turns on one GPU, and the writing
+queue can already be at the next value before the waiting queue looks: the
+wait then never ends and the picture stops for good. If a game stops and
+the log's watchdog lines show a queue's last event wait for exactly a value
+its event word has already passed, this line lets such a wait also end once
+the event has reached or passed its value:
+
+```
+gpu_event_equal_wait = at_least
+```
+
+Use it only for such a game: a wait for an event to be cleared to 0 passes
+at once with it.
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher
