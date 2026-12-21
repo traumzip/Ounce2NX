@@ -165,6 +165,27 @@ old behaviour:
 caller_priority = current
 ```
 
+## A frame larger than the command ring
+
+The runtime replays a game's commands into a ring of 16 MiB for the first
+queue (4 MiB for the others). When the ring is full, the graphics service
+thread waits for the GPU to finish its oldest part. A game that submits a
+frame larger than the ring behind a wait for an event, and then waits for
+the service (a sync wait, say) before it sets that event, hangs there: the
+service waits for the GPU, the GPU for the game, the game for the service.
+This line lets the ring spill:
+
+```
+gpu_ring_spill = on
+```
+
+When the GPU has not passed the ring's next part in 250 ms, the commands go
+on in blocks of 256 KiB made for the purpose, at most 128 a queue (32 MiB),
+until it does. Blocks the GPU has passed go back once the ring has room
+again. The log tells when a queue starts and stops spilling, and the stall
+report counts the blocks. Without the line, or with `off`, the service
+waits, as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a
