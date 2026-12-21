@@ -463,6 +463,10 @@ typedef struct {
                            later run is mapped at once (nvn_vpool.c) */
     bool warned; /* a "no room" error was logged for this pool */
     bool cmdmem; /* the game gave part of it as command memory (game threads set it) */
+    /* gpu_pool_parts (nvn_dk.c pool_block) made it a shader code pool: its
+       address is made up, but unlike real shader code its data is read
+       through it, raw global memory included (nvn_dk.c raw_build). */
+    bool parts;
     /* Virtual pools (nvn_vpool.c): the GPU range and its mapped runs, or,
        when the boot self-test found no working page mapping, the physical
        pool this one is aliased onto (alias: its slot; flags then lack
