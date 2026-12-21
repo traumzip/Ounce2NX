@@ -1703,6 +1703,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
     }
+    if (gi->section_wait_bad_line) {
+        FAIL("%s line %u: reclaim_section_wait must be on or off", O2N_GAME_INFO_NAME,
+             gi->section_wait_bad_line);
+    }
     if (gi->uncached_pools_bad_line) {
         FAIL("%s line %u: gpu_uncached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->uncached_pools_bad_line);
@@ -2625,6 +2629,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "is given back and wakes the supervisor for its pass (memory_wait_wake)");
     }
     o2n_reclaim_set_urgent_below(gi->reclaim_urgent_below_mib);
+    g_o2n_gate.section_wait = gi->section_wait != 0;
+    if (gi->section_wait) {
+        O2N_INFO("memory reclaim: a pause waits up to 0.5 ms for a game thread to leave a "
+                 "preemption-free section of the SDK, else the pass is given up "
+                 "(reclaim_section_wait on)");
+    }
     if (gi->reclaim_urgent_below_mib) {
         O2N_INFO("memory reclaim: under %u MiB free a pass no thread waits for runs in the "
                  "urgent form (reclaim_urgent_below_mib)",

@@ -117,6 +117,9 @@ typedef struct {
     /* Stop a game thread after this many consecutive failures of one IPC
        command (a retry loop it would not leave by itself); 0 = never. */
     uint32_t retry_stop;
+    /* reclaim_section_wait (o2n/config.h): the gate notes each game
+       thread's TLS, for o2n_gate_in_section. */
+    bool section_wait;
 
 } O2nGateConfig;
 
@@ -157,6 +160,14 @@ uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
    (the kernel's priority inheritance). -1: not known. The calling thread's;
    *tid, if given, gets its id. */
 int32_t o2n_gate_own_priority(uint64_t *tid);
+/* The same with each thread's place in the list, for o2n_gate_in_section. */
+uint32_t o2n_gate_threads_at(uint32_t *out, uint8_t *at, uint32_t max);
+/* With reclaim_section_wait: nonzero while the thread at that place stands
+   in one of the SDK's preemption-free sections: the disable count at TLS +
+   0x100 (low half), and the flag at TLS + 0x102 the kernel sets when it
+   pins the thread (high half). 0 while its TLS is not known (it has made no
+   SVC yet, or it has exited) or cannot be read safely. */
+uint32_t o2n_gate_in_section(uint8_t at);
 /* The game core number a thread asked for when the gate folded it (3 and
    up), or -1: its console cores are the ones it asked for. */
 int32_t o2n_gate_vcore_of(uint64_t tid);

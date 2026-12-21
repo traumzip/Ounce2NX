@@ -165,6 +165,29 @@ old behaviour:
 caller_priority = current
 ```
 
+## Reclaim pauses and the SDK's sections
+
+With lazy memory, a reclaim pass pauses the game's threads for a few
+milliseconds while it gives memory back. The SDK runs short preemption-free
+sections (a thread holding one of its spin locks). The kernel pauses a
+thread pinned in such a section only once the section ends, and keeps the
+pass waiting meanwhile. If the section waits for a thread the pass has
+already paused, neither ever goes on: a thread that faults inside a section
+waits for the user exception, which only one thread at a time may be in,
+and the pass may have paused the thread in it. The game and the runtime's
+supervisor then stand still for good. This line makes each pause first wait
+up to 0.5 ms for such a section to end, and give up that pass if it does
+not (the threads it paused run on, and the next pass tries again):
+
+```
+reclaim_section_wait = on
+```
+
+The gate then also notes each game thread's TLS address at its SVCs. Passes
+given up this way are counted in a reclaim status line, so a game whose
+threads are often in a section gets fewer passes. Without the line, or with
+`off`, pauses are made as before.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a
