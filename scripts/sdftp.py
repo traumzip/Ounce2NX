@@ -899,6 +899,30 @@ def read_command_min(path):
     return v
 
 
+def read_channel_entries(path):
+    """The profile's 'gpu_channel_entries = 2048|4096|8192|16384|32768' value, or None."""
+    lines = read_key_lines(path, "gpu_channel_entries")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("2048", "4096", "8192", "16384", "32768"):
+        die("%s: gpu_channel_entries must be 2048, 4096, 8192, 16384 or 32768" % at)
+    return v
+
+
+def read_queue_memory(path):
+    """The profile's 'gpu_queue_memory = fixed|x2|x4|x8|x16' value, or None."""
+    lines = read_key_lines(path, "gpu_queue_memory")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("fixed", "x2", "x4", "x8", "x16"):
+        die("%s: gpu_queue_memory must be fixed, x2, x4, x8 or x16" % at)
+    return v
+
+
 def read_render_condition(path):
     """The profile's 'gpu_render_condition = on|off|alternate' value, or None."""
     lines = read_key_lines(path, "gpu_render_condition")
@@ -2032,6 +2056,18 @@ def ini_text(profile, exefs=None):
                  "# the game's callback for (docs/profile.md).\n")
         info += "nvn_command_min = %s\n" % nm
         print("game.ini: nvn_command_min = %s" % nm)
+    ce = read_channel_entries(profile)
+    if ce:
+        info += ("# The command list ring each game queue asks the GPU driver for\n"
+                 "# (docs/profile.md).\n")
+        info += "gpu_channel_entries = %s\n" % ce
+        print("game.ini: gpu_channel_entries = %s" % ce)
+    qm = read_queue_memory(profile)
+    if qm:
+        info += ("# deko3d's own command memory of each game queue, from the game's request\n"
+                 "# (docs/profile.md).\n")
+        info += "gpu_queue_memory = %s\n" % qm
+        print("game.ini: gpu_queue_memory = %s" % qm)
     pp = read_present_pacing(profile)
     if pp:
         info += ("# Whether the presenting thread sleeps after each present so the next\n"
