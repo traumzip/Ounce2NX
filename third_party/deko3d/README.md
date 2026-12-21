@@ -1,4 +1,4 @@
-# deko3d command buffer, zcull size, 2D blit width, fence semaphore, 3D target slice, render condition and raw 3D methods
+# deko3d command buffer, zcull size, 2D blit width, fence semaphore, 3D target slice, render condition, raw 3D methods and copy engine fence
 
 `source/dk_cmdbuf.cpp` and `source/maxwell/gpu_3d_zcull.cpp` of deko3d 0.5.0
 (upstream tag `v0.5.0`, commit `5cc144d`) and the private headers they
@@ -59,6 +59,25 @@ layout does not change; Mesa's nouveau driver gives it the true width
 passes each block-linear side's true width (`m_widthMs`) and calls the
 library's function. It needs `source/dk_image.h` (upstream's, unmodified).
 `make check` (`check-build`) checks the link map for the wrapper.
+
+## The copy engine fence
+
+deko3d sends buffer and texture copies to the copy engine, which runs beside
+the 3D engine in the same GPU channel. `dkCmdBufBarrier` waits for the 3D
+and compute work only, so a copy can start before the draws recorded before
+it are done, and finish after the draws recorded after it. `o2n-deko3d.patch`
+also adds `o2n_dkCmdBufEngineSync`, which uses the fences of Mesa's nouveau
+driver (nvc0) on 16 bytes of GPU memory the caller gives:
+
+- before a run of copies, the 3D engine releases word 0 once its earlier
+  work is done (`QUERY_GET` with fence, short and unit all), and the channel
+  waits for it (semaphore acquire, greater or equal, with yield);
+- after the run, the copy engine copies 4 scratch bytes with a
+  non-pipelined launch (after its earlier copies), flushes and releases
+  word 1, and the channel waits for that.
+
+The runtime calls it at both ends of each run of copies when a profile sets
+`gpu_copy_sync = on` (`ce_sync` in `src/runtime/nvn_dk.c`).
 
 ## The fence semaphore
 
