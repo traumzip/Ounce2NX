@@ -165,6 +165,56 @@ old behaviour:
 caller_priority = current
 ```
 
+## Where a frame's GPU time goes
+
+These diagnostic lines tell which pass a slow frame's GPU time goes to.
+They are off by default, cost next to nothing while off, and only write to
+the log; leave them out of a profile that is not being studied.
+
+### Queue by queue
+
+```
+gpu_queue_times = on
+```
+
+The Switch 1 GPU runs one queue at a time and changes between the queues
+with work every few milliseconds, in the middle of whatever they do. So a
+pass of the queue that draws (queue 1) can take milliseconds that were
+another queue's compute work, and a pass without a single draw can look
+slow. With this line the readback frames get a GPU timestamp on every
+queue wherever its work changes, and the log says, with the readback, whose
+time it was. Readback frames need the `diagnostics` setting and
+`gpu_readback = on`; they are the frames 300 and 1200 presents after the
+game's first image, then every 600 from 3000 on, ten times.
+
+```
+NVN queue times: frame 1520: 1630 marks (0 not reached, 0 did not fit), all in ms of GPU time; queue 1 from its first to its last mark: 37.26. A stretch of queue 1 counts as another queue's turn where that queue made a mark in it, or, as a guess, from 2000 us on while it had work
+NVN queue times: queue 1: 26.95 of its own work, 9.10 of other queues' turns in between (2.30 of them guessed): between submits 0.80, held at waits 0.41, finishing at the pass's end 1.20, clears 0.35, draws 22.60, dispatches 1.90, finishing at barriers 0.90
+NVN queue times: queue 2: 8.70 of its own work, 0.40 of other queues' turns in between (0.00 of them guessed): held at waits 3.10, dispatches 8.20, finishing before a wait 0.50
+NVN queue times:   pass 17 (0 draws, 0 dispatches): 4.20: other queues 3.95; its own: finishing at the pass's end 0.25
+NVN queue times: queue 1's 6 passes without draws or dispatches: 7.10, 6.40 of it other queues' turns; 0 of the pass lines not shown
+NVN queue times:   +12.40 queue 2 held 3.10 at the event 0x8f2a10040, in pass 15
+NVN queue times:   +13.10 queue 2 3b51f0a9c2d48e17 120x68x1: 1.80 (2.05 from mark to mark; 1 dispatch(es))
+```
+
+(The numbers are made up; the shape of the lines is the runtime's.)
+
+- A queue's line splits its time into its own work, by kind, and the other
+  queues' turns that fell in between. Queue 1 lends its time to the others
+  only where they left a mark in it, or, past 2 ms with no mark (a long
+  dispatch), as a guess, counted apart.
+- A pass line is shown for passes without draws or dispatches that took
+  0.15 ms or more, and for any pass that held 0.3 ms or more of other
+  queues' turns. Its `pass` number is the one of the readback lines
+  (`NVN rb q1 pass <n> ...`) of the same frame.
+- `held ... at the event`: a queue waiting for another queue's work (an
+  event or sync); `+` times count from the frame's first mark.
+- The other queues' dispatches of 0.05 ms or more are listed by compute
+  shader and grid, so a heavy one can be found in the shader pack.
+- Each mark that closes a group of dispatches, and each pass end, sits
+  behind a barrier that waits for the work before it, so the frame runs a
+  little slower than the ones around it.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

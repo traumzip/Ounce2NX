@@ -396,6 +396,9 @@ uint32_t o2n_nvn_kept_drop(void *ctx);
 /* The memory reclaim needs memory urgently: every kept block goes at the
    service thread's next present. Any thread. */
 void o2n_nvn_kept_flush_ask(void);
+/* gpu_queue_times (o2n/config.h, a diagnostic, default off): GPU timestamps
+   on every queue in the readback frames, logged with the readback. Boot. */
+void o2n_nvn_set_queue_times(bool on);
 /* gpu_passthrough_test (a diagnostic, default off): the boot GPU bench runs
    (also without diagnostics) and draws through a hardware pass-through
    geometry shader too (nvn_bench.c). Boot. */

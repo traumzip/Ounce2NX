@@ -991,6 +991,15 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* gpu_queue_times = off | on (off): in the readback frames (diagnostics
+       and gpu_readback on), a GPU timestamp on every queue wherever its work
+       changes, so the log says what filled each pass of queue 1 and what
+       each queue's time went to, the other queues' turns on the GPU apart
+       (nvn_dk.c qt_log, o2n/queuetimes.h). Those frames run a little
+       slower. An invalid line sets queue_times_bad_line; the boot
+       refuses. */
+    uint32_t queue_times;
+    uint32_t queue_times_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
