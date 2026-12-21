@@ -991,6 +991,15 @@ typedef struct {
     bool has_heap_free;
     bool heap_free_off;
     uint32_t heap_free_bad_line;
+    /* memory_hide_runtime = off | on (off, the default): with lazy memory,
+       the runtime's own used memory before the game loads is left out of
+       the used and total memory the game is told of (GetInfo 6, 7, 21, 22),
+       so the free memory it sees stays the same (gate.c
+       o2n_gate_note_own_use). For a game that checks its used memory
+       against a limit at boot. An invalid line sets
+       memory_hide_runtime_bad_line; the boot refuses. */
+    bool memory_hide_runtime;
+    uint32_t memory_hide_runtime_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
