@@ -973,6 +973,10 @@ typedef struct {
     /* nvn_dk.c gpu_serialize: the list being made waits for an event (bit
        0), the last list sent did (bit 1). Another queue's later list may
        signal it, so the service thread does not wait for this queue. */
+    /* gpu_data_invalidate (nvn_dk.c shader_inval): the shader code uploads
+       (g_code_gen) this queue's last invalidation of the instruction cache
+       covers. Service thread. */
+    uint32_t code_gen;
     uint8_t ev_wait;
 } NvnQueueHost;
 

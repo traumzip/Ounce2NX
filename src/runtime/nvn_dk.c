@@ -1170,6 +1170,7 @@ static const O2nPackIndex *pack_find(uint64_t key, PackPart **part)
     return NULL;
 }
 
+static uint32_t g_code_gen; /* shader code uploads so far (shader_inval) */
 static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
 {
     size = (size + DK_SHADER_CODE_ALIGNMENT - 1) & ~(DK_SHADER_CODE_ALIGNMENT - 1);
@@ -1211,7 +1212,56 @@ static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
     *mb = g_code[b];
     *off = g_code_used[b];
     g_code_used[b] += size;
+    g_code_gen++; /* the caller writes the code before anything else is recorded */
     return true;
+}
+
+/* gpu_data_invalidate (o2n/config.h): an invalidation of the shader caches
+   for data, such as a compute constant ring slot written again. deko3d's
+   DkInvalidateFlags_Shader sends the 3D method 0x0da4 with 0x1011: data,
+   constants and instructions, so the shaders that follow are fetched from
+   memory again. With the switch on only the data and constant caches go
+   (0x1010, o2n_dkCmdBufInvalidateData in third_party/deko3d), unless shader
+   code was uploaded since the queue's last full invalidation: code memory
+   is never written twice, but a fetch past the end of older code may have
+   cached what was there before. The game's own barriers are not changed.
+   Service thread. */
+void o2n_dkCmdBufInvalidateData(DkCmdBuf obj);
+static uint32_t g_data_inval_mode; /* O2N_DATA_INVALIDATE_* */
+static bool g_data_inval;
+static uint64_t g_inval_data, g_inval_full; /* since the last frame pacing summary */
+
+void o2n_nvn_set_data_invalidate(uint32_t mode)
+{
+    g_data_inval_mode = mode;
+    g_data_inval = mode != O2N_DATA_INVALIDATE_OFF;
+}
+
+/* The runtime's own barrier b with the invalidations other, plus the shader
+   caches: the instruction cache only when gpu_data_invalidate is off, cb is
+   no queue's, or code was uploaded since the queue's last full one. */
+static void shader_inval(DkCmdBuf cb, DkBarrier b, uint32_t other)
+{
+    NvnQueueHost *q = NULL;
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        if (g_nvn.queues[i].used && g_nvn.queues[i].cb == cb) {
+            q = &g_nvn.queues[i];
+            break;
+        }
+    }
+    if (!g_data_inval || !q || q->code_gen != g_code_gen) {
+        dkCmdBufBarrier(cb, b, other | DkInvalidateFlags_Shader);
+        if (q) {
+            q->code_gen = g_code_gen;
+        }
+        g_inval_full++;
+        return;
+    }
+    if (b != DkBarrier_None || other) {
+        dkCmdBufBarrier(cb, b, other);
+    }
+    o2n_dkCmdBufInvalidateData(cb);
+    g_inval_data++;
 }
 
 static uint32_t g_shaders_loaded, g_shaders_missing, g_shaders_scratch, g_shaders_fix;
@@ -2842,7 +2892,7 @@ static DkBufExtents c2_stage(DkCmdBuf cb, NvnReplayState *rs, uint32_t st, uint3
             memcpy((uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + off, w, sizeof(w));
             g_c2_cs_slot = dkMemBlockGetGpuAddr(g_c0_ring) + off;
             /* The slot may have been read before the ring came round. */
-            dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
+            shader_inval(cb, DkBarrier_None, 0);
             memcpy(g_c2_cs_words, w, sizeof(w));
         }
         return (DkBufExtents){cs_use(g_cs_owner, g_c2_cs_slot, C2_SIZE), C2_SIZE};
@@ -2878,7 +2928,7 @@ static DkBufExtents push_stage(DkCmdBuf cb, const NvnReplayState *rs, uint32_t s
         uint32_t off = cs_ring_take(O2N_PUSH_GROUP);
         memcpy((uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + off, rs->push_cs, O2N_PUSH_GROUP);
         g_push_cs_slot = dkMemBlockGetGpuAddr(g_c0_ring) + off;
-        dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
+        shader_inval(cb, DkBarrier_None, 0);
         memcpy(g_push_cs, rs->push_cs, O2N_PUSH_GROUP);
     }
     return (DkBufExtents){cs_use(g_cs_owner, g_push_cs_slot, O2N_PUSH_GROUP), O2N_PUSH_GROUP};
@@ -2909,7 +2959,7 @@ static DkBufExtents c0_stage(DkCmdBuf cb, NvnReplayState *rs, uint32_t st, uint3
             memcpy(cpu + C0_CS_GROUPS, g_c0_want_groups, sizeof(g_c0_want_groups));
             g_c0_cs_slot = dkMemBlockGetGpuAddr(g_c0_ring) + off;
             /* The slot may have been read before the ring came round. */
-            dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
+            shader_inval(cb, DkBarrier_None, 0);
             memcpy(g_c0_cs_rows, rows, sizeof(rows));
             memcpy(g_c0_cs_groups, g_c0_want_groups, sizeof(g_c0_cs_groups));
         }
@@ -2979,7 +3029,7 @@ static void c0_cs_copy_groups(DkCmdBuf cb, DkGpuAddr counts)
         return;
     }
     dkCmdBufCopyBuffer(cb, counts, g_c0_cs_bound + C0_CS_GROUPS, 12);
-    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Shader);
+    shader_inval(cb, DkBarrier_Full, 0);
     g_c0_groups_copied++;
 }
 static DkImage g_dummy_img;
@@ -7161,6 +7211,7 @@ static uint32_t queue_fini(uint32_t slot)
     queue_block_free(&r->bdst);
     r->clr_ok = false;
     q->rs.c0_gpu = 0;
+    q->code_gen = 0;
     O2N_INFO("NVN: queue %u closed:%lu submits, %lu records, %lu draws (%lu skipped)", slot,
              (unsigned long)q->submits, (unsigned long)q->records, (unsigned long)q->draws,
              (unsigned long)q->skipped_draws);
@@ -19697,6 +19748,15 @@ static void fp_pass_log(uint64_t n)
                  : g_render_cond_mode == O2N_RENDER_COND_OFF ? "off"
                                                              : "alternate");
     }
+    if (g_inval_data + g_inval_full || g_data_inval_mode != O2N_DATA_INVALIDATE_OFF) {
+        O2N_INFO("frame pacing: the runtime's shader cache invalidations %lu.%lu a frame, %lu.%lu "
+                 "of them without the instruction cache (gpu_data_invalidate %s, now %s)",
+                 X10((g_inval_data + g_inval_full) * 10 / n), X10(g_inval_data * 10 / n),
+                 g_data_inval_mode == O2N_DATA_INVALIDATE_OFF         ? "off"
+                 : g_data_inval_mode == O2N_DATA_INVALIDATE_ALTERNATE ? "alternate"
+                                                                      : "on",
+                 g_data_inval ? "on" : "off");
+    }
     if (g_fa_mode != O2N_FRAME_AHEAD_OFF) {
         /* The three ops that settled most. */
         char ops[96];
@@ -20984,6 +21044,10 @@ static void fp_window_log(void)
     g_rc_sets = 0;
     if (g_render_cond_mode == O2N_RENDER_COND_ALTERNATE && ALT_FLIP()) {
         g_render_cond = !g_render_cond;
+    }
+    g_inval_data = g_inval_full = 0;
+    if (g_data_inval_mode == O2N_DATA_INVALIDATE_ALTERNATE && ALT_FLIP()) {
+        g_data_inval = !g_data_inval;
     }
     g_fold_cand = g_fold_draws = g_fold_copies = g_fold_none = 0;
     memset(g_fold_kept, 0, sizeof(g_fold_kept));
