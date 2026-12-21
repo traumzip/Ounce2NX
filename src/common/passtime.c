@@ -528,7 +528,7 @@ uint16_t o2n_dt_find(O2nDrawTable *t, uint8_t pass, uint64_t vs, uint64_t ps, ui
 }
 
 bool o2n_dt_charge(O2nDrawTable *t, const uint64_t *ts, const uint16_t *ent, const bool *start,
-                   uint32_t n, const uint64_t *const *ctr, uint64_t *busy)
+                   const bool *wait, uint32_t n, const uint64_t *const *ctr, uint64_t *busy)
 {
     *busy = 0;
     if (!n || !ts[n - 1]) {
@@ -557,6 +557,10 @@ bool o2n_dt_charge(O2nDrawTable *t, const uint64_t *ts, const uint16_t *ent, con
         O2nDrawEnt *e = &t->e[i];
         e->ticks += ts[k + 1] - ts[k];
         e->draws++;
+        if (wait && wait[k]) {
+            e->waited++;
+            e->wait_ticks += ts[k + 1] - ts[k];
+        }
         for (uint32_t c = 0; ctr && c < O2N_DT_CTRS; c++) {
             if (ctr[c] && ctr[c][k + 1] >= ctr[c][k]) {
                 e->ctr[c] += ctr[c][k + 1] - ctr[c][k];
@@ -617,6 +621,8 @@ uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[256], uint64_t
         out[k].entries++;
         out[k].ticks += e->ticks;
         out[k].draws += e->draws;
+        out[k].waited += e->waited;
+        out[k].wait_ticks += e->wait_ticks;
         for (uint32_t c = 0; c < O2N_DT_CTRS; c++) {
             out[k].ctr[c] += e->ctr[c];
         }
@@ -637,7 +643,7 @@ void o2n_dt_reset(O2nDrawTable *t, uint64_t keep_after)
 {
     for (uint32_t i = 0; i < O2N_DT_ENTRIES; i++) {
         O2nDrawEnt *e = &t->e[i];
-        e->ticks = e->draws = 0;
+        e->ticks = e->draws = e->waited = e->wait_ticks = 0;
         memset(e->ctr, 0, sizeof(e->ctr));
         if (e->used && e->last < keep_after) {
             e->used = false;
