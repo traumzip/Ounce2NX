@@ -1527,6 +1527,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "and '-', at most 7 bytes)",
              O2N_GAME_INFO_NAME, gi->language_bad_line);
     }
+    if (gi->cpu_boost_bad_line) {
+        FAIL("%s line %u: cpu_boost_mode must be fastload or off", O2N_GAME_INFO_NAME,
+             gi->cpu_boost_bad_line);
+    }
     if (gi->game_log_bad_line) {
         FAIL("%s line %u: game_log must be '<module>+0x<offset> 0x<first word> [note]' (at most "
              "%u lines)",
@@ -2400,6 +2404,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->language[0]) {
         O2N_INFO("%s: the game is told its language is %s (language)", O2N_GAME_INFO_NAME,
                  gi->language);
+    }
+    o2n_ipc_set_cpu_boost(!gi->cpu_boost_off);
+    if (gi->cpu_boost_off) {
+        O2N_INFO("%s: the game's CPU boost request goes to am as Disabled, so the GPU keeps "
+                 "its clock (cpu_boost_mode off)",
+                 O2N_GAME_INFO_NAME);
     }
     o2n_stall_set_dumps(gi->stall_dump, gi->stall_dump_count);
     o2n_game_log_set_peeks(gi->stall_dump, gi->stall_dump_count);
