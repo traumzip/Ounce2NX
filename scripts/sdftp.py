@@ -1109,6 +1109,18 @@ def read_max_aniso(path, opts):
     return ([plain] if plain else []) + ["@%s %s" % kv for kv in by_opt.items()]
 
 
+def read_bsd_share(path):
+    """The profile's 'bsd_share_sessions = off|on' value, or None."""
+    lines = read_key_lines(path, "bsd_share_sessions")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on"):
+        die("%s: bsd_share_sessions must be off or on" % at)
+    return v
+
+
 def read_caller_priority(path):
     """The profile's 'caller_priority = current|own' value, or None."""
     lines = read_key_lines(path, "caller_priority")
@@ -2108,6 +2120,11 @@ def ini_text(profile, exefs=None):
                  "# their option is on (docs/profile.md).\n")
         info += "".join("gpu_max_anisotropy = %s\n" % v for v in aniso)
         print("game.ini: gpu_max_anisotropy = %s" % ", ".join(aniso))
+    bs = read_bsd_share(profile)
+    if bs:
+        info += "# Whether the game's cloned socket sessions share one (docs/profile.md).\n"
+        info += "bsd_share_sessions = %s\n" % bs
+        print("game.ini: bsd_share_sessions = %s" % bs)
     pr = read_caller_priority(profile)
     if pr:
         info += "# The priority a game thread gets back after a wait for the graphics service.\n"

@@ -165,6 +165,23 @@ old behaviour:
 caller_priority = current
 ```
 
+## Shared socket sessions
+
+A game's SDK opens the console's socket service and clones that session
+several times, so that its threads can use sockets side by side. The
+service has a fixed number of sessions for all programs, and when none is
+left the whole console stops with a fatal error. If a game does that,
+often with another network program running (an FTP server), this line lets
+its clones share one session:
+
+```
+bsd_share_sessions = on
+```
+
+The default is `off`. With `on`, the game's socket calls run one at a time:
+one that waits for data holds the others back, so online or local play may
+stall. It opens and allows no network use.
+
 ## Several updates
 
 A profile can cover more than one update of a game. Each update gets a

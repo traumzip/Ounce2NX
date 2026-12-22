@@ -1805,6 +1805,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "3600",
              O2N_GAME_INFO_NAME, gi->stall_samples_bad_line);
     }
+    if (gi->bsd_share_bad_line) {
+        FAIL("%s line %u: bsd_share_sessions must be off or on", O2N_GAME_INFO_NAME,
+             gi->bsd_share_bad_line);
+    }
     if (gi->caller_prio_bad_line) {
         FAIL("%s line %u: caller_priority must be current or own", O2N_GAME_INFO_NAME,
              gi->caller_prio_bad_line);
@@ -2386,6 +2390,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ro_set_patches(g_b.nro_patches, g_b.nro_patch_count, boot_text, &g_b.text);
     o2n_ro_set_entries(gi->game_log, gi->game_log_count, g_probes, g_probe_n);
     o2n_ipc_set_language(gi->language);
+    o2n_ipc_set_bsd_share(gi->bsd_share);
+    if (gi->bsd_share) {
+        O2N_INFO("%s: the game's clones of a bsd:s or bsd:u session share that session "
+                 "(bsd_share_sessions on)",
+                 O2N_GAME_INFO_NAME);
+    }
     o2n_ipc_set_readable(o2n_gate_readable);
     o2n_ipc_set_writable(o2n_gate_writable);
     o2n_ipc_set_scratch(o2n_gpu_arena_alloc, ipc_scratch_free);

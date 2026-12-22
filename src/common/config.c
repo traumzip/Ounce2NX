@@ -1702,6 +1702,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->scene_fxaa_bad_line) {
                 gi->scene_fxaa_bad_line = lineno;
             }
+        } else if (strcmp(key, "bsd_share_sessions") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->bsd_share = on == 1;
+            } else if (!gi->bsd_share_bad_line) {
+                gi->bsd_share_bad_line = lineno;
+            }
         } else if (strcmp(key, "caller_priority") == 0) {
             static const char *const k_pr[] = {"current", "own"};
             int i2 = lookup(val, k_pr, 2);

@@ -966,6 +966,14 @@ typedef struct {
     bool scene_fxaa;
     uint32_t scene_fxaa_opt;
     uint32_t scene_fxaa_bad_line;
+    /* bsd_share_sessions = off | on (off): the clones the game asks of its
+       bsd:s or bsd:u session are answered with that same session (ipc.c
+       fs_clone), so the game holds one session of bsdsocket instead of one
+       per clone. Its socket calls then run one at a time: a blocking one
+       holds the others back. An invalid line sets bsd_share_bad_line; the
+       boot refuses. */
+    bool bsd_share;
+    uint32_t bsd_share_bad_line;
     /* caller_priority = current | own (own): the priority a game thread
        gets back after a wait for the graphics service thread, during which
        it runs a step higher (gfx.c boost_caller). own: the one the game gave

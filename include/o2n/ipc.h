@@ -215,6 +215,11 @@ void o2n_ipc_set_ro(O2nIpcFn serve, O2nIpcRunFn run, uint32_t timeout_ms);
    The console's answer is logged once either way. */
 void o2n_ipc_set_language(const char *code);
 
+/* Boot, before the game runs: whether clones of a bsd:s or bsd:u session are
+   answered with the same session (game.ini bsd_share_sessions). Off, the
+   default: they go to bsdsocket, one session each. */
+void o2n_ipc_set_bsd_share(bool on);
+
 /* The check that game memory may be read (the gate's o2n_gate_readable),
    for the argument bytes in the library applet log. NULL, the default and
    the host's: the log gives sizes only. */
