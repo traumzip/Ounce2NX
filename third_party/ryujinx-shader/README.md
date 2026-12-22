@@ -180,6 +180,15 @@ Marked `Ounce2NX:` in the code.
   indices passes the texture index and sampler index before the mip level.
   The GLSL generator consumes both indices before reading the mip level,
   which previously ran past the two entries in the operand type table.
+- `Translation/HelperFunctionManager.cs`: the HMMA helper
+  (`GenerateHmma16816F16`) computes its four outputs in one loop over the
+  eight words of k instead of unrolling it. Each output keeps its
+  multiply-adds in the same order. Unrolled, its body took about 150
+  temporaries, and GLSL inlines it at every call: shaders with many HMMAs
+  (agl's NDSR upscaler networks, about 190 each) needed more temporaries
+  than the 65,472 TGSI can index, and uam refused them. The helper's name,
+  arguments and shared-memory block are unchanged, so nxnative's Metal
+  build, which replaces its body, is not affected.
 
 ## How it is used
 
