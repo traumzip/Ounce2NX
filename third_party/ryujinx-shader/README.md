@@ -180,6 +180,20 @@ Marked `Ounce2NX:` in the code.
   indices passes the texture index and sampler index before the mip level.
   The GLSL generator consumes both indices before reading the mip level,
   which previously ran past the two entries in the operand type table.
+- `IGpuAccessor.cs`, `Translation/Transforms/TexturePass.cs`: a host query,
+  `QueryHostSupportsNonConstantSampleOffset` (default: the answer of
+  `QueryHostSupportsNonConstantTextureOffset`), for one offset from a
+  register on a lookup other than a gather. GLSL's `texelFetchOffset`,
+  `textureOffset`, `textureLodOffset` and `textureGradOffset` take a
+  constant offset only, so uam refused such shaders ("parameter `in
+  offset' must be a constant expression"); only `textureGatherOffset` takes
+  a register. o2n_xlate answers false for GLSL, so upstream's emulation adds
+  the offset to the coordinates instead. That is exact for a texel fetch.
+  For a sample it is an approximation: the offset is divided by the
+  texture's size at the level `textureQueryLod` gives in pixel shaders, and
+  at the base level in other stages (also when the lookup names a level),
+  so it can land on other texels than the hardware's offset would. Constant
+  offsets and gathers are not changed.
 
 ## How it is used
 
