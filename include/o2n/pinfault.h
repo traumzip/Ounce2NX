@@ -21,8 +21,8 @@
  * O2N_PIN_POLL_NS. The pinned thread waits up to 3 s, holding the
  * exception entry meanwhile, then takes the crash path; a fault the helpers
  * cannot handle (outside the lazy heap, or the map failed) is logged by a
- * helper first, since the crash path's own SVCs are refused to a pinned
- * thread. A map that must wait for memory usually ends there: the
+ * helper first; the crash path then lets the thread go (its counter to 0,
+ * SynchronizePreemptionState) before libnx's entry writes the report. A map that must wait for memory usually ends there: the
  * supervisor's reclaim pass may be starved by the pinned thread or blocked
  * pausing it.
  */
