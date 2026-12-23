@@ -244,6 +244,32 @@ static void *arena_alloc(size_t align, size_t size)
     return p;
 }
 
+/* A block of the program or texture table (1024 entries, never freed):
+   from the GPU arena, zeroed, else from the runtime heap. The runtime heap
+   is fixed (O2N_LAUNCHER_HEAP) and fills up in long play; a table block
+   that cannot be made there fails nvnProgramSetShaders or nvnTextureInit,
+   and a game that uses the program or texture anyway crashes. The arena
+   grows on demand (lazy memory only; without it this is the heap's calloc
+   as before). what: "program" or "texture", for the log. */
+static void *table_block(size_t size, const char *what)
+{
+    void *p = arena_alloc(64, size);
+    if (p) {
+        memset(p, 0, size); /* arena memory may have been used before */
+    } else {
+        p = calloc(1, size);
+    }
+    if (!p) {
+        struct mallinfo mi = mallinfo();
+        O2N_ERR("NVN: a %s table block (%lu KiB) could not be made: the GPU arena and the runtime "
+                "heap are full (heap: %lu KiB from the system, %lu KiB in use, %lu KiB free "
+                "inside it)",
+                what, (unsigned long)(size >> 10), (unsigned long)(mi.arena >> 10),
+                (unsigned long)(mi.uordblks >> 10), (unsigned long)(mi.fordblks >> 10));
+    }
+    return p;
+}
+
 /* Gives the arena's free end back to the system, in GPU_ARENA_STEP steps
    (after a big-scratch queue is released). */
 static void arena_trim(void)
@@ -387,6 +413,28 @@ static bool side_free(void *p)
 
 static uint64_t g_dk_allocs; /* deko3d allocations that succeeded */
 
+/* Memory from the runtime heap, or from the GPU arena when the heap has no
+   room. The runtime heap is fixed (O2N_LAUNCHER_HEAP) and, after long play,
+   can be full or left in holes too small for a request: it never gets
+   smaller. A failed deko3d allocation fails the object deko3d was making,
+   and a failed shader read leaves the shader out. dk_free takes back both
+   kinds. */
+static uint64_t g_heap_spills;
+
+static void *heap_or_arena(size_t align, size_t size)
+{
+    void *p = memalign(align < 16 ? 16 : align, size);
+    if (!p && (p = arena_alloc(align, size)) != NULL) {
+        const uint64_t n = __atomic_add_fetch(&g_heap_spills, 1, __ATOMIC_RELAXED);
+        if (n <= 4 || !(n & (n - 1))) {
+            O2N_INFO("NVN: the runtime heap had no room for 0x%lx bytes: they are in the GPU arena "
+                     "(%lu times so far)",
+                     (unsigned long)size, (unsigned long)n);
+        }
+    }
+    return p;
+}
+
 static DkResult dk_alloc(void *user, size_t align, size_t size, void **out)
 {
     (void)user;
@@ -398,7 +446,7 @@ static DkResult dk_alloc(void *user, size_t align, size_t size, void **out)
         p = arena_alloc(align, size);
     }
     if (!p) {
-        p = memalign(align < 16 ? 16 : align, size);
+        p = heap_or_arena(align, size);
     }
     if (!p) {
         O2N_ERR("NVN: deko3d allocation of 0x%lx bytes failed", (unsigned long)size);
@@ -2057,14 +2105,14 @@ static NvnShader *load_shader(uint64_t key)
     uint8_t *buf = pf_take(src, e->size);
     bool read_ok = buf != NULL;
     if (!buf) {
-        buf = malloc(e->size);
+        buf = heap_or_arena(16, e->size);
         read_ok = buf && fseek(part->f, (long)e->off, SEEK_SET) == 0 &&
                   fread(buf, 1, e->size, part->f) == e->size;
     }
     g_ld_read_ticks += armGetSystemTick() - t0;
     if (!read_ok) {
         O2N_ERR("NVN: shader %016lx: pack read failed", (unsigned long)key);
-        free(buf);
+        dk_free(NULL, buf);
         return NULL;
     }
     const O2nPackEntry *pe = (const O2nPackEntry *)buf;
@@ -2078,12 +2126,12 @@ static NvnShader *load_shader(uint64_t key)
         dh->magic != O2N_DKSH_MAGIC ||
         dh->program_count != 1 || (uint64_t)dh->control_size + dh->code_size > e->size - hdr) {
         O2N_ERR("NVN: shader %016lx: bad pack entry", (unsigned long)key);
-        free(buf);
+        dk_free(NULL, buf);
         return NULL;
     }
     if (pe->dk_stage > DkStage_Compute) {
         O2N_ERR("NVN: shader %016lx: stage %u in the pack", (unsigned long)key, pe->dk_stage);
-        free(buf);
+        dk_free(NULL, buf);
         return NULL;
     }
     /* The module's program header: type, entrypoint, num_gprs, constbuf1
@@ -2100,7 +2148,7 @@ static NvnShader *load_shader(uint64_t key)
                     (unsigned long)key, scratch, g_queue_scratch, BIG_SCRATCH_MAX,
                     g_shaders_scratch == 8 ? " (later ones are counted only)" : "");
         }
-        free(buf);
+        dk_free(NULL, buf);
         return NULL;
     }
     if (big) {
@@ -2127,7 +2175,7 @@ static NvnShader *load_shader(uint64_t key)
     uint32_t off;
     if (!s || !code_alloc(dh->code_size, &mb, &off)) {
         free(s);
-        free(buf);
+        dk_free(NULL, buf);
         return NULL;
     }
     memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, buf + hdr + dh->control_size, dh->code_size);
@@ -2139,7 +2187,7 @@ static NvnShader *load_shader(uint64_t key)
     if (g_dk_errors != err0 || !dkShaderIsValid(&s->shader)) {
         O2N_ERR("NVN: shader %016lx: deko3d refused it", (unsigned long)key);
         free(s);
-        free(buf);
+        dk_free(NULL, buf);
         return NULL;
     }
     s->dk_stage = pe->dk_stage;
@@ -2182,7 +2230,7 @@ static NvnShader *load_shader(uint64_t key)
     if (s->nsbuf && g_sbuf_nfix) {
         sbuf_fix_apply(s);
     }
-    free(buf);
+    dk_free(NULL, buf);
     g_shaders_loaded++;
     if (g_fix_open && part == &g_packs[0]) {
         g_shaders_fix++;
@@ -5882,7 +5930,7 @@ static uint32_t tex_init(NvnCall *c)
         NvnTexHost *blk = g_nvn.tex[b];
         if (!blk) {
             o2n_spin_unlock(&g_nvn.lock);
-            blk = calloc(NVN_TEX_BLOCK, sizeof(NvnTexHost));
+            blk = table_block((size_t)NVN_TEX_BLOCK * sizeof(NvnTexHost), "texture");
             o2n_spin_lock(&g_nvn.lock);
             if (!blk) {
                 break;
@@ -23401,7 +23449,7 @@ static uint32_t service_call(NvnCall *c)
     case NC_PROG_BLOCK: {
         uint32_t b = (uint32_t)c->a[0];
         if (b < NVN_PROG_BLOCKS && !g_nvn.prog[b]) {
-            NvnProgHost *blk = calloc(NVN_PROG_BLOCK, sizeof(NvnProgHost));
+            NvnProgHost *blk = table_block((size_t)NVN_PROG_BLOCK * sizeof(NvnProgHost), "program");
             if (blk) {
                 __atomic_store_n(&g_nvn.prog[b], blk, __ATOMIC_RELEASE);
             } else {
