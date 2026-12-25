@@ -19799,7 +19799,7 @@ static uint32_t device_reset(void)
     g_probe_armed = g_probe_failed = false;
     /* Every block and queue made on the device goes with it: the start-up
        self-test closes its device and the game's is a new one, so anything
-       kept from the first (such as the texel read queue) is freed memory. */
+       kept from the first (such as the texel queue) is freed memory. */
     texel_fini();
     stall_queue_fini();
     bk_flush(&g_bk_st.gone_low);
@@ -25961,13 +25961,13 @@ bool o2n_nvn_serve_early(void)
    nvn.c bl_cpu_read). The rows (packed, as the calls take them) go through a
    staging block and a GPU copy, which is then waited for: the NVN calls are
    synchronous.
-   A write goes on the first live queue, ordered after its earlier submits.
-   A read goes on a queue of its own (texel_queue), so it waits for the copy
-   only: NVN's ReadTexels is a CPU read of the texture's memory,
-   after the game has waited for the GPU work that wrote it, and nothing
-   orders it after the work the game queued since. On the first live queue
-   the copy would wait for all of that: on a GPU-bound frame, a frame or
-   more of work. */
+   Reads and writes go on a queue of their own (texel_queue), so they wait
+   for the copy only: NVN's ReadTexels and WriteTexels are CPU accesses to
+   the texture's memory, after the game has waited for the GPU work that
+   used it, and nothing orders them after the work the game queued since.
+   On the first live queue the copy would wait for all of that: on a
+   GPU-bound frame, a frame or more of work, and for good when that work
+   waits for an event the game signals only after the call returns. */
 #define TEXEL_STAGING_MAX (32u << 20)
 #define TEXEL_CMDMEM 0x4000u /* one copy's commands */
 static DkMemBlock g_texel_mb;
@@ -25977,10 +25977,10 @@ static DkCmdBuf g_texel_cb;
 static DkMemBlock g_texel_cmd;
 static bool g_texel_q_tried, g_texel_q_bad;
 
-/* The texel read queue, made at the first read: copies only (no graphics or
-   compute, so no scratch or zcull memory), high priority so the GPU switches
-   to it soon while the game queues are busy. False: none, the read uses the
-   first live queue. */
+/* The texel queue, made at the first texel read or write: copies only (no
+   graphics or compute, so no scratch or zcull memory), high priority so the
+   GPU switches to it soon while the game queues are busy. False: none, the
+   copy uses the first live queue. */
 static bool texel_queue(void)
 {
     if (g_texel_q || g_texel_q_tried) {
@@ -26004,7 +26004,7 @@ static bool texel_queue(void)
         /* deko3d reports a failed queue through diagAbortWithResult. */
         NvnGuard g;
         if (GUARD_TRY(&g)) {
-            guard_log("dkQueueCreate (texel read queue)");
+            guard_log("dkQueueCreate (texel queue)");
             g_texel_q = NULL;
         } else {
             g_texel_q = dkQueueCreate(&qm);
@@ -26012,12 +26012,12 @@ static bool texel_queue(void)
         }
     }
     if (!g_texel_q) {
-        O2N_ERR("NVN: the texel read queue could not be made: block-linear texel reads wait for "
-                "the first game queue's work");
+        O2N_ERR("NVN: the texel queue could not be made: block-linear texel reads and writes "
+                "wait for the first game queue's work");
         return false;
     }
-    O2N_INFO("NVN: texel read queue made (copies only, high priority): block-linear texel "
-             "reads wait for their copy only, not for the game queues' work");
+    O2N_INFO("NVN: texel queue made (copies only, high priority): block-linear texel reads "
+             "and writes wait for their copy only, not for the game queues' work");
     return true;
 }
 
@@ -26049,7 +26049,7 @@ static void texel_fini(void)
 
 /* With diagnostics, a queue nothing is sent to, made with the device: at a
    GPU stall the run watchdog sends it one fence (o2n_nvn_stall_probe).
-   Copies only, like the texel read queue: no scratch or zcull memory. */
+   Copies only, like the texel queue: no scratch or zcull memory. */
 static DkQueue g_stall_q;
 static bool g_stall_probed;
 
@@ -26221,17 +26221,30 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     DkCopyBuf b = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0}; /* packed rows */
     DkImageRect r = rect(rg);
     r.z += view_slice(&t);
-    if (read && texel_queue()) {
+    /* Writes too: on the Switch 2 a texel write is a CPU write that waits
+       for no queue. Waiting here for the first game queue to go idle hung
+       one game for good: that queue waited for an event the game signals
+       only after its texel write returns. */
+    if (texel_queue()) {
         dkCmdBufClear(g_texel_cb); /* back to the start of its memory */
-        dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
+        if (read) {
+            dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
+        } else {
+            dkCmdBufCopyBufferToImage(g_texel_cb, &b, &v, &r, 0);
+            /* Later sampling must not hit texture cache lines from before. */
+            dkCmdBufBarrier(g_texel_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+        }
         dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
         dkQueueWaitIdle(g_texel_q);
         if (dkQueueIsInErrorState(g_texel_q)) {
             g_texel_q_bad = true;
-            O2N_ERR("NVN: the texel read queue failed (a GPU fault) copying texture %u: this "
-                    "read fails, later ones go on the first game queue",
-                    slot);
+            O2N_ERR("NVN: the texel queue failed (a GPU fault) copying %s texture %u: this "
+                    "copy fails, later ones go on the first game queue",
+                    read ? "from" : "into", slot);
             return k_fail;
+        }
+        if (!read) {
+            return 0;
         }
         memcpy(dst, stg, total);
         if (raw && raw_src && raw_len) {
