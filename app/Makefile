@@ -32,6 +32,8 @@ APP_TITLE   := Ounce2NX game runtime
 # The GPU command submission ioctl is wrapped to ask again while the driver
 # is busy, as the Switch 1 SDK does, and to keep the driver's result of a
 # refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
+# The channel set-up ioctl is wrapped to give the game's first queue room for
+# more entries than libnx's 2048 (nvn_dk.c GPFIFO_MOST).
 # The append of a submission entry is wrapped to hand the driver at most
 # KICK_ENTRIES at a time (nvn_dk.c), not libnx's 2040.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
@@ -43,6 +45,7 @@ APP_TITLE   := Ounce2NX game runtime
 DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
                  -Wl,--wrap=nvGpuChannelAppendEntry \
+                 -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the

@@ -15,3 +15,21 @@
  		m_ctrlChunkFree = m_ctrlChunkCur;
  		m_ctrlChunkCur = nullptr;
  	}
+@@ -131,8 +137,17 @@
+ 	return m_cmdPos;
+ }
+ 
++// Ounce2NX: true while indirect draws may be read ahead by the GPU (their
++// arguments were written long before; nvn_dk.c indirect_ahead). NoPrefetch
++// makes its command reader run dry and start again at every such draw.
++extern "C" {
++	bool o2n_dk_read_ahead = false;
++}
++
+ bool CmdBuf::appendRawGpfifoEntry(DkGpuAddr iova, uint32_t numCmds, uint32_t flags)
+ {
++	if (o2n_dk_read_ahead)
++		flags &= ~uint32_t(CtrlCmdGpfifoEntry::NoPrefetch);
+ 	if (m_ctrlGpfifo)
+ 	{
+ 		if (flags == CtrlCmdGpfifoEntry::AutoKick && m_ctrlGpfifo->arg)
