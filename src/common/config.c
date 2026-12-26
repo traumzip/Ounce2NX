@@ -1625,8 +1625,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->sync_ahead_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_frame_ahead") == 0) {
-            static const char *const k_fa[] = {"off", "on", "alternate"};
-            int i2 = lookup(val, k_fa, 3);
+            static const char *const k_fa[] = {"off", "on", "alternate", "late"};
+            int i2 = lookup(val, k_fa, 4);
             if (i2 >= 0) {
                 gi->frame_ahead = (uint32_t)i2;
             } else if (!gi->frame_ahead_bad_line) {

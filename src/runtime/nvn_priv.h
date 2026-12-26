@@ -612,6 +612,9 @@ uint32_t o2n_nvn_feed_pick(uint64_t *ticks);
    before, and service calls that waited for the GPU first, with their
    ticks. */
 extern uint32_t g_nvn_sync_pub[NVN_MAX_QUEUES]; /* fences published per queue (sync_publish) */
+/* gpu_frame_ahead = late: the GPU has passed the scene of the frame whose
+   fence ran last. Any thread. */
+bool o2n_nvn_fa_scene_passed(void);
 extern uint32_t g_nvn_fa_on, g_nvn_fa_slot, g_nvn_fa_pending, g_nvn_fa_seq, g_nvn_fa_val;
 extern volatile uint32_t *g_nvn_fa_sem;
 extern uint64_t g_nvn_fa_answers, g_nvn_fa_prev_waits, g_nvn_fa_settles, g_nvn_fa_settle_ticks,

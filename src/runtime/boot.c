@@ -1230,6 +1230,13 @@ static void readback_status(void)
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
+    if (g_o2n_gfx.fast & O2N_FAST_CORES) {
+        /* Its rounds go before the game's threads: off the core that the
+           game's main thread cannot leave. */
+        const u32 others = 7u & ~(1u << g_o2n_gate.main_core);
+        const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, __builtin_ctz(others), others);
+        O2N_INFO("supervisor: cores 0x%x (0x%x)", others, rc);
+    }
     o2n_gate_note_own_thread("supervisor", envGetMainThreadHandle());
     run_wd_start();
     /* Above the supervisor, as the run watchdog: the relief must not wait
@@ -1573,6 +1580,17 @@ static void focus_changed(int focus)
     }
 }
 
+/* Whether game.ini offers the option name and it is on. */
+static bool option_is_on(const O2nGameInfo *gi, const O2nConfig *cfg, const char *name)
+{
+    for (uint32_t k = 0; k < gi->option_count; k++) {
+        if (strcmp(gi->option[k].name, name) == 0) {
+            return o2n_option_on(gi, cfg, k, NULL);
+        }
+    }
+    return false;
+}
+
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              const O2nBootHooks *hooks, char *err, size_t errsz)
 {
@@ -1673,6 +1691,29 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         O2N_INFO("option %s: %s (%s), %u patch(es): %s", gi->option[k].name, on ? "on" : "off",
                  chosen ? "settings" : "default", n, gi->option[k].label);
+        static const struct {
+            const char *name;
+            uint32_t bits;
+        } k_fast[] = {
+            {"fast_half", O2N_FAST_HALF | O2N_FAST_QUARTER},
+            {"fast_shaders", O2N_FAST_SHADERS},
+            {"fast_plants", O2N_FAST_PLANTS},
+            {"fast_smoke", O2N_FAST_SMOKE},
+            {"fast_hidden", O2N_FAST_HIDDEN | O2N_FAST_READ},
+            {"fast_merge", O2N_FAST_MERGE},
+            {"fast_code", O2N_FAST_CODE},
+            {"fast_lists", O2N_FAST_LISTS | O2N_FAST_FLOW | O2N_FAST_CLEARS},
+            {"fast_ahead", O2N_FAST_AHEAD | O2N_FAST_CORES},
+        };
+        for (uint32_t i = 0; i < O2N_ARRAY_SIZE(k_fast); i++) {
+            if (strcmp(gi->option[k].name, k_fast[i].name) == 0) {
+                g_o2n_gfx.fast_options = true;
+                g_o2n_gfx.fast |= on ? k_fast[i].bits : 0;
+            }
+        }
+    }
+    if (g_o2n_gfx.fast_options) {
+        O2N_INFO("faster scene drawing: 0x%x (o2n/gfx.h O2N_FAST_*)", g_o2n_gfx.fast);
     }
     if (gi->romfs_hide_bad_line) {
         FAIL("%s line %u: romfs_hide must be a path relative to the romfs folder ('dir/file', "
@@ -1849,7 +1890,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->async_submit_bad_line);
     }
     if (gi->frame_ahead_bad_line) {
-        FAIL("%s line %u: gpu_frame_ahead must be off, on or alternate", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: gpu_frame_ahead must be off, on, alternate or late", O2N_GAME_INFO_NAME,
              gi->frame_ahead_bad_line);
     }
     if (gi->sync_ahead_bad_line) {
@@ -2835,13 +2876,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->sync_ahead == O2N_SYNC_AHEAD_ON ? "" : ", in turns (alternate)",
                  gi->sync_ahead == O2N_SYNC_AHEAD_ON ? "on" : "alternate");
     }
-    o2n_nvn_set_frame_ahead(gi->frame_ahead);
-    if (gi->frame_ahead != O2N_FRAME_AHEAD_OFF) {
+    const bool ahead_off = g_o2n_gfx.fast_options && !(g_o2n_gfx.fast & O2N_FAST_AHEAD);
+    o2n_nvn_set_frame_ahead(ahead_off ? O2N_FRAME_AHEAD_OFF : gi->frame_ahead);
+    if (gi->frame_ahead != O2N_FRAME_AHEAD_OFF && !ahead_off) {
         O2N_INFO("%s: the game's frame fence wait is answered once the GPU has its frame and "
                  "passed the one before%s (gpu_frame_ahead %s)",
                  O2N_GAME_INFO_NAME,
-                 gi->frame_ahead == O2N_FRAME_AHEAD_ON ? "" : ", in turns (alternate)",
-                 gi->frame_ahead == O2N_FRAME_AHEAD_ON ? "on" : "alternate");
+                 gi->frame_ahead == O2N_FRAME_AHEAD_ON     ? ""
+                 : gi->frame_ahead == O2N_FRAME_AHEAD_LATE ? " and drawn its scene"
+                                                           : ", in turns (alternate)",
+                 gi->frame_ahead == O2N_FRAME_AHEAD_ON     ? "on"
+                 : gi->frame_ahead == O2N_FRAME_AHEAD_LATE ? "late"
+                                                           : "alternate");
     }
     o2n_nvn_set_clear_skip(gi->clear_skip);
     if (gi->clear_skip != O2N_CLEAR_SKIP_ON) {
@@ -2968,18 +3014,31 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME);
     }
     if (gi->present_wait) {
-        o2n_nvn_set_present_wait(gi->present_wait);
+        /* display makes the game wait at a frame's start until the GPU has
+           finished the frame before: it is there for a game that picks its
+           rate by the time from that wait to its frame's end. With the rate
+           taken from the time between frames nothing needs it, and it would
+           hold back the frame that gpu_frame_ahead lets start early. */
+        uint32_t wait = gi->present_wait;
+        if (wait == O2N_PRESENT_WAIT_DISPLAY && gi->frame_ahead != O2N_FRAME_AHEAD_OFF &&
+            !ahead_off && option_is_on(gi, cfg, "rate:unlocked")) {
+            wait = O2N_PRESENT_WAIT_GAME;
+            O2N_INFO("%s: gpu_present_wait display is game in this run: the game's frames start "
+                     "early (gpu_frame_ahead), at any rate (rate:unlocked)",
+                     O2N_GAME_INFO_NAME);
+        }
+        o2n_nvn_set_present_wait(wait);
         O2N_INFO("%s: gpu_present_wait %s: a present without a free swapchain image waits "
                  "while later work runs; the game waits for its window texture instead",
                  O2N_GAME_INFO_NAME,
-                 gi->present_wait == O2N_PRESENT_WAIT_GAME      ? "game"
-                 : gi->present_wait == O2N_PRESENT_WAIT_DISPLAY ? "display"
-                                                                : "alternate");
-        if (gi->present_wait != O2N_PRESENT_WAIT_GAME) {
+                 wait == O2N_PRESENT_WAIT_GAME      ? "game"
+                 : wait == O2N_PRESENT_WAIT_DISPLAY ? "display"
+                                                    : "alternate");
+        if (wait != O2N_PRESENT_WAIT_GAME) {
             O2N_INFO("%s: gpu_present_wait: that wait lasts until the display has let go of the "
                      "image the game's last present goes into%s",
                      O2N_GAME_INFO_NAME,
-                     gi->present_wait == O2N_PRESENT_WAIT_ALTERNATE
+                     wait == O2N_PRESENT_WAIT_ALTERNATE
                          ? ", in every other frame pacing summary's frames"
                          : "");
         }

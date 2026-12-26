@@ -112,6 +112,7 @@ typedef struct {
     VdPool pool[VD_MAX_POOL];
     VdFrame frm[VD_MAX_FRAMES];
     void *spt[VD_MAX_SPT]; /* armed sync point events */
+    void *fired[VD_MAX_SPT]; /* signalled since their last request */
     uint32_t work;         /* worker wake counter (address-waited) */
     uint32_t nseq;         /* notifier wake counter (address-waited) */
     bool worker_up;
@@ -130,6 +131,11 @@ extern VdState g_vd;
    events at once; else (the worker) they are left for the notifier, and the
    result says whether to wake it (vd_wake_notifier, after the lock). */
 bool vd_apply(VdDec *d, const O2nVdFilled *f, const O2nVdDropped *drop, int ev, bool sdk);
+/* The sync points already reached are left for the notifier (as with vd_apply,
+   sdk false). */
+bool vd_spt_reached(const VdDec *d);
+/* Those of d signalled once are left for the notifier once more; how many. */
+uint32_t vd_spt_again(const VdDec *d);
 void vd_wake_worker(void);
 void vd_wake_notifier(void);
 /* vdec_vpx.c, launcher thread at boot. */

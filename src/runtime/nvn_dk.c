@@ -15054,6 +15054,12 @@ static struct {
 } g_rp[2];
 
 static bool fp_split_end(NvnQueueHost *q);
+static void fa_scene_done(NvnQueueHost *q, uint32_t prog, uint32_t stage);
+static void fa_scene_end(NvnQueueHost *q);
+static bool fa_targets(const NvnQueueHost *q, const RecRenderTargets *r);
+static inline void fa_drew(void);
+static uint32_t g_pp_tail, g_pp_head; /* the presents that wait, below */
+static uint64_t g_fa_ends[2]; /* before the bloom, before the anti-aliasing */
 static bool fp_mark(NvnQueueHost *q, uint32_t kind);
 static void fp_mark_from(uint8_t from);
 
@@ -15776,6 +15782,19 @@ static inline __attribute__((always_inline)) void rec_head(NvnQueueHost *q, uint
        across dkCmdBufClear. */
     QueueRing *ring = &g_rings[q - g_nvn.queues];
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (op == OP_DRAW_IDX || op == OP_DRAW_IDX_INDIRECT) {
+        fa_drew();
+    } else if (op == OP_RENDER_TARGETS && fa_targets(q, pl)) {
+        fa_scene_end(q);
+    }
+    if ((op == OP_DISPATCH || op == OP_DRAW) &&
+        __atomic_load_n(&g_nvn_fa_on, __ATOMIC_RELAXED) == O2N_FRAME_AHEAD_LATE) {
+        if (op == OP_DISPATCH) {
+            fa_scene_done(q, rs->cprog, DkStage_Compute);
+        } else if (rs->have_rt && rs->last_rt.ncolor == 1) {
+            fa_scene_done(q, rs->gprog[DkStage_Fragment], DkStage_Fragment);
+        }
+    }
     if (g_split[qi].on && (q->records & 31) == 0) {
         uint64_t now = armGetSystemTick(), since = now - g_split[qi].t0;
         bool due = since >= (g_split[qi].n ? SPLIT_NEXT_TICKS : SPLIT_FIRST_TICKS);
@@ -19588,12 +19607,131 @@ static bool sync_ahead_free(const NvnCall *c)
    use alone (o2n/texkeep.h). */
 static uint32_t g_fa_mode;
 uint32_t g_nvn_fa_on;
+
+/* gpu_frame_ahead = late: the list that ended with the frame's scene, sent
+   before the game's anti-aliasing or upscale of it (the first pixel or
+   compute shader of the frame that a shader_swap replaces):
+   its queue + 1 and number, being replayed (g_fa_scene_*) and of the frame
+   whose fence ran last (g_fa_late: queue + 1 << 32 | number, 0 none). */
+static uint32_t g_fa_scene_q, g_fa_scene_seq;
+static uint64_t g_fa_late;
+
+/* The passes into the scene: two colour targets and a depth buffer, then
+   several with three and the same depth buffer. The last of them ends the
+   scene: as many had draws in each of the last two frames. */
+static struct {
+    uint32_t depth, gen;      /* the frame's depth buffer, the frame */
+    uint32_t color;           /* the first target of the first pass with three */
+    uint32_t passes, last[2]; /* with draws, in this frame and the last two */
+    bool drew;                /* into the targets bound */
+} g_fa_scene;
+
+static inline void fa_drew(void)
+{
+    g_fa_scene.drew = true;
+}
+
+/* Before other targets r are bound: were those bound until now the frame's
+   last pass into the scene? */
+static bool fa_targets(const NvnQueueHost *q, const RecRenderTargets *r)
+{
+    const NvnReplayState *rs = &q->rs;
+    const RecRenderTargets *was = &rs->last_rt;
+    const uint32_t gen = g_shown_gen + (g_pp_head - g_pp_tail);
+    const bool drew = g_fa_scene.drew;
+    bool end = false;
+    g_fa_scene.drew = false;
+    if (rs->unshown || __atomic_load_n(&g_nvn_fa_on, __ATOMIC_RELAXED) != O2N_FRAME_AHEAD_LATE) {
+        return false;
+    }
+    if (drew && g_fa_scene.depth && g_fa_scene.gen == gen && was->ncolor == 3 &&
+        was->depth.tex == g_fa_scene.depth) {
+        if (!g_fa_scene.color) {
+            g_fa_scene.color = was->color[0].tex;
+        }
+        end = was->color[0].tex == g_fa_scene.color &&
+              ++g_fa_scene.passes == g_fa_scene.last[0] &&
+              g_fa_scene.passes == g_fa_scene.last[1] && g_fa_scene.passes > 1;
+    }
+    if (r->ncolor == 2 && r->depth.tex && (g_fa_scene.gen != gen || !g_fa_scene.depth)) {
+        const NvnTexHost *z = nvn_tex_host(r->depth.tex);
+        if (z && z->ok && z->format == 0x34u && z->width >= 640 && z->height >= 360) {
+            g_fa_scene.last[1] = g_fa_scene.last[0];
+            g_fa_scene.last[0] = g_fa_scene.passes;
+            g_fa_scene.passes = g_fa_scene.color = 0;
+            g_fa_scene.depth = r->depth.tex;
+            g_fa_scene.gen = gen;
+        }
+    }
+    return end;
+}
+
+bool o2n_nvn_fa_scene_passed(void)
+{
+    const uint64_t v = __atomic_load_n(&g_fa_late, __ATOMIC_ACQUIRE);
+    return v && list_passed(&g_rings[(v >> 32) - 1u], (uint32_t)v) == 1;
+}
+
+/* The frame's scene is drawn up to here: the list ends (a record boundary),
+   and the game's next frame may start once the GPU has passed it. */
+static void fa_scene_end(NvnQueueHost *q)
+{
+    if (g_fa_scene_q) {
+        return;
+    }
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    list_split(q);
+    g_fa_scene_q = qi + 1u;
+    g_fa_scene_seq = g_rings[qi].seq - 1u;
+    g_fa_ends[0]++;
+}
+
+/* A compute job or a full-screen draw with program prog is next on q (a
+   record boundary). If it is the first to work on the finished scene, the
+   list ends here. */
+static void fa_scene_done(NvnQueueHost *q, uint32_t prog, uint32_t stage)
+{
+    if (g_fa_scene_q) {
+        return;
+    }
+    const NvnProgHost *p = nvn_prog_host(prog);
+    bool up = false;
+    for (uint32_t i = 0; p && p->state == 1 && i < p->n; i++) {
+        up |= p->sh[i]->dk_stage == stage && swap_key(p->sh[i]->key) != p->sh[i]->key;
+    }
+    if (!up) {
+        return;
+    }
+    fa_scene_end(q);
+    g_fa_ends[0]--;
+    g_fa_ends[1]++;
+}
+
+/* The fence of sync slot s runs: the game's wait for it may be answered
+   from here on. */
+static void fa_fence(uint32_t s)
+{
+    if (s != __atomic_load_n(&g_nvn_fa_slot, __ATOMIC_RELAXED)) {
+        return;
+    }
+    __atomic_store_n(&g_fa_late,
+                     g_fa_scene_q ? (uint64_t)g_fa_scene_q << 32 | g_fa_scene_seq : 0u,
+                     __ATOMIC_RELEASE);
+    g_fa_scene_q = 0;
+}
+
+static const char *fa_name(uint32_t on)
+{
+    return on == O2N_FRAME_AHEAD_ON ? "on" : on == O2N_FRAME_AHEAD_LATE ? "late" : "off";
+}
+
 uint64_t g_nvn_fa_settles, g_nvn_fa_settle_ticks;
 
 void o2n_nvn_set_frame_ahead(uint32_t mode)
 {
     g_fa_mode = mode;
-    __atomic_store_n(&g_nvn_fa_on, mode == O2N_FRAME_AHEAD_ON ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_nvn_fa_on, mode == O2N_FRAME_AHEAD_ALTERNATE ? O2N_FRAME_AHEAD_OFF : mode,
+                     __ATOMIC_RELAXED);
 }
 
 static bool tex_init_rekinds(const NvnCall *c);
@@ -22654,8 +22792,12 @@ static void fp_pass_log(uint64_t n)
                  X10(__atomic_load_n(&g_nvn_fa_later, __ATOMIC_RELAXED) * 10 / n),
                  X10(g_nvn_fa_settles * 10 / n), on ? ops : "none",
                  X10(armTicksToNs(g_nvn_fa_settle_ticks) / 100000 / n),
-                 __atomic_load_n(&g_nvn_fa_on, __ATOMIC_RELAXED) ? "on" : "off",
-                 g_fa_mode == O2N_FRAME_AHEAD_ON ? "on" : "alternate");
+                 fa_name(__atomic_load_n(&g_nvn_fa_on, __ATOMIC_RELAXED)),
+                 g_fa_mode == O2N_FRAME_AHEAD_ALTERNATE ? "alternate" : fa_name(g_fa_mode));
+        O2N_INFO("frame pacing:   frames whose scene ended before the bloom %lu, before the "
+                 "anti-aliasing %lu (%u passes into the scene)",
+                 (unsigned long)g_fa_ends[0], (unsigned long)g_fa_ends[1], g_fa_scene.last[0]);
+        g_fa_ends[0] = g_fa_ends[1] = 0;
     }
     if (g_sync_ahead_mode != O2N_SYNC_AHEAD_OFF) {
         O2N_INFO("frame pacing: sync waits of frames not shown answered before the GPU had "
@@ -24525,6 +24667,12 @@ static void fp_read(uint64_t r)
     if (g_fp.w.frames >= FP_WINDOW) {
         fp_window_log();
     }
+    if (g_o2n_gfx.fast & O2N_FAST_CORES) {
+        /* From the first frame with a scene on: loading has other threads. */
+        if (__atomic_load_n(&g_o2n_main_tls, __ATOMIC_RELAXED)) {
+            o2n_gate_spread(O2N_SPREAD_ANY);
+        }
+    }
 }
 
 /* At each present of the game's (service thread). */
@@ -26382,6 +26530,7 @@ static uint32_t service_call(NvnCall *c)
             queue_flush(g_nvn.queues[q - 1].q);
             nvn_ft_service(NVN_FT_SV_FENCE, s, q);
             sync_publish(&g_nvn.syncs[s - 1], q - 1);
+            fa_fence(s);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
         }
         break;
