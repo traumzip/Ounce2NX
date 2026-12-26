@@ -12,6 +12,8 @@
 #include <switch.h>
 
 #include "o2n/arena.h"
+#include "o2n/gate.h"
+#include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/yuv.h"
 #include "vdec_priv.h"
@@ -154,7 +156,7 @@ static void codec_close(uint32_t k)
 static bool codec_open(VdDec *d, uint32_t k)
 {
     const char *name = k_codec[d->codec];
-    vpx_codec_dec_cfg_t cfg = {.threads = O2N_VPX_THREADS, .w = d->w, .h = d->h};
+    vpx_codec_dec_cfg_t cfg = {.threads = o2n_vpx_threads(), .w = d->w, .h = d->h};
     vpx_codec_iface_t *iface = d->codec == VD_VP8 ? vpx_codec_vp8_dx() : vpx_codec_vp9_dx();
     vpx_codec_err_t e = vpx_codec_dec_init(&g_vpx[k], iface, &cfg, 0);
     if (e) {
@@ -177,7 +179,7 @@ static bool codec_open(VdDec *d, uint32_t k)
     }
     g_vpx_on[k] = true;
     O2N_INFO("vdec: decoder %u: libvpx %s, %s decoder, %d threads", d->key & 0xff,
-             vpx_codec_version_str(), name, O2N_VPX_THREADS);
+             vpx_codec_version_str(), name, (int)cfg.threads);
     return true;
 }
 
@@ -216,7 +218,16 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     if (p->size && (g_vpx_on[k] || codec_open(d, k))) {
         uint64_t t0 = now_ns();
         vpx_image_t *last = NULL;
-        if (vpx_codec_decode(&g_vpx[k], d->in[slot], (unsigned)p->size, NULL, 0)) {
+        vpx_codec_err_t e = vpx_codec_decode(&g_vpx[k], d->in[slot], (unsigned)p->size, NULL, 0);
+        if (e && o2n_vpx_no_thread()) {
+            /* Again without threads: a movie without a picture stops some
+               games. */
+            codec_close(k);
+            if (codec_open(d, k)) {
+                e = vpx_codec_decode(&g_vpx[k], d->in[slot], (unsigned)p->size, NULL, 0);
+            }
+        }
+        if (e && g_vpx_on[k]) {
             if (!(d->once & W_ONCE_DECODE)) {
                 d->once |= W_ONCE_DECODE;
                 const char *det = vpx_codec_error_detail(&g_vpx[k]);
@@ -224,7 +235,7 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
                         d->key & 0xff, k_codec[d->codec], (unsigned long)p->size,
                         vpx_codec_error(&g_vpx[k]), det ? det : "");
             }
-        } else {
+        } else if (!e) {
             vpx_codec_iter_t it = NULL;
             vpx_image_t *im;
             while ((im = vpx_codec_get_frame(&g_vpx[k], &it))) {

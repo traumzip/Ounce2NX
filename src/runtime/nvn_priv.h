@@ -103,6 +103,21 @@ enum {
     OP_COUNT
 };
 
+/* The objects a recording draws, noted while the game records it (nvn_dk.c,
+   "objects the last frame's depth hides"): c the command buffer, on the game's
+   thread. o2n_ol_end puts the note's place into the list's last record. Only
+   called while g_o2n_ol_on. */
+extern bool g_o2n_ol_on;
+void o2n_ol_begin(const O2nNvnCmd *c);
+void o2n_ol_targets(const O2nNvnCmd *c, uint32_t depth, uint32_t ncolor);
+void o2n_ol_program(const O2nNvnCmd *c, uint32_t prog, uint32_t stages);
+void o2n_ol_ubo(const O2nNvnCmd *c, uint32_t slot, uint64_t addr, uint64_t size);
+void o2n_ol_vbuf(const O2nNvnCmd *c, uint64_t addr, uint64_t size);
+void o2n_ol_draw(const O2nNvnCmd *c);
+void o2n_ol_call(const O2nNvnCmd *c, uint64_t handle, bool copied);
+void o2n_ol_end(O2nNvnCmd *c);
+void o2n_ol_ended(const O2nNvnCmd *c, uint64_t handle);
+
 /* gpu_timestamps (O2N_TS_*), for nvnDeviceGetTimestampInNanoseconds. */
 uint32_t o2n_nvn_ts_mode(void);
 
@@ -904,6 +919,7 @@ typedef struct {
        nvn_dk.c vtx_check: a draw whose attributes read a buffer slot with
        no buffer. */
     uint64_t vbuf_addr[16];
+    uint64_t vbuf0_size; /* of slot 0 */
     uint32_t vattr[32];
     uint32_t nvattr;
     /* vtx_check found these good: checked again only after an attribute
@@ -1037,7 +1053,8 @@ typedef struct {
     DkCmdBuf cb;
     NvnReplayState rs;
     uint64_t submits, records, draws, skipped_draws;
-    uint32_t scratch; /* per-warp scratch of the deko3d queue */
+    uint32_t scratch;    /* per-warp scratch graphics shaders have (gfx_scratch_grow) */
+    uint32_t cs_scratch; /* ... and compute shaders: the deko3d queue's */
     bool main;        /* the queue with the pack's graphics scratch (nvn_dk.c) */
     uint32_t in_error; /* the deko3d queue was in its error state at a submit
                           (nvnQueueGetError reads it on a game thread) */
