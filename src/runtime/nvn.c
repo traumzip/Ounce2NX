@@ -3498,7 +3498,8 @@ static int sync_wait_here(NvnSyncHost *h, uint64_t timeout, bool *waited)
        fence before it (the frame before): the game builds its next frame
        while the GPU draws this one, never more than one frame ahead. */
     const uint32_t me_slot = (uint32_t)(h - g_nvn.syncs) + 1u;
-    const bool fa = __atomic_load_n(&g_nvn_fa_on, __ATOMIC_RELAXED) &&
+    const uint32_t fa_on = __atomic_load_n(&g_nvn_fa_on, __ATOMIC_RELAXED);
+    const bool fa = fa_on &&
                     me_slot == __atomic_load_n(&g_nvn_fa_slot, __ATOMIC_RELAXED) &&
                     tls_self() == __atomic_load_n(&g_nvn_feed.win_tls, __ATOMIC_RELAXED);
     bool early = false, prev_waited = false;
@@ -3541,7 +3542,10 @@ static int sync_wait_here(NvnSyncHost *h, uint64_t timeout, bool *waited)
                 volatile uint32_t *ps = NULL;
                 uint32_t pv = 0;
                 bool later = false;
-                if (sync_prev_sem(h, &ps, &pv, &later) && (int32_t)(*ps - pv) >= 0) {
+                /* late: the GPU has also drawn this frame's scene; only its
+                   upscale and what the game draws over it are left. */
+                if (sync_prev_sem(h, &ps, &pv, &later) && (int32_t)(*ps - pv) >= 0 &&
+                    (fa_on != O2N_FRAME_AHEAD_LATE || o2n_nvn_fa_scene_passed())) {
                     early = true;
                     early_sem = sem;
                     early_val = val;
@@ -3726,7 +3730,9 @@ static int nvnSyncWait(const NvnSync *s, uint64_t timeout)
                 uint64_t tid = 0;
                 svcGetThreadId(&tid, CUR_THREAD_HANDLE);
                 __atomic_store_n(&g_nvn_feed.wait_tid, tid, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_o2n_main_tls, me, __ATOMIC_RELAXED);
             }
+            o2n_gate_spread_main();
             __atomic_store_n(&g_feed_ret, t1, __ATOMIC_RELEASE);
             __atomic_add_fetch(&g_nvn_feed.waits, 1, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_nvn_feed.wait_ticks, t1 - t0, __ATOMIC_RELAXED);

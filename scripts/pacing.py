@@ -11,7 +11,7 @@ for the GPU ("fence", the display's wait taken out) and what is left of the
 frame ("path": ms - window - fence, the CPU side), and, when the log has
 them, gpu_present_wait ("until": game or display), the game's own frame times
 (ms from the end of its waits to the end of its CPU part / to the GPU's end),
-gpu_frame_ahead's state (on/off), its early answers and the service calls
+gpu_frame_ahead's state (on/late/off), its early answers and the service calls
 that waited for the GPU first (a frame), compressed chunks brought back (ms a
 frame), starvation relief pauses, the GPU clock against the CPU clock
 (the smallest and largest GPU end minus present, ms), and lock_spin's state
@@ -41,7 +41,7 @@ FIELDS = {
                       r"([\d.]+) to the GPU's end"),
     "fa": re.compile(r"frame fence waits answered before the GPU had passed their fence ([\d.]+) a "
                      r"frame \(sync (\d+)\).*?; ([\d.]+) service\s+calls a frame waited for that GPU "
-                     r"work first.*?it was (on|off) in these frames"),
+                     r"work first.*?it was (on|late|off) in these frames"),
     "clk": re.compile(r"GPU clock: a frame's GPU end minus its present on the CPU clock "
                       r"(-?[\d.]+) to (-?[\d.]+) ms"),
     "ls": re.compile(r"([\d.]+) ms a frame checking on all threads; it was (on|off) in these "

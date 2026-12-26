@@ -1094,8 +1094,8 @@ def read_frame_ahead(path):
         return None
     at, v = lines[-1]
     v = v.strip()
-    if v not in ("off", "on", "alternate"):
-        die("%s: gpu_frame_ahead must be off, on or alternate" % at)
+    if v not in ("off", "on", "alternate", "late"):
+        die("%s: gpu_frame_ahead must be off, on, alternate or late" % at)
     return v
 
 

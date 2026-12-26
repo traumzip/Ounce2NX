@@ -163,12 +163,30 @@ static VdSpt *spt_of(void *e)
     return (VdSpt *)((uint8_t *)e + VD_SPT_OFF);
 }
 
+/* e was signalled (vd_spt_again). */
+static void spt_note(void *e)
+{
+    uint32_t at = VD_MAX_SPT;
+    for (uint32_t k = 0; k < VD_MAX_SPT; k++) {
+        if (g_vd.fired[k] == e) {
+            return;
+        }
+        at = !g_vd.fired[k] && at == VD_MAX_SPT ? k : at;
+    }
+    if (at < VD_MAX_SPT) {
+        g_vd.fired[at] = e;
+    }
+}
+
 /* e leaves the armed list, and a signal the worker left for it is dropped. */
 static void spt_unarm(void *e)
 {
     for (uint32_t k = 0; k < VD_MAX_SPT; k++) {
         if (g_vd.spt[k] == e) {
             g_vd.spt[k] = NULL;
+        }
+        if (g_vd.fired[k] == e) {
+            g_vd.fired[k] = NULL;
         }
     }
     spt_of(e)->armed = 0;
@@ -218,6 +236,7 @@ static void notify_pending(void)
         if (e && spt_of(e)->sig) {
             spt_of(e)->sig = 0;
             g_vd.spt[k] = NULL;
+            spt_note(e);
             event_do(e, O2N_VD_EV_SIGNAL);
         }
     }
@@ -306,12 +325,43 @@ static bool spt_fire(const VdDec *d, uint32_t idx, bool sdk)
             s->armed = 0;
             if (sdk) {
                 g_vd.spt[k] = NULL;
+                spt_note(e);
                 event_do(e, O2N_VD_EV_SIGNAL);
             } else {
                 s->sig = 1;
                 left = true;
             }
         }
+    }
+    return left;
+}
+
+uint32_t vd_spt_again(const VdDec *d)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < VD_MAX_SPT; i++) {
+        void *e = g_vd.fired[i];
+        if (!e || spt_of(e)->want[1] != d->key) {
+            continue;
+        }
+        for (uint32_t k = 0; k < VD_MAX_SPT; k++) {
+            if (!g_vd.spt[k]) {
+                g_vd.spt[k] = e;
+                spt_of(e)->armed = 0;
+                spt_of(e)->sig = 1;
+                n++;
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+bool vd_spt_reached(const VdDec *d)
+{
+    bool left = false;
+    for (uint32_t i = 0; i < O2N_VD_BUFS; i++) {
+        left |= spt_fire(d, i, false);
     }
     return left;
 }
@@ -506,6 +556,9 @@ static uint32_t hk_fin(void *t)
     /* Sync point events still waiting on its buffers fire: its pictures will
        not come (a sync handle of a decoder that is gone is reached). */
     for (uint32_t k = 0; k < VD_MAX_SPT; k++) {
+        if (g_vd.fired[k] && spt_of(g_vd.fired[k])->want[1] == d->key) {
+            g_vd.fired[k] = NULL;
+        }
         void *e = g_vd.spt[k];
         if (e && spt_of(e)->want[1] == d->key) {
             spt_of(e)->armed = 0;
@@ -1128,6 +1181,7 @@ static uint32_t hk_spt_request(void *e, const VdSync *want)
         }
     }
     if (st != 0 || full) {
+        spt_note(e);
         event_do(e, O2N_VD_EV_SIGNAL);
     }
     o2n_spin_unlock(&g_vd.lk);

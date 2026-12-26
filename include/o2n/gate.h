@@ -174,6 +174,27 @@ int32_t o2n_gate_own_priority(uint64_t *tid);
 /* The game core number a thread asked for when the gate folded it (3 and
    up), or -1: its console cores are the ones it asked for. */
 int32_t o2n_gate_vcore_of(uint64_t tid);
+/* Where the threads run that the game pins to one core of 1 and up
+   (fast_ahead). The drawing thread (gfx_service.c) sits on core 3 above
+   every game thread, so a game worker pinned to that core waits for as long
+   as a frame's commands are being sent, and the main thread waits for the
+   worker.
+   OFF: on the core the game asked for (folded).
+   MAIN: those of its core 3 on the main thread's core, where they run while
+   the main thread waits.
+   ANY: the workers (the main thread's priority, one more or less) on
+   whichever core is idle, still telling the game the core it asked for.
+   With MAIN and ANY the main thread runs above the workers. Any thread. */
+enum { O2N_SPREAD_OFF, O2N_SPREAD_MAIN, O2N_SPREAD_ANY };
+void o2n_gate_spread(uint32_t mode);
+/* The game's main thread itself, each frame: takes the priority the mode
+   asks for. */
+void o2n_gate_spread_main(void);
+/* The main thread's yields that became a 2 us spin; only grows. */
+extern uint64_t g_o2n_main_spins;
+/* A movie decoder of the game's is open: its main thread sleeps at yields as ever. */
+extern uint32_t g_o2n_movie_on;
+
 /* Game yields (SleepThread 0, -1, -2) and timed sleeps the gate passed on,
    and the time the timed sleeps asked for, in ns; all only grow. */
 typedef struct {
@@ -200,6 +221,8 @@ extern O2nFrameWaits g_o2n_frame_waits;
    and its SVC time, added up the same way (the frame pacing report). */
 extern uint64_t g_o2n_feed_tls;
 extern O2nFrameWaits g_o2n_feed_waits;
+/* The thread that waits for the frame fence. */
+extern uint64_t g_o2n_main_tls;
 
 /* Where the game mapped its first shared memory of O2N_HID_SHMEM_SIZE bytes,
    the size of the HID service's (the controllers' states; libnx

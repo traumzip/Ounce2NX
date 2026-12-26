@@ -35,7 +35,7 @@
 #define WORKER_STACK (1u << 20)
 #define VPX_STACK (512u << 10)
 #define WORKER_PRIO 0x2C /* the game's default thread priority */
-#define WORKER_CORES 0x7
+#define WORKER_CORES 0x6 /* core 0: the main thread of most games */
 #define BIG_VPX_ALLOC (256u << 10)
 #define REPORT_PACKETS 300
 
@@ -292,7 +292,7 @@ static int vt_reset(VPxWorker *w)
     mutexInit(&im->m);
     condvarInit(&im->c);
     w->impl_ = im;
-    int core = (int)(g_vt_next++ % 3);
+    int core = 1 + (int)(g_vt_next++ % 2);
     Result rc = threadCreate(&im->t, vt_loop, w, NULL, VPX_STACK, WORKER_PRIO, core);
     if (R_SUCCEEDED(rc)) {
         svcSetThreadCoreMask(im->t.handle, -3, WORKER_CORES); /* keep the ideal core */
@@ -575,7 +575,7 @@ bool o2n_movie_worker_start(void)
     }
     Result rc = threadCreate(&g_worker, worker_main, NULL, NULL, WORKER_STACK, WORKER_PRIO, -2);
     if (R_SUCCEEDED(rc)) {
-        svcSetThreadCoreMask(g_worker.handle, -3, WORKER_CORES);
+        svcSetThreadCoreMask(g_worker.handle, 1, WORKER_CORES);
         rc = threadStart(&g_worker);
         if (R_FAILED(rc)) {
             threadClose(&g_worker);

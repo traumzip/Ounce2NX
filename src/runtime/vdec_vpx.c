@@ -12,6 +12,8 @@
 #include <switch.h>
 
 #include "o2n/arena.h"
+#include "o2n/gate.h"
+#include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/yuv.h"
 #include "vdec_priv.h"
@@ -23,7 +25,8 @@
 /* The same stack as the movie decoder's worker, from the newlib heap. */
 #define WORKER_STACK (1u << 20)
 #define WORKER_PRIO 0x2C /* the game's default thread priority */
-#define WORKER_CORES 0x7
+#define PACE_NS 11000000ull
+#define WORKER_CORES 0x6 /* core 0: the main thread of most games */
 #define REPORT_PACKETS 600
 #define IN_MIN (64u << 10)
 
@@ -211,6 +214,7 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     if (reopen) {
         codec_close(k); /* a new stream starts at the next key frame */
     }
+    const uint64_t began = now_ns();
     uint32_t pic = O2N_VD_NO_PIC;
     uint16_t pw = 0, ph = 0;
     if (p->size && (g_vpx_on[k] || codec_open(d, k))) {
@@ -273,6 +277,13 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
         } else {
             d->nopic++;
         }
+    }
+    /* A small movie's pictures come at a steady pace: decoded in 3 ms each,
+       several were there before the game's player had started its clock again
+       at a loop, and it stopped (at 11 ms each it never did). */
+    const uint64_t took = now_ns() - began;
+    if (pic != O2N_VD_NO_PIC && pw <= 640 && took < PACE_NS) {
+        svcSleepThread((s64)(PACE_NS - took));
     }
     O2nVdFilled f = {.n = 0};
     O2nVdDropped drop = {.n = 0};
@@ -389,6 +400,65 @@ static void do_request(VdDec *d, uint32_t k, uint32_t req)
     svcSignalToAddress(&d->req, SignalType_Signal, 0, -1);
 }
 
+/* Nothing came for 250 ms (a look). A decoder with room in the middle of a
+   movie: its ready event is signalled again, a few times only, as the player
+   may count the signals (vdec_core.c, ready). A full one whose pictures nobody
+   takes for a second: the sync points already reached are signalled again. A
+   movie that loops stopped for good both ways. */
+static void nudge(void)
+{
+    static struct {
+        uint64_t submits, pictures;
+        uint32_t looks;
+    } last[VD_MAX_DEC];
+    static uint32_t logged;
+    bool post = false;
+    for (uint32_t k = 0; k < VD_MAX_DEC; k++) {
+        VdDec *d = &g_vd.dec[k];
+        o2n_spin_lock(&g_vd.lk);
+        const O2nVdCore c = d->c;
+        const uint32_t key = d->key;
+        if (c.submits != last[k].submits || c.pictures != last[k].pictures) {
+            last[k].submits = c.submits;
+            last[k].pictures = c.pictures;
+            last[k].looks = 0;
+        }
+        const uint32_t look = ++last[k].looks;
+        const bool on = key && !d->quit && c.submits, room = o2n_vd_pending(&c) < O2N_VD_READY;
+        const bool now = on && (room ? look <= 8u : look % 4u == 0 && look <= 16u);
+        uint32_t again = 0;
+        if (now) {
+            const O2nVdFilled none = {.n = 0};
+            const O2nVdDropped nodrop = {.n = 0};
+            if (room) {
+                post |= vd_apply(d, &none, &nodrop, O2N_VD_EV_SIGNAL, false);
+            } else {
+                again = vd_spt_again(d);
+                post |= again != 0;
+            }
+            post |= vd_spt_reached(d);
+        }
+        o2n_spin_unlock(&g_vd.lk);
+        if (now && look <= 4u && (room ? look == 1u : true) && logged < 16u) {
+            logged++;
+            uint32_t filled = 0, reg = 0;
+            for (uint32_t b = 0; b < O2N_VD_BUFS; b++) {
+                filled += c.buf[b].filled;
+                reg += c.buf[b].reg;
+            }
+            O2N_INFO("vdec: decoder %u: %s for %u ms after %lu packets, %lu pictures; signalled "
+                     "again (%u sync points; %u queued, %u held, %u of %u buffers filled, %u to "
+                     "fill, %u to acquire)",
+                     key & 0xff, room ? "no packet" : "no picture taken", look * 250u,
+                     (unsigned long)c.submits, (unsigned long)c.pictures, again, (unsigned)c.qcount,
+                     (unsigned)c.nheld, filled, reg, (unsigned)c.pcount, (unsigned)c.fcount);
+        }
+    }
+    if (post) {
+        vd_wake_notifier();
+    }
+}
+
 static void worker_main(void *arg)
 {
     (void)arg;
@@ -416,7 +486,13 @@ static void worker_main(void *arg)
             }
         }
         if (!did) {
-            svcWaitForAddress(&g_vd.work, ArbitrationType_WaitIfEqual, (s32)seq, -1);
+            const bool any = any_decoder();
+            __atomic_store_n(&g_o2n_movie_on, any, __ATOMIC_RELAXED);
+            const Result rc = svcWaitForAddress(&g_vd.work, ArbitrationType_WaitIfEqual, (s32)seq,
+                                                any ? 250000000 : -1);
+            if (any && R_VALUE(rc) == KERNELRESULT(TimedOut)) {
+                nudge();
+            }
         }
     }
 }
@@ -425,7 +501,7 @@ bool vd_worker_start(void)
 {
     Result rc = threadCreate(&g_worker, worker_main, NULL, NULL, WORKER_STACK, WORKER_PRIO, -2);
     if (R_SUCCEEDED(rc)) {
-        svcSetThreadCoreMask(g_worker.handle, -3, WORKER_CORES);
+        svcSetThreadCoreMask(g_worker.handle, 1, WORKER_CORES);
         rc = threadStart(&g_worker);
         if (R_FAILED(rc)) {
             threadClose(&g_worker);
