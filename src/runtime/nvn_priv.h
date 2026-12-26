@@ -487,6 +487,9 @@ typedef struct {
        memory: 0 not looked at yet, 1 none does, 2 one does. */
     uint32_t tex_gen, watched;
     uint8_t lone;
+    /* Service thread: the part that has held render targets, from the first
+       to the end of the last (rt_hi 0: none; nvn_dk.c tb_first). */
+    int64_t rt_lo, rt_hi;
     /* Virtual pools (nvn_vpool.c): the GPU range and its mapped runs, or,
        when the boot self-test found no working page mapping, the physical
        pool this one is aliased onto (alias: its slot; flags then lack
@@ -665,6 +668,7 @@ typedef struct {
        its views start from (o2n_nvn_view). */
     uint8_t swizzle[4], has_swizzle, dsmode;
     uint8_t samples, target; /* the texture's (multisample resolves) */
+    uint8_t rt; /* it lies where render targets have been (nvn_dk.c tb_first) */
     /* Levels left out (NvnTex cut, texture_size): img is the chain from that
        level on, and width and height are that level's. */
     uint8_t cut;
@@ -1014,6 +1018,18 @@ typedef struct {
        for them and invalidates the texture cache (nvn_dk.c
        OP_RENDER_TARGETS: gpu_target_barrier). */
     uint8_t rt_written;
+    /* fast_lists (nvn_dk.c tb_targets), since the last wait for what was
+       drawn: tb_left: a pass was left with no wait behind it; tb_d, tb_nd:
+       the textures drawn, tb_r, tb_nr: those read; tb_full: there were more.
+       tb_mask: each stage's slots with a texture that is followed (images
+       from TB_IMAGE on), tb_tex: which; tb_gen: g_tb_gen when they were all
+       looked at. tb_any: a separate texture was bound, which these do not
+       follow. */
+    uint8_t tb_left, tb_full, tb_any, tb_nd, tb_nr;
+    uint32_t tb_d[24], tb_r[24];
+    uint32_t tb_gen;
+    uint64_t tb_mask[NVN_STAGES];
+    uint32_t tb_tex[NVN_STAGES][40];
     /* A draw went into last_rt that nvn_dk.c ck_drawn has not seen yet. */
     uint8_t rt_drawn;
     /* The colour state's logic op and the channel masks (4 bits a target)
@@ -1025,6 +1041,10 @@ typedef struct {
        these, past which the GPU writes nothing. */
     uint8_t rt_n, rt_ds;
     uint32_t clip_w, clip_h;
+    /* The game's whole colour state (OP_COLOR). */
+    uint32_t game_color;
+    /* More than one sample a pixel, or coverage made of alpha (OP_MULTISAMPLE). */
+    bool more_samples;
     /* State a frame not shown set and the GPU has not got yet (nvn_dk.c
        held_send): empty outside such a submit. */
     O2nHeld held;
@@ -1045,6 +1065,9 @@ typedef struct {
        since its last barrier that waits for it, and the bits of the game
        barriers since that work. Service thread. */
     bool cs_open;
+    /* The next indirect draw waits until the GPU has read all commands before
+       it (indirect_ahead): work since the last one may write its arguments. */
+    bool ind_wait;
     uint32_t cs_bits;
     uint64_t cs_keys[8]; /* the open stretch's distinct compute shaders (the first 8) */
     uint8_t cs_nkeys;
@@ -1145,6 +1168,16 @@ static inline NvnTexHost *nvn_tex_host(uint32_t slot)
     }
     NvnTexHost *b = __atomic_load_n(&g_nvn.tex[(slot - 1) / NVN_TEX_BLOCK], __ATOMIC_ACQUIRE);
     return b ? &b[(slot - 1) % NVN_TEX_BLOCK] : 0;
+}
+
+/* Does it lie in the part of its pool that has held render targets? */
+static inline bool nvn_tex_rt(const NvnTexHost *h)
+{
+    if (!h->used || !h->pool) {
+        return false;
+    }
+    const NvnPoolHost *p = &g_nvn.pools[h->pool - 1];
+    return h->poff < p->rt_hi && h->poff + (int64_t)h->bytes > p->rt_lo;
 }
 
 static inline NvnProgHost *nvn_prog_host(uint32_t slot)
