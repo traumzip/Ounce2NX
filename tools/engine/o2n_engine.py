@@ -3698,6 +3698,18 @@ def chosen_pack_advice(folder, pack):
     return None
 
 
+FAST_ADVICE = "The faster shaders are not built yet. The rest is kept"
+
+
+def fast_missing(folder, pack):
+    """Whether the game's faster shaders (o2n_shbuild.py fast_missing) still
+    have to be made: a build makes only them when nothing else changed."""
+    try:
+        return bool(shbuild_mod().fast_missing(pack, profile_dir(folder)))
+    except Exception:  # a broken checkout: no advice rather than no state
+        return False
+
+
 def pack_state(info, folder):
     """(ok, detail) of the game's shader pack: built by the app from this
     dump and these modules, or chosen by hand."""
@@ -3720,10 +3732,14 @@ def pack_state(info, folder):
             # A rebuild compiles only the shaders the new uam changes
             # (tools/shaders/uam/changes.json).
             return False, "The shader compiler has changed"
+        if fast_missing(folder, pack):
+            return False, FAST_ADVICE
         return True, pack
     advice = chosen_pack_advice(folder, pack)
     if advice:
         return False, advice
+    if fast_missing(folder, pack):
+        return False, FAST_ADVICE
     return True, pack
 
 
@@ -3907,6 +3923,8 @@ def copy_now(info, folder):
         # Only when it is there, so records made before the table stay equal.
         if os.path.isfile(os.path.join(pdir, sd.GSFOLD_NAME)):
             now["pack"].append(file_stamp(os.path.join(pdir, sd.GSFOLD_NAME)))
+        if os.path.isfile(os.path.join(pdir, sd.PACK_FAST_NAME)):
+            now["pack"].append(file_stamp(os.path.join(pdir, sd.PACK_FAST_NAME)))
         # The card gets it compressed: one copied before that is copied again.
         now["pack"].append("compressed")
     # The converted files go into the game data (sdftp.py push_romfs).
@@ -4123,6 +4141,8 @@ PROGRESS = [
      "compile", "sources", "Part 3 of 4, second version: compiling"),
     (re.compile(r"o2n_shpack: packed (\d+) of (\d+)"), "pack", "shaders",
      "Part 4 of 4, writing the pack"),
+    (re.compile(r"o2n_shbuild: faster versions: compiled (\d+) of (\d+)"), "compile", "shaders",
+     "Part 4 of 4, the faster versions"),
 ]
 SHADERS_FAILED = 3  # o2n_shbuild.py: some shaders did not build
 
@@ -4971,7 +4991,8 @@ LOCAL_PARTS = ("nsp", "pack", "work", "movies")
 LOCAL_TITLES = {"nsp": "Title", "pack": "Shader pack", "work": "Work files",
                 "movies": "Movie pack"}
 PACK_FILES = (["shaders.pack"] + ["shaders.%d.pack" % k for k in range(1, 8)] +
-              ["shaders.fix.pack", "shaders.sbuf", "shaders.gsfold", "shaders.uam.json"])
+              ["shaders.fix.pack", "shaders.fast.pack", "shaders.sbuf", "shaders.gsfold",
+               "shaders.uam.json"])
 
 
 def app_folders(folder):

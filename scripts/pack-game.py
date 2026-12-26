@@ -600,7 +600,8 @@ PACKED_SLACK = 256 << 20
 # when it changed since the build (the desktop app's engine).
 PACKED_PARTS = (("version", "the game's version"), ("stamp", "the game's patches"),
                 ("code", "the game code"), ("romfs", "the game data"), ("dlc", "the DLC"),
-                ("shaders", "the shader pack"), ("movies", "the movie pack"),
+                ("shaders", "the shader pack"), ("fast", "the faster shaders"),
+                ("movies", "the movie pack"),
                 ("network", "frame generation"),
                 ("settings_app", "the settings app"), ("runtime_version", "Ounce2NX"))
 
@@ -679,12 +680,13 @@ def packed_record(profile, repo=None, without_shaders=False, strict=True, networ
                 for d in sd.profile_dlc(prof)[1] if d["on"]]
 
     pack = os.path.expanduser(prof.get("shader_pack") or "")
-    shaders = None
+    shaders = fast = None
     if pack and os.path.isfile(pack) and not without_shaders:
         pdir = os.path.dirname(os.path.abspath(pack))
         shaders = [os.path.abspath(pack)] + [file_stamp(p) for p in sd.pack_parts(pack)]
         shaders += [file_stamp(os.path.join(pdir, n)) for n in
                     (sd.PACK_FIX_NAME, sd.SBUF_NAME, sd.GSFOLD_NAME)]
+        fast = file_stamp(os.path.join(pdir, sd.PACK_FAST_NAME))
     movies = [os.path.expanduser(prof.get(k) or "") for k in ("movie_pack", "pictures")]
     movies = [x for m in movies if m and os.path.isfile(m)
               for x in (os.path.abspath(m), file_stamp(m))]
@@ -699,6 +701,7 @@ def packed_record(profile, repo=None, without_shaders=False, strict=True, networ
         "romfs": os.path.abspath(romfs) if romfs and os.path.isdir(romfs) else None,
         "dlc": part(dlc) if have else None,
         "shaders": shaders,
+        "fast": fast,
         "movies": movies or None,
         "network": None if network is None or not part(lambda: offers_frame_generation(profile))
         else sha256_of(network) if network else "",
@@ -729,7 +732,8 @@ def packed_changes(old, new):
 BASE_EXT = ".base"
 BASE_MAGIC = b"O2NBASE1"
 # The parts (packed_record) that only a full title can change. Of the shader
-# files, the fix pack and the two tables go into an update, the packs do not.
+# files, the fix pack, the two tables and the fast pack go into an update, the
+# packs do not.
 FULL_PARTS = ("version", "code", "romfs", "dlc", "movies")
 SMALL_SHADER_FILES = 3  # the last ones of the record's "shaders"
 
@@ -834,7 +838,8 @@ def stage_update(profile, sd_prof, root, info, files, network, shaders):
     sd = sdftp_mod()
     folder = sd_prof["folder"]
     game = "%s/%s" % (PACKED_DIR, PACKED_GAME)
-    small = [sd.PACK_FIX_NAME, sd.SBUF_NAME, sd.GSFOLD_NAME] if shaders else []
+    small = [sd.PACK_FIX_NAME, sd.SBUF_NAME, sd.GSFOLD_NAME,
+             sd.PACK_FAST_NAME] if shaders else []
     listed = "%s/%s" % (game, o2n_card.FILES_NAME)
     new = {listed, "%s/game.ini" % game, "%s/%s" % (PACKED_DIR, PACKED_NAME),
            "%s/%s" % (PACKED_DIR, PACKED_NRO), "%s/%s" % (PACKED_DIR, PACKED_NETWORK)}
@@ -852,6 +857,7 @@ def stage_update(profile, sd_prof, root, info, files, network, shaders):
     if shaders:
         for push in (sd.push_sbuf, sd.push_gsfold, sd.push_fix):
             push(card, sd_prof, False)
+        sd.push_fast(card, sd_prof)
     # The list of the game's top files: as it was, but for these.
     rows = o2n_card.parse_files(info.get("files", "").encode("utf-8"))
     if rows is not None:
