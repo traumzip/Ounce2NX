@@ -184,9 +184,21 @@ typedef struct {
 extern O2nGateSleeps g_o2n_gate_sleeps;
 /* The runtime's own threads, for the frame pacing CPU line: a name (a
    string literal) and a thread handle that stays open. */
-#define O2N_GATE_OWN_MAX 8u
+#define O2N_GATE_OWN_MAX 10u
 void o2n_gate_note_own_thread(const char *name, uint32_t handle);
 uint32_t o2n_gate_own_threads(const char **names, uint32_t *handles, uint32_t max);
+/* Before such a thread ends and its handle is closed. */
+void o2n_gate_forget_own_thread(uint32_t handle);
+
+/* Threads the application may still make: 96 in all, the game's, the
+   runtime's and libvpx's (a big number if the kernel does not tell). */
+int32_t o2n_threads_left(void);
+/* Threads of the runtime that end when others are short of them
+   (g_o2n_threads_spare, how many run now), once g_o2n_threads_want is set. */
+extern uint32_t g_o2n_threads_spare, g_o2n_threads_want;
+/* Room for n more threads: asks the spare ones to end if there is none and
+   waits for them, 300 ms at most. Any thread. */
+bool o2n_threads_need(int32_t n);
 /* "WaitSynchronization" etc., or "?" */
 const char *o2n_gate_svc_name(uint32_t n);
 

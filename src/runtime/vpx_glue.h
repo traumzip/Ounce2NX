@@ -17,6 +17,14 @@
 #define O2N_VPX_THREADS 3
 #define O2N_VPX_FB_MAX 24
 
+/* The threads a new decoder may use: O2N_VPX_THREADS, or 1 (libvpx then makes
+   none) while the application is short of threads or after one of libvpx's
+   could not be made. */
+unsigned o2n_vpx_threads(void);
+/* libvpx could not make a thread since the last o2n_vpx_threads: its decoder
+   refuses every packet and has to be made again. */
+bool o2n_vpx_no_thread(void);
+
 typedef struct {
     uint8_t *p;
     size_t size;

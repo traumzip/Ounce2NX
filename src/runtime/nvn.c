@@ -7175,12 +7175,21 @@ static void nvnCommandBufferBeginRecording(O2nNvnCmd *c)
 {
     ft_count(FT_REC_BEGIN);
     o2n_nvn_cmd_begin(c);
+    if (__builtin_expect(g_o2n_ol_on, 0)) {
+        o2n_ol_begin(c);
+    }
 }
 
 static uint64_t nvnCommandBufferEndRecording(O2nNvnCmd *c)
 {
     ft_count(FT_REC_END);
+    if (__builtin_expect(g_o2n_ol_on, 0)) {
+        o2n_ol_end(c);
+    }
     uint64_t h = o2n_nvn_cmd_end(c);
+    if (__builtin_expect(g_o2n_ol_on, 0)) {
+        o2n_ol_ended(c, h);
+    }
     if (!h) {
         ONCE("NVN: a recording ended with no control memory for its end; handle 0");
     }
@@ -7271,6 +7280,9 @@ static void nvnCommandBufferSetRenderTargets(O2nNvnCmd *c, int n, const NvnTex *
     target(&r->depth, dt, dv);
     for (int i = 0; i < 8; i++) {
         target(&r->color[i], i < n && ct ? ct[i] : 0, i < n && cv ? cv[i] : 0);
+    }
+    if (__builtin_expect(g_o2n_ol_on, 0)) {
+        o2n_ol_targets(c, r->depth.tex, r->ncolor);
     }
 }
 
@@ -7392,6 +7404,9 @@ static void nvnCommandBufferBindProgram(O2nNvnCmd *c, const NvnProg *p, int stag
     }
     r->prog = p && p->magic == NVN_PROG_MAGIC ? p->slot : 0;
     r->stages = (uint32_t)stages;
+    if (__builtin_expect(g_o2n_ol_on, 0)) {
+        o2n_ol_program(c, r->prog, r->stages);
+    }
 }
 
 static void put_buffer(O2nNvnCmd *c, uint32_t op, int st, int i, uint64_t a, size_t n)
@@ -7408,6 +7423,13 @@ static void put_buffer(O2nNvnCmd *c, uint32_t op, int st, int i, uint64_t a, siz
     r->slot = (uint32_t)i;
     r->addr = game_buf_addr(a, n, what[k], &noted[k]);
     r->size = n;
+    if (__builtin_expect(g_o2n_ol_on, 0)) {
+        if (op == OP_UBO && st == NVN_STAGE_VERTEX && (uint32_t)i < 3) {
+            o2n_ol_ubo(c, (uint32_t)i, r->addr, r->size);
+        } else if (op == OP_VBUF && i == 0) {
+            o2n_ol_vbuf(c, r->addr, r->size);
+        }
+    }
 }
 
 static void nvnCommandBufferBindUniformBuffer(O2nNvnCmd *c, int st, int i, uint64_t a, size_t n)
@@ -7669,6 +7691,9 @@ static void put_draw_idx(O2nNvnCmd *c, int pr, int it, int n, uint64_t ib, int b
     r->base_instance = (uint32_t)bi;
     r->instances = (uint32_t)inst;
     r->ib = ib;
+    if (__builtin_expect(g_o2n_ol_on, 0)) {
+        o2n_ol_draw(c);
+    }
 }
 
 static void nvnCommandBufferDrawElements(O2nNvnCmd *c, int pr, int it, int n, uint64_t ib)
@@ -7711,6 +7736,9 @@ static void nvnCommandBufferDrawElementsIndirect(O2nNvnCmd *c, int pr, int it, u
         r->ib = game_idx_addr(ib, ind_idx_bytes(ib, ind, it, 1, 20),
                               "indirect draw's index buffer", &g_noted_ind_ib);
         r->indirect = game_buf_addr(ind, 20, "indirect draw's arguments", &g_noted_ind);
+        if (__builtin_expect(g_o2n_ol_on, 0)) {
+            o2n_ol_draw(c);
+        }
     }
 }
 
@@ -8252,6 +8280,9 @@ static void bind_buffers_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, 
         }
         r->stage = (uint32_t)st;
         r->slot = (uint32_t)(first + i);
+        if (__builtin_expect(g_o2n_ol_on, 0) && op == OP_UBO && st == NVN_STAGE_VERTEX && r->slot < 3) {
+            o2n_ol_ubo(c, r->slot, 0, 0); /* known at the submit only */
+        }
     }
 }
 
@@ -8842,6 +8873,9 @@ static void nvnCommandBufferWaitEvent(O2nNvnCmd *c, const NvnEvent *e, int mode,
 static void nvnCommandBufferCallCommands(O2nNvnCmd *c, int n, const uint64_t *h)
 {
     for (int i = 0; h && i < n; i++) {
+        if (__builtin_expect(g_o2n_ol_on, 0)) {
+            o2n_ol_call(c, h[i], false);
+        }
         if (!o2n_nvn_cmd_call(c, h[i])) {
             ONCE("NVN: CallCommands: handle 0x%lx could not be called (a bad list or no control "
                  "memory)",
@@ -8853,6 +8887,9 @@ static void nvnCommandBufferCallCommands(O2nNvnCmd *c, int n, const uint64_t *h)
 static void nvnCommandBufferCopyCommands(O2nNvnCmd *c, int n, const uint64_t *h)
 {
     for (int i = 0; h && i < n; i++) {
+        if (__builtin_expect(g_o2n_ol_on, 0)) {
+            o2n_ol_call(c, h[i], true);
+        }
         if (!o2n_nvn_cmd_copy(c, h[i], OP_DEFER)) {
             ONCE("NVN: CopyCommands: handle 0x%lx could not be copied (a bad list or no command "
                  "memory)",

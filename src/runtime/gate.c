@@ -675,8 +675,57 @@ static const char *g_own_names[O2N_GATE_OWN_MAX];
 static uint32_t g_own_handles[O2N_GATE_OWN_MAX];
 static uint32_t g_own_n;
 
+void o2n_gate_forget_own_thread(uint32_t handle)
+{
+    for (uint32_t i = 0; i < O2N_GATE_OWN_MAX; i++) {
+        uint32_t h = handle;
+        __atomic_compare_exchange_n(&g_own_handles[i], &h, 0, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED);
+    }
+}
+
+uint32_t g_o2n_threads_spare, g_o2n_threads_want;
+
+int32_t o2n_threads_left(void)
+{
+    u64 h = 0;
+    s64 cur = 0, max = 0;
+    if (R_FAILED(svcGetInfo(&h, InfoType_ResourceLimit, INVALID_HANDLE, 0)) || !h) {
+        return 1000;
+    }
+    bool ok = R_SUCCEEDED(svcGetResourceLimitCurrentValue(&cur, (Handle)h,
+                                                          LimitableResource_Threads)) &&
+              R_SUCCEEDED(svcGetResourceLimitLimitValue(&max, (Handle)h,
+                                                        LimitableResource_Threads));
+    svcCloseHandle((Handle)h);
+    return ok ? (int32_t)(max - cur) : 1000;
+}
+
+bool o2n_threads_need(int32_t n)
+{
+    int32_t left = o2n_threads_left();
+    for (int i = 0; left < n && i < 300; i++) {
+        if (!__atomic_load_n(&g_o2n_threads_spare, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        __atomic_store_n(&g_o2n_threads_want, 1, __ATOMIC_RELEASE);
+        svcSleepThread(1000000);
+        left = o2n_threads_left();
+    }
+    return left >= n;
+}
+
 void o2n_gate_note_own_thread(const char *name, uint32_t handle)
 {
+    for (uint32_t i = 0; i < O2N_GATE_OWN_MAX && handle; i++) {
+        uint32_t none = 0;
+        /* A thread that is made again keeps its line. */
+        if (g_own_names[i] == name &&
+            __atomic_compare_exchange_n(&g_own_handles[i], &none, handle, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
     uint32_t i = __atomic_fetch_add(&g_own_n, 1, __ATOMIC_ACQ_REL);
     if (i >= O2N_GATE_OWN_MAX || !handle) {
         return;
@@ -1478,6 +1527,18 @@ static void limited_call(uint32_t n, const uint64_t *args, uint64_t *r)
     o2n_svc_invoke(r, n);
     if ((uint32_t)r[0] != O2N_COMMIT_RC_LIMIT) {
         return;
+    }
+    if (n == 0x08 && o2n_threads_need(1)) {
+        /* Some of the threads were the runtime's spare ones, which it has
+           ended now. */
+        for (int i = 0; i < 8; i++) {
+            r[i] = args[i];
+        }
+        o2n_svc_invoke(r, n);
+        if ((uint32_t)r[0] != O2N_COMMIT_RC_LIMIT) {
+            O2N_INFO("no thread was left for the game: the runtime ended its spare ones");
+            return;
+        }
     }
     const uint64_t t0 = armGetSystemTick();
     uint64_t *const vain_at = &g_limit_vain_at[n == 0x15];
