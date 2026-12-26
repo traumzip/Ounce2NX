@@ -139,6 +139,13 @@ bool o2n_pt_charge(O2nPassTable *t, const uint64_t *ts, const uint8_t *kind,
                    const uint8_t *shape, uint32_t n, const uint64_t *const *ctr,
                    uint64_t *busy, uint64_t *end, uint32_t *timed);
 
+/* The same frame's GPU time alone, soon after it: *busy as o2n_pt_charge
+   gives it, from the timestamps' own memory (ts[k * stride], written by the
+   GPU); only the submits' starts and ends are read. False when the GPU is not
+   past the frame. */
+bool o2n_pt_busy(const volatile uint64_t *ts, uint32_t stride, const uint8_t *kind, uint32_t n,
+                 uint64_t *busy);
+
 /* Where a submit start came from, kept beside its kind for o2n_pt_gaps
    (o2n_pt_charge does not read it): a game submit, an early list of the
    same submit (its replay goes on), or a list after work on another queue;

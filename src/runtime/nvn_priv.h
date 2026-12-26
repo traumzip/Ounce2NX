@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/nvn_pack.h"
 #include "o2n/gfx.h"
 #include "o2n/gsfold.h"
 #include "o2n/held.h"
@@ -769,6 +770,15 @@ typedef struct {
     DkShader *alt; /* O2N_PACK_ALTS modules, NULL none (has_alt) */
     uint32_t dk_stage;
     uint32_t scratch; /* per_warp_scratch_sz of the module */
+    /* Its other versions (nvn_pack.h O2N_PACK_VERS): ver_ok bit n - 1
+       version n is loaded, bit n + 7 the build for the next finer detail
+       does for it as it is (nvn_dk.c ver_pick). */
+    DkShader ver[O2N_PACK_VERS];
+    uint32_t ver_scratch[O2N_PACK_VERS];
+    uint16_t ver_ok;
+    bool smooth; /* texture 0 wants a linear sampler (O2N_PACK_SMOOTH) */
+    bool ver_swap; /* they belong to the shader it is swapped for (shader_swap) */
+    bool lean;     /* its version 2 is loaded as the shader itself (lean_module) */
     uint64_t key;
     uint8_t ncbuf, ntex, nimg, nsbuf, nc2tex;
     NvnBind cbuf[16], tex[NVN_SH_MAX_BIND], img[8], sbuf[16];
@@ -1028,6 +1038,15 @@ typedef struct {
     /* State a frame not shown set and the GPU has not got yet (nvn_dk.c
        held_send): empty outside such a submit. */
     O2nHeld held;
+    /* Half or a quarter of the pixels (nvn_dk.c half_set): the pass bound may
+       be drawn so (half_wanted), and how (half_level); how the GPU is set
+       now, and which build the bound pixel shader is: 0 whole, 1 half, 2 a
+       quarter. */
+    uint8_t half_pass, half_level, half, half_ps;
+    uint8_t half_n;   /* the pass's colour targets */
+    uint16_t half_w, half_h; /* its targets' width and height where odd, else 0 */
+    uint8_t have_ms, ms_multi; /* the game's multisample state, more than one sample */
+    DkMultisampleState ms;
 } NvnReplayState;
 
 typedef struct {
@@ -1037,7 +1056,8 @@ typedef struct {
     DkCmdBuf cb;
     NvnReplayState rs;
     uint64_t submits, records, draws, skipped_draws;
-    uint32_t scratch; /* per-warp scratch of the deko3d queue */
+    uint32_t scratch;    /* per-warp scratch graphics shaders have (gfx_scratch_grow) */
+    uint32_t cs_scratch; /* ... and compute shaders: the deko3d queue's */
     bool main;        /* the queue with the pack's graphics scratch (nvn_dk.c) */
     uint32_t in_error; /* the deko3d queue was in its error state at a submit
                           (nvnQueueGetError reads it on a game thread) */

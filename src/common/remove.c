@@ -371,6 +371,7 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
             add_file(&b, O2N_RM_PACK, game, name);
         }
         add_file(&b, O2N_RM_PACK, game, O2N_PACK_FIX_NAME);
+        add_file(&b, O2N_RM_PACK, game, O2N_PACK_FAST_NAME);
         static const char *const k_alt[O2N_PACK_ALTS] = O2N_PACK_ALT_NAMES;
         for (unsigned k = 0; k < O2N_PACK_ALTS; k++) {
             add_file(&b, O2N_RM_PACK, game, k_alt[k]);
@@ -381,6 +382,7 @@ int o2n_remove_plan_items(const char *root, const char *folder, const char *titl
     }
     if (parts & O2N_RM_BIT(O2N_RM_FIX)) {
         add_file(&b, O2N_RM_FIX, game, O2N_PACK_FIX_NAME);
+        add_file(&b, O2N_RM_FIX, game, O2N_PACK_FAST_NAME);
     }
     if (parts & O2N_RM_BIT(O2N_RM_MOVIES)) {
         add_file(&b, O2N_RM_MOVIES, game, O2N_ROVL_NAME);
