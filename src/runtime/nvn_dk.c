@@ -47,6 +47,7 @@
 #include "o2n/gfx.h"
 #include "o2n/loader.h"
 #include "o2n/ipc.h"
+#include "o2n/leaf.h"
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
 #include "o2n/spinsleep.h"
@@ -16116,6 +16117,236 @@ static void present_ran(void)
     svcSignalToAddress(&p->presents_run, SignalType_Signal, 0, -1);
 }
 
+/* --- simpler plants (fast_plants, o2n/leaf.h): service thread ------------ */
+
+/* The shape of every plant, near or far: the one with 80 percent of its
+   outline, for a third of the vertices. One by its size on the screen made
+   them flicker all the time: the size comes from another thread, sometimes
+   too late, and the game puts its objects at other addresses each frame, so
+   that nothing can be kept from the last one. */
+#define LF_LEVEL 2u
+
+/* The simpler shapes of a mesh: its index list in the order of o2n_leaf_cut,
+   where each stops. */
+#define LF_MESHES 512u
+#define LF_PROBE 8u
+#define LF_BLOCK (1024u * 1024u) /* never written twice: the GPU's caches may hold it */
+typedef struct {
+    uint64_t va, ib;
+    uint32_t count, base;
+    uint32_t gen; /* the frame it was looked at last */
+    uint32_t sig[8], sum;
+    uint32_t list; /* in the block */
+    uint16_t end[O2N_LEAF_MARKS];
+    bool ok;
+} LfMesh;
+static struct {
+    uint32_t prog, prog_gen; /* the vertex program asked about last */
+    bool plant;              /* it is one of the plants' */
+    LfMesh mesh[LF_MESHES], *last;
+    DkMemBlock mb;
+    uint32_t used, made_gen;
+    bool failed;
+    uint64_t draws, idx, idx_was; /* since the last summary */
+    uint32_t meshes, simple;      /* since the start */
+} g_lf;
+
+/* The vertex shaders of the jungle's plants, the last 4 bits left out. */
+static const uint64_t k_lf_shaders[] = {0x228b8fc92ac47ca0ull, 0xa9b65acc2adc5aa0ull,
+                                        0xc3a84983c58208a0ull, 0xfb82f9c7be27cad0ull};
+
+static uint32_t g_pp_tail, g_pp_head; /* the presents that wait, below */
+
+/* The frame being drawn. */
+static inline uint32_t lf_gen(void)
+{
+    return g_shown_gen + (g_pp_head - g_pp_tail);
+}
+
+static uint32_t lf_sum(const uint16_t *p, uint32_t n)
+{
+    uint32_t h = n;
+    for (uint32_t i = 0; i < n; i++) {
+        h = (h ^ p[i]) * 0x01000193u;
+    }
+    return h;
+}
+
+static bool lf_make(LfMesh *m, const uint8_t *ip, const uint8_t *vp, uint32_t nv, uint32_t stride)
+{
+    static O2nLeaf work;
+    static uint16_t ix[O2N_LEAF_IDX], out[O2N_LEAF_IDX];
+    static uint8_t raw[O2N_LEAF_VTX * 12u];
+    m->ok = false;
+    memcpy(ix, ip, m->count * 2u); /* uncached memory: read once */
+    m->sum = lf_sum(ix, m->count);
+    uint32_t top = 0;
+    for (uint32_t i = 0; i < m->count; i++) {
+        top = ix[i] > top ? ix[i] : top;
+    }
+    if (top >= nv || top >= O2N_LEAF_VTX || stride != 12u) {
+        return false;
+    }
+    memcpy(raw, vp, (top + 1u) * 12u);
+    memcpy(work.p, raw, (top + 1u) * 12u);
+    if (!o2n_leaf_cut(&work, ix, m->count, top + 1u, out, m->end)) {
+        return false;
+    }
+    const uint32_t size = (m->count * 2u + 255u) & ~255u;
+    if (g_lf.used + size > LF_BLOCK) {
+        return false;
+    }
+    if (!g_lf.mb) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, LF_BLOCK);
+        g_lf.mb = g_lf.failed ? NULL : memblock_create(&mm);
+        if (!g_lf.mb) {
+            g_lf.failed = true;
+            return false;
+        }
+    }
+    m->list = g_lf.used;
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(g_lf.mb) + m->list, out, m->count * 2u);
+    g_lf.used += size;
+    m->ok = true;
+    return true;
+}
+
+/* The mesh of the draw r, NULL when it has no simpler shape (yet). It is
+   looked at, and made, in the first pass alone. */
+static LfMesh *lf_mesh(const NvnReplayState *rs, const RecDrawIdx *r, bool first)
+{
+    const uint64_t va = rs->vbuf_addr[0];
+    LfMesh *m = g_lf.last;
+    if (!m || m->ib != r->ib || m->va != va || m->count != r->count ||
+        m->base != (uint32_t)r->base_vertex) {
+        const uint32_t h = (uint32_t)((r->ib ^ va << 7) * 0x9E3779B97F4A7C15ull >> 40);
+        LfMesh *old = NULL;
+        m = NULL;
+        for (uint32_t i = 0; i < LF_PROBE && !m; i++) {
+            LfMesh *e = &g_lf.mesh[(h + i) % LF_MESHES];
+            if (e->ib == r->ib && e->va == va && e->count == r->count &&
+                e->base == (uint32_t)r->base_vertex) {
+                m = e;
+            } else if (e->gen != lf_gen() && (!old || lf_gen() - e->gen >
+                                                             lf_gen() - old->gen)) {
+                old = e;
+            }
+        }
+        if (!m) {
+            if (!first || !old || g_lf.made_gen == lf_gen()) {
+                return NULL; /* one a frame */
+            }
+            m = old;
+            *m = (LfMesh){.va = va, .ib = r->ib, .count = r->count,
+                          .base = (uint32_t)r->base_vertex, .gen = lf_gen() - 1u};
+        }
+        g_lf.last = m;
+    }
+    if (m->gen == lf_gen()) {
+        return m->ok ? m : NULL;
+    }
+    if (!first) {
+        return NULL;
+    }
+    m->gen = lf_gen();
+    const uint32_t stride = rs->vstream_sent[0];
+    const uint64_t at = (uint64_t)(int64_t)r->base_vertex * stride;
+    if (r->base_vertex < 0 || stride != 12u || at + 24u > rs->vbuf0_size || r->count < 12u ||
+        r->count > O2N_LEAF_IDX) {
+        m->ok = false;
+        return NULL;
+    }
+    const uint32_t size = (uint32_t)(rs->vbuf0_size - at);
+    const uint8_t *vp = fold_cpu(va + at, size), *ip = fold_cpu(r->ib, r->count * 2u);
+    if (!vp || !ip) {
+        m->ok = false;
+        return NULL;
+    }
+    uint32_t sig[8];
+    memcpy(sig, ip, 4);
+    memcpy(sig + 1, ip + r->count * 2u - 4u, 4);
+    memcpy(sig + 2, vp, 12);
+    memcpy(sig + 5, vp + (size / 12u - 1u) * 12u, 12);
+    bool same = m->sum && !memcmp(sig, m->sig, sizeof(sig));
+    if (same && !((lf_gen() + m->list / 256u) & 63u)) {
+        static uint16_t ix[O2N_LEAF_IDX];
+        memcpy(ix, ip, r->count * 2u);
+        same = lf_sum(ix, r->count) == m->sum;
+    }
+    if (!same) {
+        if (g_lf.made_gen == lf_gen()) {
+            m->ok = false;
+            m->sum = 0; /* another frame's turn */
+            return NULL;
+        }
+        g_lf.made_gen = lf_gen();
+        memcpy(m->sig, sig, sizeof(sig));
+        g_lf.meshes++;
+        g_lf.simple += lf_make(m, ip, vp, size / 12u, stride);
+        m->sum |= !m->sum;
+    }
+    return m->ok ? m : NULL;
+}
+
+/* The draw r as it goes to the GPU: a plant's of the scene with its simpler
+   shape, in to; every other one as it is. The mesh alone says it, and what
+   lf_mesh says of a mesh stays the same for a whole frame: so both passes of
+   the scene (two colour targets, then three, one depth buffer) draw a plant
+   alike. */
+static const RecDrawIdx *lf_pick(const NvnQueueHost *q, const RecDrawIdx *r, RecDrawIdx *to)
+{
+    const NvnReplayState *rs = &q->rs;
+    const RecRenderTargets *rt = &rs->last_rt;
+    if (!FAST_ON(O2N_FAST_PLANTS) || rs->unshown || r->type != 1u || r->prim != 4u ||
+        r->instances != 1 || r->base_instance || !rs->have_rt ||
+        (rt->ncolor != 2 && rt->ncolor != 3)) {
+        return r;
+    }
+    if (rs->gprog[DkStage_Vertex] != g_lf.prog || g_prog_gen != g_lf.prog_gen) {
+        const uint64_t vs = fp_stage_key(q, DkStage_Vertex);
+        g_lf.prog = rs->gprog[DkStage_Vertex];
+        g_lf.prog_gen = g_prog_gen;
+        g_lf.plant = false;
+        for (uint32_t i = 0; i < O2N_ARRAY_SIZE(k_lf_shaders); i++) {
+            g_lf.plant |= (vs ^ k_lf_shaders[i]) < 16u;
+        }
+    }
+    if (!g_lf.plant || !rs->vstream_nsent || rs->vstream_nsent == NVN_VSTATE_NONE ||
+        rs->vstream_sent[0] != 12u) {
+        return r;
+    }
+    const NvnTexHost *z = rt->depth.tex ? nvn_tex_host(rt->depth.tex) : NULL;
+    if (!z || !z->ok || z->format != 0x34u || z->width < 640) {
+        return r;
+    }
+    const LfMesh *m = lf_mesh(rs, r, rt->ncolor == 2);
+    const uint32_t end = m ? m->end[LF_LEVEL - 1u] : 0;
+    if (!end || end >= r->count) {
+        return r;
+    }
+    *to = *r;
+    to->count = end;
+    to->ib = dkMemBlockGetGpuAddr(g_lf.mb) + m->list;
+    g_lf.draws++;
+    g_lf.idx += end;
+    g_lf.idx_was += r->count;
+    return to;
+}
+
+/* For the frame pacing summary: the plants of n frames. */
+static void lf_log(uint64_t n)
+{
+    if (!FAST_ON(O2N_FAST_PLANTS)) {
+        return;
+    }
+    O2N_INFO("frame pacing: plants: %lu draws a frame simpler, %lu indices a frame for them, not "
+             "%lu; %u meshes read, %u have simpler shapes (%u KiB)",
+             (unsigned long)(g_lf.draws / n), (unsigned long)(g_lf.idx / n),
+             (unsigned long)(g_lf.idx_was / n), g_lf.meshes, g_lf.simple, g_lf.used / 1024u);
+    g_lf.draws = g_lf.idx = g_lf.idx_was = 0;
+}
+
 /* gpu_frame_wait (nvn_priv.h NvnFrameFence): at each present, before the
    present's own wait for the display, a fence after the work queued so far,
    published for the game's next present. Every present is counted and
@@ -16505,6 +16736,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             dkCmdBufBindVtxBuffers(cb, r->slot, &e, 1);
             rs->vbuf_addr[r->slot] = r->addr;
+            if (!r->slot) {
+                rs->vbuf0_size = r->size;
+            }
             rs->vtx_ok &= r->addr != 0;
         }
         break;
@@ -16717,6 +16951,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (g_o2n_gfx.diagnostics && look_turn()) {
                 note_uncached_buf(r->ib, 2, "index");
             }
+            RecDrawIdx simpler;
+            r = lf_pick(q, r, &simpler);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             c0_base_instance(cb, rs, r->base_instance);
             for (uint32_t c = 0, nc = FOLD_COPIES(rs); c < nc; c++) {
@@ -17455,8 +17691,8 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     ring_begin(q);
     if (g_gsf_n) {
         fold_gpuw_prune();
-        fold_cpu_forget(); /* pools change between submits */
     }
+    fold_cpu_forget(); /* pools change between submits */
     bc_clear(slot - 1);
     q->rs.vattr_nsent = q->rs.vstream_nsent = NVN_VSTATE_NONE;
     q->rs.support_sent = 0;
@@ -23983,6 +24219,7 @@ static void fp_window_log(void)
                  (unsigned long)(q_us % 1000u), (unsigned long)(r_us / 1000u),
                  (unsigned long)(r_us % 1000u));
     }
+    lf_log(n);
     O2N_INFO("frame pacing: shaders by the time from their registration to their first load: "
              "< 50 ms %lu, < 1 s %lu, < 10 s %lu, longer %lu, never registered %lu",
              (unsigned long)g_gap[0], (unsigned long)g_gap[1], (unsigned long)g_gap[2],
