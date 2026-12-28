@@ -90,6 +90,8 @@ in [docs/usage.md](docs/usage.md).
 - [docs/usage.md](docs/usage.md): the command line tools
 - [docs/building.md](docs/building.md): building from source
 - [docs/profile.md](docs/profile.md): game profiles
+- [docs/engine-switches.md](docs/engine-switches.md): GPU and memory
+  switches for a profile
 - [docs/faq.md](docs/faq.md): questions and answers
 - [docs/licences.md](docs/licences.md): third-party licences
 
