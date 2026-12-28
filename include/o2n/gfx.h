@@ -38,11 +38,34 @@ typedef uint32_t (*O2nGfxFn)(void *ctx);
 #define O2N_GFX_SHOW_TIMEOUT_MS 5000u
 #define O2N_GFX_OPEN_TIMEOUT_MS 5000u
 
+/* What the options fast_* of a game's profile switch (nvn_dk.c); some have
+   more than one bit (boot.c). */
+enum {
+    O2N_FAST_HALF = 1,    /* fast_half: the scene in half the pixels across */
+    O2N_FAST_MERGE = 2,   /* fast_merge: runs of the same draw go out as one */
+    O2N_FAST_HIDDEN = 4,  /* fast_hidden: objects the last frame's depth hides are left out */
+    O2N_FAST_READ = 8,    /* fast_hidden: they are looked for ahead of the replay */
+    O2N_FAST_PLANTS = 16, /* fast_plants: simpler shapes for small plants */
+    O2N_FAST_SHADERS = 32, /* fast_shaders: the lighter builds of the scene's shaders */
+    O2N_FAST_AHEAD = 64,  /* fast_ahead: gpu_frame_ahead */
+    O2N_FAST_LISTS = 128, /* fast_lists: fewer early command lists */
+    O2N_FAST_FLOW = 256,  /* fast_lists: the GPU reads on past draws whose counts lie in memory */
+    O2N_FAST_CORES = 512, /* fast_ahead: the game's workers away from the drawing thread's core */
+    O2N_FAST_QUARTER = 1024, /* fast_half: whole or half the pixels, as the load allows
+                                (o2n/detail.h) */
+    O2N_FAST_CODE = 2048, /* fast_code: the shaders as built by the reordering compiler */
+    O2N_FAST_CLEARS = 4096, /* fast_lists: no clears and draws whose result nobody reads */
+    O2N_FAST_SMOKE = 8192, /* fast_smoke: smoke at half the pixels while the scene is */
+};
+#define FAST_ON(bit) (g_o2n_gfx.fast & (bit))
+
 typedef struct {
     bool ready;      /* service thread up and the framebuffer configured */
     void *window;    /* NWindow of the game's layer, once open */
     uint32_t frames; /* frames presented so far (service thread) */
     bool overlay;        /* overlay setting: status strip over the game's picture */
+    uint32_t fast;       /* O2N_FAST_*: what draws the scene faster, an option each (fast_*) */
+    bool fast_options;   /* the game has such options */
     uint32_t fps_limit;  /* fps_limit setting: presents a second at most, 0 = off */
     uint32_t docked_output; /* docked_output setting: 1080 or 720 */
     /* Present upscaler (o2n/upscale.h O2N_UP_*; upscaling setting, games
