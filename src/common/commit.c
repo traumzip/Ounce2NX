@@ -210,18 +210,54 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
     }
     uint64_t first = (lo - c->base) >> c->shift;
     uint64_t last = (hi - 1 - c->base) >> c->shift;
-    for (uint64_t idx = first; idx <= last; idx++) {
-        uint64_t chunk = c->base + (idx << c->shift);
-        uint32_t rc = range_chunk(c, idx);
-        for (uint32_t t = 0; rc == O2N_COMMIT_RC_AGAIN && t < RANGE_AGAIN_MAX; t++) {
-            rc = c->zin ? c->zin(chunk) : 0;
-            if (!rc) {
-                rc = range_chunk(c, idx);
+    /* Skip a bitmap word's worth of mapped chunks at once. The common case
+       (a range already mapped, no compressed chunks, no holes and no fill
+       in progress) then costs one bitmap test per 64 chunks instead of a
+       branch and atomic loads per chunk. Anything unusual falls back to the
+       exact per-chunk path (including the O2N_COMMIT_RC_AGAIN retry). */
+    uint64_t idx = first;
+    while (idx <= last) {
+        uint64_t word = idx / 64;
+        uint32_t bit = (uint32_t)(idx % 64);
+        uint64_t remaining = last - idx + 1;
+        uint32_t take = 64 - bit;
+        if (remaining < take) {
+            take = (uint32_t)remaining;
+        }
+        uint64_t mask = take == 64 ? UINT64_MAX : (((1ULL << take) - 1) << bit);
+        uint64_t mapped = __atomic_load_n(&c->bitmap[word], __ATOMIC_ACQUIRE);
+        if ((mapped & mask) == mask) {
+            uint64_t holes = c->holes ? __atomic_load_n(&c->holes[word], __ATOMIC_ACQUIRE) : 0;
+            if ((holes & mask) == 0 &&
+                __atomic_load_n(&c->filling, __ATOMIC_ACQUIRE) == 0) {
+                bool compressed = false;
+                if (c->zrec) {
+                    for (uint32_t k = 0; k < take; k++) {
+                        if (__atomic_load_n(&c->zrec[idx + k], __ATOMIC_ACQUIRE)) {
+                            compressed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!compressed) {
+                    idx += take;
+                    continue;
+                }
             }
         }
-        if (rc) {
-            *failed = chunk;
-            return rc;
+        for (uint32_t k = 0; k < take; k++, idx++) {
+            uint64_t chunk = c->base + (idx << c->shift);
+            uint32_t rc = range_chunk(c, idx);
+            for (uint32_t t = 0; rc == O2N_COMMIT_RC_AGAIN && t < RANGE_AGAIN_MAX; t++) {
+                rc = c->zin ? c->zin(chunk) : 0;
+                if (!rc) {
+                    rc = range_chunk(c, idx);
+                }
+            }
+            if (rc) {
+                *failed = chunk;
+                return rc;
+            }
         }
     }
     return 0;

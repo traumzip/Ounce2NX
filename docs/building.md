@@ -42,6 +42,8 @@ without it they stay off. Then edit `.env`:
 | `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` (needs its shader pack) |
 | `make check-cave` | checks that a profile's cave code (`games/*/asm`) matches its patch files |
 | `make check-public` | checks the tree for keys, game files and local paths |
+| `make check-host` | runs portable runtime regression tests on the PC, with no devkitPro or console needed ([benchmarking.md](benchmarking.md)) |
+| `make bench-host` | runs host microbenchmarks for portable runtime hot paths ([benchmarking.md](benchmarking.md)) |
 | `make clean` | removes build output |
 
 Downloads, all into `external/`: borealis and hacBrewPack at fixed commits,
