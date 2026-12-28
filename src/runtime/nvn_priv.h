@@ -904,6 +904,7 @@ typedef struct {
        nvn_dk.c vtx_check: a draw whose attributes read a buffer slot with
        no buffer. */
     uint64_t vbuf_addr[16];
+    uint64_t vbuf0_size; /* of slot 0 */
     uint32_t vattr[32];
     uint32_t nvattr;
     /* vtx_check found these good: checked again only after an attribute
