@@ -1673,6 +1673,29 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         O2N_INFO("option %s: %s (%s), %u patch(es): %s", gi->option[k].name, on ? "on" : "off",
                  chosen ? "settings" : "default", n, gi->option[k].label);
+        static const struct {
+            const char *name;
+            uint32_t bits;
+        } k_fast[] = {
+            {"fast_half", O2N_FAST_HALF | O2N_FAST_QUARTER},
+            {"fast_shaders", O2N_FAST_SHADERS},
+            {"fast_plants", O2N_FAST_PLANTS},
+            {"fast_smoke", O2N_FAST_SMOKE},
+            {"fast_hidden", O2N_FAST_HIDDEN | O2N_FAST_READ},
+            {"fast_merge", O2N_FAST_MERGE},
+            {"fast_code", O2N_FAST_CODE},
+            {"fast_lists", O2N_FAST_LISTS | O2N_FAST_FLOW | O2N_FAST_CLEARS},
+            {"fast_ahead", O2N_FAST_AHEAD | O2N_FAST_CORES},
+        };
+        for (uint32_t i = 0; i < O2N_ARRAY_SIZE(k_fast); i++) {
+            if (strcmp(gi->option[k].name, k_fast[i].name) == 0) {
+                g_o2n_gfx.fast_options = true;
+                g_o2n_gfx.fast |= on ? k_fast[i].bits : 0;
+            }
+        }
+    }
+    if (g_o2n_gfx.fast_options) {
+        O2N_INFO("faster scene drawing: 0x%x (o2n/gfx.h O2N_FAST_*)", g_o2n_gfx.fast);
     }
     if (gi->romfs_hide_bad_line) {
         FAIL("%s line %u: romfs_hide must be a path relative to the romfs folder ('dir/file', "

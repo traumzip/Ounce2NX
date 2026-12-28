@@ -30,7 +30,7 @@ enum {
     O2N_RM_CODE,     /* Game code: every version's exefs/ and its own game.ini, modules/ */
     O2N_RM_PACK,     /* Shader pack: its parts, the fix pack, shaders.alt.pack, shaders.sbuf,
                         shaders.gsfold, the warm list */
-    O2N_RM_FIX,      /* Shader fix pack: shaders.fix.pack only */
+    O2N_RM_FIX,      /* Shader fix pack: shaders.fix.pack and shaders.fast.pack only */
     O2N_RM_MOVIES,   /* Movie pack */
     O2N_RM_LOGS,     /* Logs: the game's logs/ and drawdump.txt */
     O2N_RM_SETTINGS, /* Settings: settings.ini */

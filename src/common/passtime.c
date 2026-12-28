@@ -403,6 +403,29 @@ bool o2n_pt_charge(O2nPassTable *t, const uint64_t *ts, const uint8_t *kind,
     return true;
 }
 
+bool o2n_pt_busy(const volatile uint64_t *ts, uint32_t stride, const uint8_t *kind, uint32_t n,
+                 uint64_t *busy)
+{
+    *busy = 0;
+    if (n && !ts[(size_t)(n - 1) * stride]) {
+        return false;
+    }
+    uint64_t start = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        if (kind[k] == O2N_PT_BIND) {
+            continue;
+        }
+        const uint64_t t = ts[(size_t)k * stride];
+        if (kind[k] == O2N_PT_SUBMIT_START) {
+            start = t;
+        } else {
+            *busy += start && t >= start ? t - start : 0;
+            start = 0;
+        }
+    }
+    return true;
+}
+
 void o2n_pt_gaps(const uint64_t *ts, const uint8_t *kind, const uint8_t *from, uint32_t n,
                  uint64_t *split, uint64_t *split_unshown, uint64_t *submit, uint64_t *first)
 {

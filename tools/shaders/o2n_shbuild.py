@@ -300,16 +300,58 @@ def save_learned(opts, learned):
         write_tools(opts.work, opts.tools)
 
 
+FAST_LIST = "fast_shaders.tsv"  # in a profile's folder: its fast shader pack
+FAST_NAME = "shaders.fast.pack"  # include/o2n/nvn_pack.h O2N_PACK_FAST_NAME
+FAST_DIR = os.path.join(ROOT, "tools", "shaders", "fast")
+
+
+def fast_id(profile):
+    """What the fast pack of the profile folder is made from, as a hash; ""
+    for a game without one."""
+    listing = os.path.join(profile or "", FAST_LIST)
+    if not profile or not os.path.isfile(listing):
+        return ""
+    custom = os.path.join(profile, "custom_shaders")
+    files = [listing] + [os.path.join(FAST_DIR, n) for n in sorted(os.listdir(FAST_DIR))
+                         if n.endswith(".py")]
+    if os.path.isdir(custom):
+        files += [os.path.join(custom, n) for n in sorted(os.listdir(custom))
+                  if re.fullmatch(r"[0-9a-f]{16}_\d\.glsl", n)]
+    h = hashlib.sha256()
+    for p in files:
+        with open(p, "rb") as f:
+            h.update(f.read().replace(b"\r\n", b"\n"))
+    return h.hexdigest()[:16]
+
+
+def build_fast(opts):
+    """shaders.fast.pack beside the pack, for a game with a list of them
+    (tools/shaders/fast/o2n_fast.py): only what changed is made again."""
+    if not opts.profile or not fast_id(opts.profile):
+        return
+    trims = os.path.join(opts.work, "fast-trims.json")
+    with open(trims, "w") as f:
+        json.dump(opts.trim, f)
+    r = subprocess.call([sys.executable, "-I", "-X", "utf8", os.path.join(FAST_DIR, "o2n_fast.py"),
+                         "--list", os.path.join(opts.profile, FAST_LIST), "--uam", opts.uam,
+                         "--trims", trims, "-j", str(opts.j), opts.work,
+                         os.path.join(os.path.dirname(os.path.abspath(opts.pack)), FAST_NAME)])
+    if r:
+        die("o2n_fast.py failed (%d)" % r)
+
+
 UAM_RECORD = "shaders.uam.json"  # tools/host/o2n_shpack.py RECORD_NAME
 
 
-def write_uam_record(pack, tools):
+def write_uam_record(pack, tools, fast=""):
     """Names the uam that built the pack at `pack` in shaders.uam.json beside
     it, so a front end can tell a pack to build again wherever it was built.
-    Kept modules and a fix pack's main pack are what this uam makes too."""
+    Kept modules and a fix pack's main pack are what this uam makes too.
+    fast: fast_id of the fast pack beside it."""
     path = os.path.join(os.path.dirname(os.path.abspath(pack)), UAM_RECORD)
     with open(path + ".tmp", "w") as f:
-        json.dump({"uam": tools["uam"], "uam_id": tools.get("uam_id") or ""}, f)
+        json.dump({"uam": tools["uam"], "uam_id": tools.get("uam_id") or "",
+                   **({"fast": fast} if fast else {})}, f)
         f.write("\n")
     os.replace(path + ".tmp", path)
 
@@ -323,6 +365,19 @@ def read_uam_record(pack):
         return (str(rec["uam"]) or None), (str(rec.get("uam_id") or "") or None)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None, None
+
+
+def fast_missing(pack, profile):
+    """True if the profile has a fast pack and the pack at `pack` was built
+    without it, or with an older one."""
+    want = fast_id(profile)
+    if not want:
+        return False
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(pack)), UAM_RECORD)) as f:
+            return json.load(f).get("fast") != want
+    except (OSError, ValueError, AttributeError):
+        return True
 
 
 def uam_reaches(uam, old_hash, old_id=None):
@@ -772,11 +827,14 @@ def build_swaps(opts, jobs, comp, fails):
             continue
         res = swap_bindings(gd, to, here)
         res["key"] = to
+        with open(src, "rb") as f:
+            data = f.read()
+        # Its first texture is read with a linear sampler (O2N_PACK_SMOOTH).
+        if b"o2n: smooth texture 0" in data:
+            res["smooth"] = True
         with open(os.path.join(gd, to + ".json.tmp"), "w") as f:
             json.dump(res, f, indent=2)
         os.replace(os.path.join(gd, to + ".json.tmp"), os.path.join(gd, to + ".json"))
-        with open(src, "rb") as f:
-            data = f.read()
         with open(glsl_gz(opts, to) + ".tmp", "wb") as f:
             f.write(gzip.compress(data, 6, mtime=0))
         os.replace(glsl_gz(opts, to) + ".tmp", glsl_gz(opts, to))
@@ -2222,7 +2280,6 @@ def main():
         r = subprocess.call(cmd)
         if r:
             die("o2n_shpack.py failed (%d)" % r)
-        write_uam_record(opts.pack, opts.tools)
         # The pass-through geometry shaders the replay can fold into plain
         # draws, beside the pack (entries for shaders not in this work dir
         # stay).
@@ -2234,6 +2291,8 @@ def main():
                              "--keys", listed, gd])
         if r:
             die("o2n_gsfold.py failed (%d)" % r)
+        build_fast(opts)
+        write_uam_record(opts.pack, opts.tools, fast_id(opts.profile))
     # Everything written to the disk now: a machine that stops soon after
     # (WSL shutting down when its last program ends) would otherwise lose
     # the newest files and leave them empty. (Windows has no os.sync, and

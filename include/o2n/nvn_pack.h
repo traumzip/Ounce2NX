@@ -76,6 +76,20 @@
    after the pack was made (a compiler fix) replace the parts' entries for
    the same keys without sending the whole pack again. */
 #define O2N_PACK_FIX_NAME "shaders.fix.pack"
+/* The same pack with every module built by the reordering compiler (option
+   fast_code): opened in the fix pack's place where it is there. */
+#define O2N_PACK_FAST_NAME "shaders.fast.pack"
+/* Other builds of a shader, for the options fast_*: the fast pack's entry for the shader's key ^ O2N_PACK_VER_KEY * n (n 1 to
+   O2N_PACK_VERS) is the shader's version n, with the same bindings:
+   0 the shader itself, 1 for merged draws, 2 lighter. Versions 3 and 4 are 1 and 2 for passes
+   drawn with half the pixels (nvn_dk.c half_set): gl_FragCoord.x counts the
+   whole ones there. An entry of 8 bytes for them: version 1 or 2 (or the
+   shader itself) does for those passes as it is. Versions 5 and 6 replace 3 and
+   4 for a few shaders. Versions 7 and 8 are the two for passes drawn with a
+   quarter of the pixels: gl_FragCoord.y counts whole ones there too; an entry
+   of 8 bytes: the build for half of them does. */
+#define O2N_PACK_VERS 8u
+#define O2N_PACK_VER_KEY 0x5A17000000000001ull
 /* Optional, for measuring shader compiler changes: other builds of some of the
    pack's shaders, up to O2N_PACK_ALTS packs of them. The runtime loads all
    and draws with each in turn, O2N_PACK_ALT_FRAMES frames at a time from the
@@ -144,6 +158,10 @@ typedef struct {
    shader (tools/shaders/o2n_shbuild.py, the extraction's programs.tsv). 0
    in packs written before the field. */
 #define O2N_PACK_GS_PASSTHROUGH 0x01u
+/* A profile's own compute shader (shader_swap) that reads its first texture
+   with a linear sampler, where the game's shader reads texels; its source
+   says "o2n: smooth texture 0". */
+#define O2N_PACK_SMOOTH 0x02u
 typedef struct {
     uint8_t dk_stage; /* DkStage */
     uint8_t ncbuf, ntex, nimg, nsbuf;

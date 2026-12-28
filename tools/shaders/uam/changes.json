@@ -103,6 +103,11 @@
       "id": "13b20c7d8c849f8f",
       "what": "compiles faster and in less memory: which values are needed where as sets of bits, the interference graph as lists of numbers, lookups in place of searches, and no more GLSL passes once a round of them changed nothing. The modules are the same (6461 shaders of three games)",
       "rule": []
+    },
+    {
+      "id": "26cf573390cfc02e",
+      "what": "with O2N_UAM_FAST=1 in the environment (tools/shaders/fast: a game's fast shader pack) small branches become straight code, and the instructions are put in an order made for the GPU's waits and register banks. Without it the modules are the same",
+      "rule": []
     }
   ]
 }
