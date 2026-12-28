@@ -1,0 +1,2 @@
+runtime.patch whitespace=-blank-at-eol
+display.patch whitespace=-blank-at-eol
