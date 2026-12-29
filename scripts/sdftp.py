@@ -2559,7 +2559,9 @@ def check_swap_targets(profile):
     """Every shader_swap replacement must be in the packs the console gets
     from the profile's shader_pack folder (its parts and shaders.fix.pack),
     or its option silently runs the game's own shader. Stops otherwise;
-    without the pack on this machine there is nothing to check."""
+    without the pack on this machine there is nothing to check. A swap whose
+    replaced shader is not in the packs either is fine: this update of the
+    game does not have it, and o2n_shbuild.py leaves the replacement out."""
     prof = read_profile(profile)
     options, _ = read_patches(profile)
     swaps = [SWAP_RE.fullmatch(v) for v in read_shader_swaps(profile, options)]
@@ -2574,7 +2576,8 @@ def check_swap_targets(profile):
     for f in files:
         have |= pack_keys(f)
     missing = ["%s (%s)" % (m.group(3).lower(), "@" + m.group(1) if m.group(1) else "always")
-               for m in swaps if int(m.group(3), 16) not in have]
+               for m in swaps
+               if int(m.group(2), 16) in have and int(m.group(3), 16) not in have]
     if missing:
         die("shader_swap replacement(s) %s are in neither the shader pack nor %s in %s; "
             "build the pack with tools/shaders/o2n_shbuild.py --profile %s (docs/usage.md)" %
