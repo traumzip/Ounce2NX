@@ -107,3 +107,19 @@ const O2nReclaimOps *o2n_reclaim_ops(void);
    the stall report), so one never resumes a thread the other paused. */
 void o2n_pause_lock(void);
 void o2n_pause_unlock(void);
+
+/* Pauses of several game threads at once, under that lock (o2n/pauseset.h):
+   begin, add each, hold (false: the set was given up, its threads run), end.
+   add's answer is svcSetThreadActivity's or O2N_PAUSESET_CUT. */
+void o2n_pause_begin(void);
+uint32_t o2n_pause_add(uint32_t handle);
+bool o2n_pause_hold(void);
+void o2n_pause_end(void);
+/* The run watchdog's look, every O2N_PAUSE_LOOK_NS: gives a set up that is not
+   complete after O2N_PAUSE_LIMIT_NS, and logs the thread it waited for. */
+#define O2N_PAUSE_LOOK_NS 20000000ull
+#define O2N_PAUSE_LIMIT_NS 20000000ull
+void o2n_pause_watch(void);
+/* Boot, with Diagnostics: a pause that waits for a thread in a critical
+   section, which waits for one paused before it. */
+void o2n_pause_self_test(void);

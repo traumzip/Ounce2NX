@@ -25,10 +25,9 @@
 
 #define O2N_SD_ENTRIES 163840u /* textures, then images (NVN_REG_*_PAGES pages each) */
 #define O2N_SD_TEXPOOLS 4u     /* texture pools followed at once (a game has one or two) */
-#define O2N_SD_MEMPOOLS 8192u  /* memory pool slots, from 1 (O2N_NVN_MAX_POOLS) */
 
-#define O2N_SD_SLOT 0x3FFFu /* of O2nStaleDesc.at: the memory pool */
-#define O2N_SD_TP_SHIFT 14u /* and above it the texture pool's place in tp */
+#define O2N_SD_TP_SHIFT 30u /* of O2nStaleDesc.at: the texture pool's place in tp */
+#define O2N_SD_SLOT ((1u << O2N_SD_TP_SHIFT) - 1u) /* and below it the memory pool's slot */
 
 typedef struct {
     struct {
@@ -36,10 +35,15 @@ typedef struct {
         uint32_t slot; /* the memory pool it lies in */
     } tp[O2N_SD_TEXPOOLS];
     uint32_t turn; /* the place the next new texture pool gets when none is free */
-    uint32_t has[(O2N_SD_MEMPOOLS + 32u) / 32u]; /* memory pools with a texture noted */
-    _Alignas(8) uint16_t at[O2N_SD_ENTRIES]; /* where the texture lies, 0: nowhere followed */
+    _Alignas(8) uint32_t at[O2N_SD_ENTRIES]; /* where the texture lies, 0: nowhere followed */
     uint16_t tag[O2N_SD_ENTRIES];            /* of its descriptor (o2n_sd_tag) */
 } O2nStaleDesc;
+
+/* One for each memory pool slot, the caller's, zeroed at first: no entry out
+   of [lo, hi) has a texture in that pool (lo == hi: none has). */
+typedef struct {
+    uint32_t lo, hi;
+} O2nSdRange;
 
 /* What tells a descriptor from other data: its image's address, which stays
    when the runtime writes it again for a later level (nvn.c tex_skip). */
@@ -52,15 +56,16 @@ static inline uint16_t o2n_sd_tag(const void *desc)
 }
 
 /* A descriptor was written for entry k into the texture pool at mem in memory
-   pool tp_slot; its texture lies in memory pool slot (0: nothing to follow). */
-static inline void o2n_sd_note(O2nStaleDesc *s, uint32_t k, uint32_t slot, uint32_t tp_slot,
-                               uint8_t *mem, const void *desc)
+   pool tp_slot; its texture lies in memory pool slot, whose range is *in
+   (slot 0: nothing to follow). */
+static inline void o2n_sd_note(O2nStaleDesc *s, uint32_t k, uint32_t slot, O2nSdRange *in,
+                               uint32_t tp_slot, uint8_t *mem, const void *desc)
 {
     uint32_t i = 0;
     if (k >= O2N_SD_ENTRIES) {
         return;
     }
-    if (!slot || slot > O2N_SD_MEMPOOLS) {
+    if (!slot || slot > O2N_SD_SLOT || !in) {
         __atomic_store_n(&s->at[k], 0, __ATOMIC_RELAXED);
         return;
     }
@@ -76,9 +81,10 @@ static inline void o2n_sd_note(O2nStaleDesc *s, uint32_t k, uint32_t slot, uint3
         s->tp[i].mem = mem;
         s->tp[i].slot = tp_slot;
     }
-    s->has[slot / 32u] |= 1u << (slot % 32u);
+    in->lo = in->lo == in->hi || k < in->lo ? k : in->lo;
+    in->hi = k >= in->hi ? k + 1u : in->hi;
     s->tag[k] = o2n_sd_tag(desc);
-    __atomic_store_n(&s->at[k], (uint16_t)(slot | i << O2N_SD_TP_SHIFT), __ATOMIC_RELAXED);
+    __atomic_store_n(&s->at[k], slot | i << O2N_SD_TP_SHIFT, __ATOMIC_RELAXED);
 }
 
 /* The texture pool at mem in memory pool tp_slot was finalized. */
@@ -91,39 +97,37 @@ static inline void o2n_sd_texpool_gone(O2nStaleDesc *s, uint32_t tp_slot, const 
     }
 }
 
-/* Memory pool slot goes: the texture pools in it are forgotten, their memory
-   is the game's again. False when no texture in it was noted, else the
-   caller looks for the entries (o2n_sd_next, o2n_sd_take). */
-static inline bool o2n_sd_gone(O2nStaleDesc *s, uint32_t slot)
+/* Memory pool slot goes, *in its range: the texture pools in it are
+   forgotten, their memory is the game's again. Returns the range, in which
+   the caller looks for the entries (o2n_sd_next, o2n_sd_take); *in is empty
+   after. */
+static inline O2nSdRange o2n_sd_gone(O2nStaleDesc *s, uint32_t slot, O2nSdRange *in)
 {
-    if (!slot || slot > O2N_SD_MEMPOOLS) {
-        return false;
-    }
     for (uint32_t i = 0; i < O2N_SD_TEXPOOLS; i++) {
         if (s->tp[i].slot == slot) {
             s->tp[i].mem = NULL;
         }
     }
-    const uint32_t bit = 1u << (slot % 32u), had = s->has[slot / 32u];
-    s->has[slot / 32u] = had & ~bit;
-    return (had & bit) != 0;
+    const O2nSdRange had = *in;
+    in->lo = in->hi = 0;
+    return had;
 }
 
 /* The first entry from k below end whose texture lies in memory pool slot;
-   end when there is none. Four at a time; without the lock, so ask
-   o2n_sd_take. end is a multiple of 4. */
+   end when there is none. Two at a time; without the lock, so ask
+   o2n_sd_take. end is a multiple of 2. */
 static inline uint32_t o2n_sd_next(const O2nStaleDesc *s, uint32_t slot, uint32_t k, uint32_t end)
 {
-    typedef uint64_t __attribute__((may_alias)) Four;
-    const uint64_t ones = 0x0001000100010001ull;
+    typedef uint64_t __attribute__((may_alias)) Two;
+    const uint64_t ones = 0x0000000100000001ull;
     while (k < end) {
-        if (!(k & 3u)) {
-            const uint64_t x = (__atomic_load_n((const Four *)(const void *)&s->at[k],
+        if (!(k & 1u)) {
+            const uint64_t x = (__atomic_load_n((const Two *)(const void *)&s->at[k],
                                                 __ATOMIC_RELAXED) &
                                 ones * O2N_SD_SLOT) ^
                                ones * slot;
-            if (!((x - ones) & ~x & ones << 15)) {
-                k += 4u;
+            if ((uint32_t)x && x >> 32) {
+                k += 2u;
                 continue;
             }
         }

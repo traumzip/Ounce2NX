@@ -35,9 +35,9 @@ const Choices TRACES = {"Off", "First", "All"};
 const Choices START_MODES = {"Self-test only", "Load only", "Normal"};
 const Choices CONSOLE_MODES = {"Auto", "Handheld", "Docked"};
 // 4th CPU core: what runs on it, and each choice's fourth_core value (0 off,
-// 1 on, 2 service).
-const Choices FOURTH_CORE = {"Off", "Ounce2NX", "Ounce2NX + game"};
-const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
+// 1 on, 2 service, 3 helpers).
+const Choices FOURTH_CORE = {"Off", "Ounce2NX", "Ounce2NX + game helpers", "Ounce2NX + game"};
+const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 3, 1};
 // Frame generation: O2nFrameGen; its target: o2n_fg_target_choice.
 const Choices FRAME_GEN = {"Off", "Quality", "Performance"};
 const Choices FRAME_GEN_TARGET = {"60 fps", "30 fps", "Auto"};
@@ -311,6 +311,26 @@ class GraphicsPage : public SettingsPage
                            });
                        },
                        [this, gi] { return o2n_upscale_inactive(gi, &m->cfg); }});
+        }
+        if (sized && o2n_sharpening_row(gi)) {
+            addChoice("Sharpening",
+                      {[] {
+                           Choices v;
+                           for (uint32_t i = 0; i < o2n_sharpening_choices(); i++) {
+                               v.push_back(words([&](char* t, size_t n) {
+                                   o2n_sharpening_value(i, t, n);
+                               }));
+                           }
+                           return v;
+                       },
+                       [](const O2nConfig& c) { return (int)o2n_sharpening_choice(&c); },
+                       [this](int i) { o2n_sharpening_set(&m->cfg, (uint32_t)i); },
+                       [this, gi] {
+                           return words([&](char* t, size_t n) {
+                               o2n_sharpening_note(gi, &m->cfg, t, n);
+                           });
+                       },
+                       [this, gi] { return o2n_sharpening_inactive(gi, &m->cfg); }});
         }
         addChoice("FPS limit",
                   {[this] {

@@ -33,6 +33,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/nearread.h"
 #include "o2n/romfs.h"
 
 struct O2nRomfsLazy;
@@ -48,12 +49,20 @@ typedef struct O2nRomfsHandle {
        each data part of a packed RomFS is a file at its own offset. Only on
        a handle without parts. */
     uint8_t storage;
+    /* 1: the part is a pack of its own beside the RomFS: a packed RomFS's
+       holes (O2nRomfsServe) are not in it. */
+    uint8_t apart;
     const struct O2nRomfsHandle *parts;
     const uint64_t *part_sizes;
     /* Where the file's data starts: for a file in parts, in the run of parts
        (a packed RomFS, o2n/romfs.h, keeps every file in its data parts); for
        an IStorage handle, in the storage. 0 otherwise. */
     uint64_t base;
+    /* In a pack of files, where it ends in the object (for an IStorage handle,
+       in the storage): small reads may read ahead up to there
+       (o2n/nearread.h). 0: each read for itself. Only on a handle without
+       parts. */
+    uint64_t near_end;
     /* A file (or part) opened when first read: its state, and session and
        object are not used. NULL: opened at boot. */
     struct O2nRomfsLazy *lazy;
@@ -151,6 +160,13 @@ uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
 /* The O2nIpcRomStorage read: [off, off + size) of image ctx (an
    O2nRomfsServe) into addr. */
 uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size);
+/* Turns the read-ahead for small files on (romfs_read_ahead): mem holds
+   O2N_NEAR_BYTES, page-aligned, and stays. Launcher thread, before game
+   entry. */
+void o2n_romfs_io_near_set(uint8_t *mem);
+/* Its counts since the start (fills to given; the windows are not copied).
+   Any thread. */
+void o2n_romfs_io_near_stats(O2nNear *out);
 /* Reads served so far and their bytes (successful reads only, every image).
    Any thread. */
 void o2n_romfs_io_stats(uint64_t *reads, uint64_t *bytes);

@@ -268,12 +268,15 @@ bool o2n_pin_start(void)
        poll. The kernel runs no other thread of the process on the core of a
        pinned thread, and two game threads may be pinned at once (on cores 0
        to 2, where the gate folds game threads): one helper on core 3 too,
-       which no game thread shares. */
-    static const int k_cores[O2N_PIN_HELPERS] = {0, 1, 3};
+       which no game thread shares. With fourth_core on, helpers or alternate
+       some do, and the fourth one on core 2 makes up for it. */
+    static const int k_cores[O2N_PIN_HELPERS] = {0, 1, 3, 2};
+    const int count = g_o2n_gate.core3 || g_o2n_gate.helpers3 ? 4 : 3;
     static const char *const k_names[O2N_PIN_HELPERS] = {"fault helper core 0",
                                                          "fault helper core 1",
-                                                         "fault helper core 3"};
-    for (int k = 0; k < O2N_PIN_HELPERS; k++) {
+                                                         "fault helper core 3",
+                                                         "fault helper core 2"};
+    for (int k = 0; k < count; k++) {
         Result rc =
             threadCreate(&g_helpers[k], helper_main, NULL, NULL, 0x2000, 0x1c, k_cores[k]);
         if (R_SUCCEEDED(rc)) {
@@ -291,8 +294,8 @@ bool o2n_pin_start(void)
         }
     }
     __atomic_store_n(&g_on, true, __ATOMIC_RELEASE);
-    O2N_INFO("lazy memory: faults inside SDK critical sections go to %d helper threads (cores 0, "
-             "1 and 3, polled every %llu ms)",
-             O2N_PIN_HELPERS, O2N_PIN_POLL_NS / 1000000ull);
+    O2N_INFO("lazy memory: faults inside SDK critical sections go to %d helper threads (cores 0 "
+             "to 3%s, polled every %llu ms)",
+             count, count == 4 ? "" : " without 2", O2N_PIN_POLL_NS / 1000000ull);
     return true;
 }

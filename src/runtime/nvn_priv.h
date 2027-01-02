@@ -9,7 +9,8 @@
  * swapchain, image creation, sampler descriptors, shader loading, replay)
  * runs on the service thread, through o2n_gfx_run.
  *
- * Tables are fixed arrays. A slot is 1-based in the game's record (0 = none)
+ * Tables are fixed arrays, or grow by blocks (textures, programs; memory
+ * pools, o2n/slottab.h). A slot is 1-based in the game's record (0 = none)
  * and is taken and freed under g_nvn.lock.
  */
 
@@ -20,19 +21,21 @@
 #include "o2n/desckeep.h"
 #include "o2n/fgui.h"
 #include "o2n/gfx.h"
+#include "o2n/gpushare.h"
 #include "o2n/gsfold.h"
 #include "o2n/held.h"
+#include "o2n/memidx.h"
 #include "o2n/nvn_abi.h"
 #include "o2n/nvn_cmd.h" /* IWYU pragma: export */
 #include "o2n/pgate.h"
 #include "o2n/rangewin.h"
+#include "o2n/slottab.h"
 #include "o2n/spanset.h"
 #include "o2n/spin.h"
+#include "o2n/staledesc.h"
 #include "o2n/upscale.h"
 #include "o2n/vstates.h"
 
-/* A game can keep more than 2048 pools alive at once. */
-#define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
 #define NVN_MAX_QUEUES 8
 #define NVN_MAX_SYNCS 4096
 #define NVN_MAX_WINDOWS 2
@@ -430,14 +433,17 @@ typedef struct {
    buffers, texture and sampler descriptors, textures, events. The GPU
    refuses the made-up address, so that data gets partial blocks, and a
    made-up address is moved to them where it goes to the GPU (nvn.c
-   data_addr). */
+   data_addr). 4 GiB for each slot of the pool table. */
 #define NVN_SHADER_POOL_GPU(slot) ((1ull << 40) + ((uint64_t)(slot) << 32))
 #define NVN_SHADER_POOL_LO NVN_SHADER_POOL_GPU(1)
-#define NVN_SHADER_POOL_HI NVN_SHADER_POOL_GPU((uint64_t)NVN_MAX_POOLS + 1)
+#define NVN_SHADER_POOL_HI NVN_SHADER_POOL_GPU((uint64_t)O2N_SLOTTAB_MAX + 1)
 /* NC_RANGE a[4]: a stand-in block when there is no memory; the partial
    blocks of a shader code pool instead of its made-up address. */
 #define NVN_RANGE_STANDIN 1u
 #define NVN_RANGE_DATA 2u
+/* A memory pool of the game's, by its slot (nvn_pool). used is set once the
+   fields above serial are the new pool's; serial counts the pools the slot
+   had. */
 typedef struct {
     uint32_t used;
     uint32_t flags;
@@ -472,6 +478,7 @@ typedef struct {
     uint8_t vraw;       /* virtual pools: an address into it was handed out, so every
                            later run is mapped at once (nvn_vpool.c) */
     bool warned; /* a "no room" error was logged for this pool */
+    bool quiet;  /* its info lines are left out of the log (nvn.c pool_log) */
     bool cmdmem; /* the game gave part of it as command memory (game threads set it) */
     /* More than the bound targets, copies and texel writes the replay sees
        may write its memory (nvn_pool_mixed; nvn_dk.c ck_others): the game
@@ -484,6 +491,15 @@ typedef struct {
        memory: 0 not looked at yet, 1 none does, 2 one does. */
     uint32_t tex_gen, watched;
     uint8_t lone;
+    /* Service thread: finalized textures in it that are kept (tex_fini). */
+    uint32_t kept_tex;
+    O2nMemNode mem; /* its CPU memory in g_nvn_pool_mem (virtual pools: in no chain) */
+    uint32_t spans; /* spans it has in g_nvn_gpu_spans (service thread) */
+    O2nSdRange descs; /* registration table entries of its textures (nvn.c g_desc_lock) */
+    /* Any watched texture (nvn.c g_pkg) lay in a pool of this slot; raw
+       texture candidates (g_raw) in it now. */
+    uint8_t pkg;
+    uint32_t raw;
     /* Virtual pools (nvn_vpool.c): the GPU range and its mapped runs, or,
        when the boot self-test found no working page mapping, the physical
        pool this one is aliased onto (alias: its slot; flags then lack
@@ -491,7 +507,13 @@ typedef struct {
     struct NvnVPool *vp;
     uint32_t alias;
     uint64_t alias_off;
+    uint32_t share; /* its place among the shared blocks' pools (nvn_share.c; service thread) */
 } NvnPoolHost;
+
+/* Marks of the pool table (o2n_slottab_mark): the pools a walk looks for. */
+#define NVN_POOLS_VIRTUAL 0u /* made virtual, aliased later or not */
+#define NVN_POOLS_CODE 1u    /* shader code */
+#define NVN_POOLS_CMDMEM 2u  /* NvnPoolHost cmdmem */
 
 /* What the game puts in its pools (diagnostics: o2n_nvn_mem_status). Index:
    the pool's slot, or 0 for slots from NVN_CENSUS_POOLS on. The texture
@@ -717,6 +739,9 @@ typedef struct {
        nvnWindowAcquireTexture) */
     uint32_t state;
     uint32_t present_at; /* state 3: NvnPost.presents_run reaches it */
+    /* A game thread has waited for this sync (nvnSyncWait) since a window
+       handed it out with a texture (nvnWindowAcquireTexture). */
+    uint32_t win_waited;
     DkFence fence;
     /* Fences of this sync queued by game threads, and of those the ones
        the service thread has run (queued queue work, NvnPost). */
@@ -845,6 +870,10 @@ typedef struct {
        back) is used first. */
     uint64_t c1[NVN_STAGES];
     uint32_t c1n[NVN_STAGES];
+    /* Bit i: shader i's control section says that it writes no colour, if it
+       is a pixel shader (o2n_nvn2_no_colour). Set by nvnProgramSetShaders,
+       read when the shader is loaded (nvn_dk.c load_shader). */
+    uint8_t no_colour;
     /* With present_gate_keep (nvn_dk.c keep_draw): 0 not looked up since
        the load, 1 a shader of it is listed, 2 none is. Service thread. */
     uint8_t pg_keep;
@@ -1127,6 +1156,14 @@ typedef struct {
     DkSwapchain sc;
     DkMemBlock mem;
     DkImage images[NVN_SC_IMAGES_MAX];
+    /* A swapchain image taken before the present that goes into it runs
+       (gpu_present_wait = game; nvn_dk.c sc_ready): its index, the fence that
+       passes once the display has let go of it, and when that was looked at
+       last. Service thread. */
+    bool img_taken;
+    int img;
+    DkFence img_fence;
+    uint64_t img_look;
     uint32_t nimg;       /* swapchain images: the game's texture count, 2..NVN_SC_IMAGES_MAX */
     int32_t sc_interval; /* the swap interval the swapchain has */
     uint32_t img_w, img_h; /* the swapchain images' size */
@@ -1135,6 +1172,7 @@ typedef struct {
     /* Each texture's last queued present: NvnPost.presents_posted with it
        (0: none since the window was made). gpu_present_wait (nvn.c). */
     uint32_t present_seq[NVN_WINDOW_TEXTURES];
+    uint32_t acq_sync; /* the sync slot of the texture handed out last (0: none) */
     /* The crop and present interval of the present shown last (service
        thread): the game's at its nvnQueuePresentTexture, so a present that
        runs later shows the frame as the game presented it. */
@@ -1158,14 +1196,16 @@ typedef struct {
     uint32_t origin, depth;     /* NVN modes the device was made with */
     DkDevice dev;
     void *native_window;        /* the runtime's NWindow */
-    NvnPoolHost pools[NVN_MAX_POOLS];
-    uint32_t pools_top;         /* the highest pool slot taken so far */
+    O2nSlotTab pools;           /* NvnPoolHost by slot: nvn_pool, NVN_EACH_POOL */
     NvnWatched watched[NVN_WATCHED];
     NvnQueueHost queues[NVN_MAX_QUEUES];
     NvnSyncHost syncs[NVN_MAX_SYNCS];
     NvnWinHost wins[NVN_MAX_WINDOWS];
     NvnTexHost *tex[NVN_TEX_BLOCKS];
     NvnProgHost *prog[NVN_PROG_BLOCKS];
+    /* The programs' taken slots (o2n/slotmap.h), under lock: a game makes
+       thousands of programs while it loads. */
+    uint64_t prog_map[NVN_PROG_BLOCKS * NVN_PROG_BLOCK / 64u];
     /* counters, for the log */
     uint64_t pool_bytes;        /* bytes of game memory made into memory blocks */
     uint32_t pools_made, textures, programs, programs_missing;
@@ -1174,11 +1214,40 @@ typedef struct {
 
 extern NvnState g_nvn;
 
-/* Slots are taken lowest first, so every pool in use is at or below the
-   highest slot taken so far: loops over the pool table stop there. */
-static inline uint32_t nvn_pools_top(void)
+/* The pool table's entry of a slot; NULL for 0 and slots the table never had.
+   An entry stays where it is for good: a slot that was ever taken has one. */
+static inline NvnPoolHost *nvn_pool(uint32_t slot)
 {
-    return __atomic_load_n(&g_nvn.pools_top, __ATOMIC_ACQUIRE);
+    return (NvnPoolHost *)o2n_slottab_entry(&g_nvn.pools, slot, sizeof(NvnPoolHost));
+}
+
+/* The slots with a pool now, in order, or those with a mark (NVN_POOLS_*).
+   Any thread, no lock; a pool made or finalized meanwhile may be seen or not,
+   so its used still says whether it is there. */
+#define NVN_EACH_MARKED(s, m)                                                                      \
+    for (uint32_t s = o2n_slottab_next(&g_nvn.pools, 0, (m)); s;                                   \
+         s = o2n_slottab_next(&g_nvn.pools, s, (m)))
+#define NVN_EACH_POOL(s) NVN_EACH_MARKED(s, O2N_SLOTTAB_USED)
+/* The pool a lookup named (at: its slot, 0 none), or every pool where the
+   lookup could not say (-1; o2n_nvn_gpu_pool). */
+#define NVN_EACH_POOL_AT(s, at)                                                                    \
+    for (uint32_t s = nvn_pool_first(at); s; s = nvn_pool_after(s, at))
+static inline uint32_t nvn_pool_first(int at)
+{
+    return at < 0 ? o2n_slottab_next(&g_nvn.pools, 0, O2N_SLOTTAB_USED)
+                  : nvn_pool((uint32_t)at) ? (uint32_t)at : 0;
+}
+static inline uint32_t nvn_pool_after(uint32_t s, int at)
+{
+    return at < 0 ? o2n_slottab_next(&g_nvn.pools, s, O2N_SLOTTAB_USED) : 0;
+}
+
+/* The pools by their CPU memory (nvn.c cpu_pool): every pool with memory of
+   its own, and a virtual one once it is aliased onto a physical one. */
+extern O2nMemIdx g_nvn_pool_mem;
+static inline O2nMemNode *nvn_pool_mem_node(uint32_t slot)
+{
+    return &nvn_pool(slot)->mem;
 }
 
 /* A 1x1 white texture and a sampler (linear, clamped to the edge), made with
@@ -1197,6 +1266,9 @@ bool o2n_nvn_stale_descs(uint32_t slot);
    a word that is 1 when sampler 0 is that sampler (docs/profile.md, "Shader
    swaps"). */
 #define NVN_SUPPORT_FILTERS 0x800u
+/* After it the sharpening setting, a float from 0 to 1 (full strength), for
+   the replacements the runtime brings (src/runtime/shaders/sharpening.inc). */
+#define NVN_SUPPORT_SHARPENING 0x804u
 
 static inline NvnTexHost *nvn_tex_host(uint32_t slot)
 {
@@ -1385,6 +1457,8 @@ extern uint32_t g_nvn_sync_hold;
 /* The CPU address and value of the GPU semaphore a queue fence waits for
    (third_party/deko3d/o2n_dk_fence.cpp); false for other fences. */
 bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t *value);
+/* The syncpoints of a swapchain image's fence (same file): how many, 0 to 4. */
+uint32_t o2n_dk_fence_syncpoints(const DkFence *f, uint32_t id[4], uint32_t value[4]);
 
 /* The GPU memory blocks the runtime gave the game, tagged with their pool's
    slot: whole-pool blocks (and a shader code pool's address, a virtual
@@ -1423,6 +1497,8 @@ enum {
     NC_PRESENT,         /* a[0] queue, a[1] window, a[2] index */
     NC_PROG_FREE,       /* a[0] program slot */
     NC_PROG_BLOCK,      /* a[0] block of the program table to make */
+    NC_POOL_TABLE,      /* a[0] blocks the pool table has: makes one more, unless it has
+                           more by now */
     NC_DEVICE_RESET,    /* close the device if no queue, window or pool block is left */
     NC_GUARD_TEST,      /* self-test: provoke a deko3d error; result 0 if the guard caught it */
     NC_TEXELS,          /* a[1] texture slot, a[2] 1 read; p[0] view or NULL, p[1] region,
@@ -1440,6 +1516,10 @@ enum {
                            back as NC_SHADER_SEEN does; a[2] out: bytes given back */
     NC_CS_TEST,         /* self-test: run the compute shader tests on the card
                            (nvn_cstest.c); result: the number that failed */
+    NC_INDEX_PROBE,     /* self-test: p[0] NvnIndexSpot[a[0]], out[0] the words they
+                           name, out[1] a text of a[1] bytes: read and write
+                           before their start (nvn_indexprobe.c); result: how
+                           many gave a wrong value */
     NC_GPU_BENCH,       /* self-test: time draw commands on the GPU (nvn_bench.c); its
                            result is its log lines */
     NC_VMAP,            /* a[0] virtual pool slot, a[1] n, p[0] NvnVmapReq[n]: map and
@@ -1528,15 +1608,101 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
 /* Maps the runs of virtual pool slot under [off, off + size) that wait for
    their first use (service thread). */
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
+/* For a storage buffer behind the pages at off (nvn_dk.c sbuf_before): they
+   are mapped now if they still wait and o2n_nvn_index_memory says so. Whether
+   they were (service thread). */
+bool o2n_nvn_vpool_before(uint32_t slot, uint64_t off);
+/* Whether the last O2N_GS_GAP of [addr, addr + size) holds data, and all of it
+   can be mapped without waiting for memory. */
+bool o2n_nvn_index_memory(uint64_t addr, uint64_t size);
 /* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
    memory never mapped, or given back (o2n/giveback.h). */
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
 /* The deko3d device is closed. */
 void o2n_nvn_vpool_device_reset(void);
+/* deko3d's GPU address space, NULL if it is not where it should be. */
+struct NvAddressSpace *o2n_nvn_dev_as(void);
+
+/* --- blocks that share their memory's nvmap handles (nvn_share.c, where it is
+   explained; service thread) --- */
+
+/* The boot self-test's verdict (nvn_selftest.c): 0 not run and 2 failed (every
+   block gets a handle of its own), 1 works, 3 being tested. */
+extern uint8_t g_nvn_share_test;
+/* Whether blocks over the game's memory are made that way. */
+bool o2n_nvn_share_on(void);
+/* GPU addresses whose memory is mapped once more 4 GiB up, for a shader's
+   index before a storage buffer (o2n/gpushare.h, lanes): every block made for
+   a pool's memory and every virtual pool gets its own there once they are on
+   (from the self-test on, off again when it fails). take: size bytes for a
+   virtual pool, 0 when there are none; give: back, false for an address
+   outside the lanes. */
+void o2n_nvn_lanes_on(bool on);
+uint64_t o2n_nvn_lane_take(uint64_t size);
+bool o2n_nvn_lane_give(uint64_t gpu);
+/* The next deko3d block this thread makes, of the runtime's own memory, is bound
+   as a storage buffer: it gets its address from a lane too. share_ask with
+   slot 0 after it. */
+void o2n_nvn_lane_ask(void);
+/* Whether gpu lies in a sparse lane; *at how far from its start. */
+bool o2n_nvn_lane_sparse(uint64_t gpu, uint64_t *at);
+/* Maps the whole nvmap handle as pitch memory at gpu, and takes away what is
+   mapped there: in a lane both mappings (o2n_gs_lane_map). 0 or a Result.
+   nvAddressSpaceUnmap leaves a shared block's memory where it is. */
+uint32_t o2n_nvn_gpu_map(uint32_t handle, uint64_t gpu, bool gpu_cached);
+uint32_t o2n_nvn_gpu_unmap(uint64_t gpu);
+/* The next deko3d block this thread makes lies over [lo, hi) of pool slot: it
+   gets its address from a lane and may share; slot 0: that block is made. */
+void o2n_nvn_share_ask(uint32_t slot, uint64_t lo, uint64_t hi);
+/* Whether a block's nvmap handle is a made-up one of a shared block. Only the
+   calls below take it. */
+bool o2n_nvn_shared(uint32_t handle);
+/* Where the shared block's memory is mapped for images of a page kind
+   (NvKind_Generic_16BX2: block-linear ones), mapped there now if it was not. */
+uint32_t o2n_nvn_share_image(uint32_t handle, uint8_t kind, uint64_t *gpu);
+/* Gives [off, off + size) of the block page kind kind where images of that
+   kind lie. */
+uint32_t o2n_nvn_share_kind(uint32_t handle, uint8_t kind, uint64_t off, uint64_t size);
+/* Whether the block alone keeps no memory beside its own mapped (true for a
+   block with a handle of its own). */
+bool o2n_nvn_share_tight(uint32_t handle);
+/* Pages of physical pool pslot for a virtual pool: *handle a shared block over
+   them, 0 when they cannot share. Mapped at gpu for r (o2n/gpushare.h
+   O2N_GS_*), given a page kind there, and let go of (unmapped everywhere). */
+uint32_t o2n_nvn_share_run(uint32_t pslot, uint64_t off, uint64_t size, bool gpu_cached,
+                           uint32_t *handle);
+uint32_t o2n_nvn_share_run_map(uint32_t handle, uint32_t r, uint64_t gpu);
+uint32_t o2n_nvn_share_run_kind(uint32_t handle, uint32_t r, uint64_t off, uint64_t size,
+                                uint8_t kind);
+void o2n_nvn_share_run_drop(uint32_t handle);
+/* The nvmap handle of a deko3d block over [cpu, cpu + size), 0 if it cannot
+   be read (nvn_vpool.c). */
+uint32_t o2n_nvn_block_handle(DkMemBlock mb, const void *cpu, uint64_t size);
+/* Every block is gone; the deko3d device closes next. */
+void o2n_nvn_share_reset(void);
+/* Every nvmap handle of the process (any thread). The GPU driver takes about
+   4090 MiB of them. */
+typedef struct {
+    uint64_t bytes, peak;
+    uint64_t refused_at;     /* bytes there were at the first refused block, 0: none was */
+    uint32_t n;
+    uint64_t shared, blocks; /* bytes of the shared ones, and of the blocks that hold them */
+    uint32_t nblocks, apart; /* those blocks; blocks that could not share */
+    /* Pool memory mapped once more 4 GiB up (o2n/gpushare.h, lanes): how many
+       pieces now and since the start, those the driver refused, and the time
+       all that took. */
+    uint32_t twice, twice_made, twice_not;
+    uint64_t twice_us;
+    bool on, off;            /* gpu_map_once is at work; it is off in the profile */
+} NvnHandles;
+void o2n_nvn_handles(NvnHandles *o);
+void o2n_nvn_handles_refused(void);
 /* nvn_dk.c: makes lazily mapped memory of pool h real before the GPU maps it. */
 uint32_t o2n_nvn_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size);
 /* Mapped runs in all virtual pools (any thread reads it). */
 extern uint32_t g_nvn_vp_runs;
+/* Bytes of those runs that are mapped. */
+extern uint64_t g_nvn_vp_bytes;
 /* The boot self-test's verdict on page mapping (launcher thread writes it
    before the game starts): 0 not tested (mapping is tried), 1 works, 2 does
    not (a virtual pool then gets memory only by aliasing a physical pool). */
@@ -1553,6 +1719,23 @@ uint32_t o2n_nvn_service(void *call);
 DkMemBlock o2n_nvn_memblock(const DkMemBlockMaker *mm);
 uint32_t o2n_nvn_dk_errors(void);
 uint32_t o2n_nvn_cstest(DkDevice dev);
+/* negative_index_probe: a storage buffer at gpu, read and written at index
+   (before its start). first and word: where the words of its first element and
+   of that place are in mem, O2N_INDEX_NONE where no memory is mapped. mem
+   holds what the memory should: each access is made there too. Returns how
+   many gave a wrong value, the first in out (at least 1 and the reason when it
+   could not be done). */
+#define O2N_INDEX_NONE UINT32_MAX
+typedef struct {
+    const char *name;
+    uint64_t gpu;
+    int32_t index;
+    uint32_t first, word;
+} NvnIndexSpot;
+uint32_t o2n_nvn_index_probe(DkDevice dev, const NvnIndexSpot *spot, uint32_t n, uint32_t *mem,
+                             char *out, size_t outsz);
+/* Logs why the GPU channel of queue q failed; who names it. */
+void o2n_nvn_channel_log(const char *who, DkQueue q);
 /* layers_only: only the layer probes the geometry shader fold needs
    (o2n_nvn_bench_layer_register_ok), no timing; for a boot without
    Diagnostics whose game folds draws (o2n_nvn_gs_fold_wanted). */

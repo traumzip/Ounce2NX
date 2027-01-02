@@ -7,7 +7,12 @@
 
 #include "o2n/nvn_pack.h"
 
-bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_t code_size)
+/* The shader program header (the first 0x50 bytes of the program's code) of
+   a module that holds one pixel shader. False for any other module. *program:
+   where its program header is in the control section, *entry: where the
+   shader program header is in the code section. */
+static bool pixel_header(const uint8_t *ctl, uint32_t ctl_size, const uint8_t *code,
+                         uint32_t code_size, uint32_t *program, uint32_t *entry, uint32_t sph[20])
 {
     O2nDkshHeader dh;
     if (ctl_size < sizeof(dh)) {
@@ -18,20 +23,43 @@ bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_
         dh.code_size > code_size || (uint64_t)dh.programs_offset + 64 > dh.control_size) {
         return false;
     }
-    uint8_t *ph = ctl + dh.programs_offset;
-    uint32_t type, entry, d8, sph[20];
-    uint16_t zcull;
-    memcpy(&type, ph, 4);
-    memcpy(&entry, ph + 4, 4);
-    memcpy(&d8, ph + 44, 4);
-    memcpy(&zcull, ph + 48, 2);
-    if (type != 1 || (uint64_t)entry + sizeof(sph) > dh.code_size) {
+    uint32_t type;
+    memcpy(&type, ctl + dh.programs_offset, 4);
+    memcpy(entry, ctl + dh.programs_offset + 4, 4);
+    if (type != 1 || (uint64_t)*entry + 80 > dh.code_size) {
         return false;
     }
-    memcpy(sph, code + entry, sizeof(sph));
-    /* sph_type 2 (a pixel shader), the depth output bit, and the two
-       parameters as uam sets them for a depth write. */
-    if ((sph[0] & 31) != 2 || !(sph[19] & 2) || zcull != 0x11 || d8 != 0x087F6080u) {
+    memcpy(sph, code + *entry, 80);
+    *program = dh.programs_offset;
+    return (sph[0] & 31) == 2; /* sph_type 2: a pixel shader */
+}
+
+bool o2n_dksh_drop_colour(const uint8_t *ctl, uint32_t ctl_size, uint8_t *code,
+                          uint32_t code_size)
+{
+    uint32_t program, entry, sph[20];
+    if (!pixel_header(ctl, ctl_size, code, code_size, &program, &entry, sph) || !sph[18] ||
+        (sph[19] & 2)) {
+        return false;
+    }
+    sph[18] = 0;
+    memcpy(code + entry, sph, sizeof(sph));
+    return true;
+}
+
+bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_t code_size)
+{
+    uint32_t program, entry, d8, sph[20];
+    uint16_t zcull;
+    if (!pixel_header(ctl, ctl_size, code, code_size, &program, &entry, sph)) {
+        return false;
+    }
+    uint8_t *ph = ctl + program;
+    memcpy(&d8, ph + 44, 4);
+    memcpy(&zcull, ph + 48, 2);
+    /* The depth output bit, and the two parameters as uam sets them for a
+       depth write. */
+    if (!(sph[19] & 2) || zcull != 0x11 || d8 != 0x087F6080u) {
         return false;
     }
     uint32_t targets = 0;

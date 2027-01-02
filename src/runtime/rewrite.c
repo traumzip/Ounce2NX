@@ -299,6 +299,66 @@ int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
     return O2N_SITE_NONE;
 }
 
+/* The upper halves a word that o2n_rewrite_classify gives a kind can have:
+   one entry for each pattern above (mask, value). Hardly any word of a
+   module has one of them, so a pass over its text takes this look first
+   (one bit of 8 KiB, which stay in the CPU's cache) and classifies only the
+   words it leaves. */
+static const struct {
+    uint16_t mask, value;
+} k_upper[] = {
+    {0xFFFF, 0xD65F}, /* RETAA, RETAB */
+    {0xFEDF, 0xD61F}, /* BRAA(Z), BRAB(Z), BLRAA(Z), BLRAB(Z) */
+    {0xFFFF, 0xDAC1}, /* PAC*, AUT* register forms, XPACI, XPACD */
+    {0xFFE0, 0x9AC0}, /* PACGA, IRG, GMI */
+    {0xFF20, 0xF820}, /* LDRAA, LDRAB */
+    {0xFFFF, 0xD69F}, /* ERETAA, ERETAB */
+    {0xFF20, 0xD920}, /* STG and its kin */
+    {0x7FC0, 0x5180}, /* ADDG, SUBG */
+    {0xFFFF, 0xD503}, /* SB */
+    {0x3F20, 0x3820}, /* LD<op>, SWP, LDAPR */
+    {0x3FA0, 0x08A0}, /* CAS */
+    {0xBFA0, 0x0820}, /* CASP */
+    {0x3F20, 0x1900}, /* LDAPUR*, STLUR* */
+    {0xFFE0, 0xD400}, /* SVC */
+    {0xFFFF, 0xD53B}, /* MRS CNTPCT_EL0, CNTVCT_EL0 */
+    {0x9FE0, 0x0E80}, /* UDOT, SDOT by vector */
+    {0x9FC0, 0x0F80}, /* UDOT, SDOT by element */
+    {0xBFFF, 0x2EF8}, /* FNEG, half precision */
+};
+static uint8_t g_upper[0x10000 / 8];
+static bool g_upper_made;
+
+/* Two threads may make it at once: both write the same bits. */
+static void upper_make(void)
+{
+    if (__atomic_load_n(&g_upper_made, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    for (size_t r = 0; r < O2N_ARRAY_SIZE(k_upper); r++) {
+        const uint32_t open = 0xFFFFu & ~(uint32_t)k_upper[r].mask;
+        uint32_t some = 0;
+        do { /* every way to set the bits the mask leaves open */
+            const uint32_t h = k_upper[r].value | some;
+            __atomic_fetch_or(&g_upper[h >> 3], (uint8_t)(1u << (h & 7)), __ATOMIC_RELAXED);
+            some = (some - open) & open;
+        } while (some);
+    }
+    __atomic_store_n(&g_upper_made, true, __ATOMIC_RELEASE);
+}
+
+size_t o2n_rewrite_next(const uint32_t *text, size_t from, size_t words)
+{
+    upper_make();
+    for (size_t k = from; k < words; k++) {
+        const uint32_t h = text[k] >> 16;
+        if ((g_upper[h >> 3] >> (h & 7)) & 1) {
+            return k;
+        }
+    }
+    return words;
+}
+
 uint32_t o2n_rewrite_inplace(uint32_t i)
 {
     if ((i & 0xFFFFFBFFu) == 0xD65F0BFFu) {
@@ -935,7 +995,8 @@ void o2n_rewrite_scan(const uint32_t *text, size_t words, const O2nRewriteOption
                       O2nRewriteStats *st)
 {
     o2n_memset(st, 0, sizeof(*st));
-    for (size_t k = 0; k < words; k++) {
+    for (size_t k = o2n_rewrite_next(text, 0, words); k < words;
+         k = o2n_rewrite_next(text, k + 1, words)) {
         uint32_t i = text[k];
         int kind = o2n_rewrite_classify(i, opt);
         if (kind == O2N_SITE_NONE) {
@@ -998,7 +1059,8 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
         o2n_snprintf(err, errsz, "patch area full at the counter of failed tries");
         return -1;
     }
-    for (size_t k = 0; k < t->text_words; k++) {
+    for (size_t k = o2n_rewrite_next(t->text, 0, t->text_words); k < t->text_words;
+         k = o2n_rewrite_next(t->text, k + 1, t->text_words)) {
         uint32_t i = t->text[k];
         int kind = o2n_rewrite_classify(i, opt);
         if (kind < 0) {

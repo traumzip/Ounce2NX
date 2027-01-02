@@ -516,6 +516,16 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
         return;
     }
     if (req == MV_REQ_FREE) {
+        /* Nothing more is decoded: the worker looks at this decoder again
+           before its destructor is done. */
+        uint8_t *in[O2N_MV_NIN];
+        o2n_spin_lock(&d->lk);
+        o2n_mv_reset(&d->c, o2n_movie_now(), true);
+        for (int i = 0; i < O2N_MV_NIN; i++) {
+            in[i] = d->in[i];
+            d->in[i] = NULL;
+        }
+        o2n_spin_unlock(&d->lk);
         codec_close(k);
         uint32_t nfb = o2n_vpx_fb_count(&g_fb[k]);
         size_t fbb = g_fb[k].bytes;
@@ -528,7 +538,7 @@ static void do_request(O2nMovieDec *d, uint32_t k, uint32_t req)
             d->frm_cap[i] = 0;
         }
         for (int i = 0; i < O2N_MV_NIN; i++) {
-            o2n_gpu_arena_free(d->in[i]); /* the destructor clears the pointers */
+            o2n_gpu_arena_free(in[i]);
         }
         o2n_gpu_arena_free(d->rgba);
         d->rgba = NULL;

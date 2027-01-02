@@ -14,7 +14,8 @@ options:
   --profile DIR   the game's profile (games/<folder>). Each of its
                   shader_swap lines names a replacement written for the game,
                   <profile folder>/custom_shaders/<replacement key>.glsl (a
-                  version's versions/<version>/custom_shaders first); it is
+                  version's versions/<version>/custom_shaders first; not
+                  those in runtime_shaders, which the runtime brings); it is
                   compiled with the bindings of the shader it replaces (they
                   must be the same) and goes into the pack under its own key,
                   whenever the replaced shader is part of the build. A missing
@@ -25,8 +26,8 @@ options:
                   (not written to the extraction's list), and each vertex
                   shader of a shader_trim line is compiled without the
                   outputs no program reads (trim_reads), and those of a
-                  shader_fixed line with that line's constant words
-                  written in (fix_words). With its shader_camera line the
+                  shader_fixed or shader_faster line with that line's
+                  constant words written in (fix_words). With its shader_camera line the
                   pixel shaders that read the view or the world position
                   work it out from gl_FragCoord, where each vertex shader
                   they are drawn with is part of the build or was
@@ -111,8 +112,10 @@ the translator (tools/shaders/xlate) writes glsl/<key>.glsl and
 glsl/<key>.json; the GLSL is then kept gzip-compressed (glsl/<key>.glsl.gz,
 about a seventh of the size; read it with zcat) and the batch's in/ files
 are deleted. Shaders with the same code, constants and options (a quarter of
-a game's, at most so far) are translated once. uam compiles each distinct GLSL source, unpacked to tmp/ for the
-compile, to dksh/<key>.dksh. uam runs without
+a game's, at most so far) are translated once. uam compiles each distinct GLSL source to
+dksh/<key>.dksh: those of up to 64 KiB one after the other in a process that
+stays (uam --serve), the others, and one that fails there, each in a process
+of its own from tmp/. uam runs without
 address space randomisation where setarch exists. The patched uam no longer
 orders anything by address (its uses lists did, and its scheduler read
 uninitialised memory), so this is only a safeguard. UAM_RA_RETRIES is 16 unless set
@@ -131,6 +134,10 @@ Retries, each reported in results.tsv:
     marked in results.tsv and summary.txt.
 Every shader that still has no module is in failed.txt with its error, and
 the next build tries it again.
+
+Outputs: each built pixel shader's header is compared with the game's
+(wrong_outputs). summary.txt names every one that lists other colour
+components, depth or sample mask; it goes into the pack all the same.
 
 Second version: one translator step (short predicated blocks run before
 their branch, QueryHostConditionalHoist) makes most shaders shorter, but
@@ -223,6 +230,12 @@ def die(msg):
 
 # Beside a translator that carries the .NET runtime (a self-contained build).
 RUNTIME_MARKS = ("libcoreclr.so", "coreclr.dll", "libcoreclr.dylib")
+
+
+# The translator's .NET settings: it runs for seconds only, and measuring its
+# own code to compile it better (tiered PGO) cost more than it gave; so did a
+# garbage collector on a thread of its own. The same GLSL either way.
+XLATE_ENV = {"DOTNET_TieredPGO": "0", "DOTNET_gcConcurrent": "0"}
 
 
 def xlate_argv(dll):
@@ -329,14 +342,16 @@ def shader_recipe(profile):
     """What the profile makes of a pack, as words: a hash of SHADERS_MADE and
     of its lines that change shaders, then one for each replacement written
     for the game. A pack fits when the first is the same and it has the
-    others. Comments do not count."""
+    others. Comments do not count, and neither do shader_faster lines: a pack
+    without them draws the same picture."""
     def short(*data):
         return hashlib.sha256(b"\0".join(data)).hexdigest()[:8]
 
-    host, images, trims, fixed = profile_shader_lines(profile)
+    host, images, trims, fixed, _faster = profile_shader_lines(profile)
     camera, kept, least = profile_pixel_lines(profile)
     lines = [sorted(host.items()), sorted(map(str, images)), sorted(trims),
-             sorted((k, [sorted(g.items()) for g in v]) for k, v in fixed.items())]
+             sorted((k, [[sorted(g.items()) for g in way] for way in v]) if len(v) > 1 else
+                    (k, [sorted(g.items()) for g in v[0]]) for k, v in fixed.items())]
     if camera or least:
         lines.append([camera, sorted(kept), least])
     lines = json.dumps(lines)
@@ -435,14 +450,15 @@ def read_uam_record(pack):
 def uam_reaches(uam, old_hash, old_id=None, calls=None):
     """True if the uam at `uam` would build a pack made by the uam old_hash
     (source old_id) differently: another binary whose changes since then
-    reach some shader (UamChanges: a rule that is not empty, or none), or
-    one whose version is not known. calls: the pack's (pack_calls), when its
-    record names them: a rule for GLSL must match one. The front end shows it
-    as a pack to build again (tools/engine/o2n_engine.py)."""
+    reach some shader (UamChanges: a rule that is not empty, or none; not
+    those the runtime corrects at load), or one whose version is not known.
+    calls: the pack's (pack_calls), when its record names them: a rule for
+    GLSL must match one. The front end shows it as a pack to build again
+    (tools/engine/o2n_engine.py)."""
     if old_hash == file_hash([uam]):
         return False
     ch = UamChanges(uam, uam_source_id(uam))
-    steps = ch.steps(ch.id_of(old_hash, old_id))
+    steps = ch.steps(ch.id_of(old_hash, old_id), advice=True)
     return steps is None or any(
         kind != "glsl" or not calls or any(rx.search(c) for c in calls)
         for rule in steps for kind, rx in rule)
@@ -542,6 +558,7 @@ class UamChanges:
         (uam_ids), after changes.json's and this computer's history."""
         self.new_id = new_id
         self.order, self.rules, self.binaries = {}, [], {}
+        self.at_load = set()  # places in rules of the changes the runtime corrects at load
         self.also = {}  # a version beside the list: (the one it counts as, its own rule)
         # Binaries without a source id in their results that this build
         # named (id_of found them): they go into tools.json's uam_ids, so
@@ -553,6 +570,8 @@ class UamChanges:
             for n, c in enumerate(doc["changes"]):
                 self.order[c["id"]] = n
                 self.rules.append(self.rule(c.get("rule")))
+                if c.get("corrected_at_load") is True:
+                    self.at_load.add(n)
             self.binaries = {str(k): str(v) for k, v in doc.get("binaries", {}).items()}
             self.also = {c["id"]: (c["as"], self.rule(c.get("rule")))
                          for c in doc.get("also", [])}
@@ -589,11 +608,12 @@ class UamChanges:
                 return None
         return out
 
-    def steps(self, old_id):
+    def steps(self, old_id, advice=False):
         """The rules of the changes from old_id to the new uam; None when one
         of them has none, an id is not known, or the new uam is older. A
         version beside the list (also) has the rules of the one it counts as
-        and its own."""
+        and its own. advice: without the changes the runtime corrects at
+        load, which are not worth a new pack."""
         own = []
         if old_id in self.also:
             old_id, rule = self.also[old_id]
@@ -601,7 +621,8 @@ class UamChanges:
         a, b = self.order.get(old_id), self.order.get(self.new_id)
         if a is None or b is None or a > b:
             return None
-        rules = own + self.rules[a + 1:b + 1]
+        rules = own + [self.rules[n] for n in range(a + 1, b + 1)
+                       if not (advice and n in self.at_load)]
         return None if any(r is None for r in rules) else rules
 
     def id_of(self, binary, source_id=None):
@@ -725,8 +746,9 @@ class Opts:
             die("--profile and --no-profile do not go together")
         self.swaps = profile_swaps(self.profile) if self.profile else {}
         self.recipe = shader_recipe(self.profile) if self.profile else ""
-        prof_host, self.profile_images, self.trims, self.fixed = (
-            profile_shader_lines(self.profile) if self.profile else ({}, set(), set(), {}))
+        prof_host, self.profile_images, self.trims, fixed, faster = (
+            profile_shader_lines(self.profile) if self.profile else ({}, set(), set(), {}, {}))
+        self.fixed = {**fixed, **faster}
         self.camera, self.keep_inputs, self.skip_weight = (
             profile_pixel_lines(self.profile) if self.profile else (None, set(), None))
         self.lighter_done = {}  # {pixel shader: what skip_sides changed}
@@ -762,7 +784,8 @@ SWAP = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
 def profile_swaps(path):
     """{replacement key: ([replaced keys], source)} from the profile's
     shader_swap lines; each replacement's source is <profile
-    folder>/custom_shaders/<replacement key>.glsl. Stops when one is missing."""
+    folder>/custom_shaders/<replacement key>.glsl. Stops when one is missing.
+    Those the runtime brings (runtime_shaders) are no part of a pack."""
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import o2n_profile
     try:
@@ -781,6 +804,8 @@ def profile_swaps(path):
         if not m:
             die("%s: shader_swap must be '[@<option>] <key> <key> [note]'" % at)
         frm, to = m.group(2).lower(), m.group(3).lower()
+        if o2n_profile.runtime_shader(path, to):
+            continue
         if to in out:
             if frm not in out[to][0]:
                 out[to][0].append(frm)
@@ -804,7 +829,11 @@ INCLUDE = re.compile(rb'^#include "([\w.-]+)"\r?$', re.M)
 
 def custom_source(path):
     """A replacement's source, with the file beside it in place of each
-    '#include "<file>"' line: what several replacements of a game share."""
+    '#include "<file>"' line: what several replacements of a game share.
+    Without the parts only the runtime's own copy has (o2n_profile.shader_part)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import o2n_profile
+
     def included(m):
         name = os.path.join(os.path.dirname(path), m.group(1).decode())
         try:
@@ -814,28 +843,33 @@ def custom_source(path):
             die("%s: #include: %s" % (path, e))
 
     with open(path, "rb") as f:
-        return INCLUDE.sub(included, f.read())
+        text = o2n_profile.shader_part(f.read().decode("utf-8"), False).encode("utf-8")
+    return INCLUDE.sub(included, text)
 
 
 HOST_NAME = "host.json"  # the host answers' file the translator gets, in a work dir
 HOST_ANSWER = re.compile(r"(Query\w+) (true|false)")
-FIXED = re.compile(r"((?:[0-9a-f]{16} )+)((?:c\d+\[\d+\]\.[xyzw]=0x[0-9a-f]{1,8}(?: |$))+)"
-                   r"(?:\+ ((?:c\d+\[\d+\]\.[xyzw]=0x[0-9a-f]{1,8}(?: |$))+))?")
+FIXED_GROUP = r"(?:c\d+\[\d+\]\.[xyzw]=0x[0-9a-f]{1,8}(?: |$))+"
+FIXED = re.compile(r"((?:[0-9a-f]{16} )+)(%s(?:[+|] %s)*)" % (FIXED_GROUP, FIXED_GROUP))
 FIXED_WORD = re.compile(r"c(\d+)\[(\d+)\]\.([xyzw])=0x([0-9a-f]+)")
 
 
 def profile_shader_lines(path):
     """The profile's shader_host answers ({name: bool}), its shader_image
     lines (as image_line gives them), the keys of its shader_trim lines and
-    its shader_fixed lines' groups of words ({key: [{(bank, 4 * row +
-    component): value}]}). Stops at a line of another form."""
+    its shader_fixed lines' groups of words ({key: [[{(bank, 4 * row +
+    component): value}]]}: a list for each part between two |, a group for
+    each between two +), and those of its shader_faster lines, which a build
+    takes before a shader_fixed line of the same key. Stops at a line of
+    another form."""
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import o2n_profile
     try:
         lines = o2n_profile.lines(path)
     except o2n_profile.ProfileError as e:
         die(str(e))
-    host, images, trims, fixed = {}, set(), set(), {}
+    host, images, trims = {}, set(), set()
+    fixed = {"shader_fixed": {}, "shader_faster": {}}
     for at, line in lines:
         k, v = line.split("=", 1)
         k, v = k.strip(), " ".join(v.split(" #", 1)[0].split())
@@ -854,18 +888,19 @@ def profile_shader_lines(path):
             if not KEY.fullmatch(v.lower()):
                 die("%s: shader_trim must be '<vertex shader key>'" % at)
             trims.add(v.lower())
-        elif k == "shader_fixed":
+        elif k in fixed:
             m = FIXED.fullmatch(v.lower())
             if not m:
-                die("%s: shader_fixed must be '<key> [<key> ...] c<bank>[<row>].<x|y|z|w>=0x<value> "
-                    "... [+ c<bank>[<row>].<x|y|z|w>=0x<value> ...]'" % at)
-            words = [{(int(b), 4 * int(r) + "xyzw".index(c)): int(x, 16)
-                      for b, r, c, x in FIXED_WORD.findall(g)} for g in m.groups()[1:] if g]
+                die("%s: %s must be '<key> [<key> ...] c<bank>[<row>].<x|y|z|w>=0x<value> "
+                    "... [+ or | c<bank>[<row>].<x|y|z|w>=0x<value> ...]'" % (at, k))
+            words = [[{(int(b), 4 * int(r) + "xyzw".index(c)): int(x, 16)
+                       for b, r, c, x in FIXED_WORD.findall(g)} for g in way.split("+")]
+                     for way in m.group(2).split("|")]
             for key in m.group(1).split():
-                if key in fixed:
-                    die("%s: %s is in another shader_fixed line" % (at, key))
-                fixed[key] = words
-    return host, images, trims, fixed
+                if key in fixed[k]:
+                    die("%s: %s is in another %s line" % (at, key, k))
+                fixed[k][key] = words
+    return host, images, trims, fixed["shader_fixed"], fixed["shader_faster"]
 
 
 def profile_pixel_lines(path):
@@ -1333,51 +1368,61 @@ def words_hold(words, read):
     return "%s == %s" % (test, zero)
 
 
-def fix_words(data, groups):
-    """(GLSL, count): a shader's GLSL with a second main for the time its
-    constant words hold the values of the first of groups ({(bank, 4 * row +
-    component): value}), written in there, a third for the time those of the
-    second hold as well, and how many words it reads. Tests of those words
-    pick the main, so the shader computes the same whatever they hold.
-    (data, 0) when it reads none of them, or for a source of another form."""
+def fix_words(data, *ways):
+    """(GLSL, count): a shader's GLSL with more mains, for the times its
+    constant words hold known values, which are written in there, and how
+    many words it reads. A way is a list of groups ({(bank, 4 * row +
+    component): value}): its first main is for the words of its first group,
+    each next one for those of one group more. Tests of those words pick the
+    main: the first way whose first group holds, in it as many groups as
+    hold, and the shader's own main when none does, so the shader computes
+    the same whatever they hold. (data, 0) when it reads none of them, or
+    for a source of another form."""
     head, main, body = glsl_text(data).rpartition(MAIN)
     if not main or FIXED_READ.search(head):
         return data, 0
-    words, count, names, tests = {}, 0, ["o2n_main"], []
-    mains = ["void o2n_main()\n{" + body]
-    for group in groups:
-        words = {**words, **group}
-        read = {}
+    seen, mains, picks = set(), ["void o2n_main()\n{" + body], []
+    for way in ways:
+        words, tests = {}, []
+        for group in way:
+            words = {**words, **group}
+            read = {}
 
-        def value(m):
-            w = int(m.group(3)), 4 * int(m.group(4), 0) + "xyzw".index(m.group(5))
-            v = words.get(w)
-            if v is None:
-                return m.group(0)
-            if w in group:
-                read[w] = m.group(2)
-            if not m.group(1):
-                return "uintBitsToFloat(0x%xu)" % v
-            return ("0x%xu" if "Uint" in m.group(1) else "int(0x%xu)") % v
+            def value(m):
+                w = int(m.group(3)), 4 * int(m.group(4), 0) + "xyzw".index(m.group(5))
+                v = words.get(w)
+                if v is None:
+                    return m.group(0)
+                if w in group:
+                    read[w] = m.group(2)
+                if not m.group(1):
+                    return "uintBitsToFloat(0x%xu)" % v
+                return ("0x%xu" if "Uint" in m.group(1) else "int(0x%xu)") % v
 
-        fixed = drop_votes(FIXED_READ.sub(value, body))
-        if read:
-            count += len(read)
-            names.append("o2n_fixed%s" % (len(tests) + 1 if tests else ""))
-            tests.append(words_hold(words, read))
-            mains.append("void %s()\n{%s" % (names[-1], fixed))
-    if not tests:
+            fixed = drop_votes(FIXED_READ.sub(value, body))
+            if read:
+                seen |= read.keys()
+                name = "o2n_fixed%s" % (len(mains) if len(mains) > 1 else "")
+                tests.append((words_hold(words, read), name))
+                mains.append("void %s()\n{%s" % (name, fixed))
+        if tests:
+            picks.append(tests)
+    if not picks:
         return data, 0
 
-    def pick(i):
-        call = names[i] + "();"
-        if i == len(tests):
-            return [call]
-        return ["if (%s)" % tests[i], "{"] + ["    " + ln for ln in pick(i + 1)] + \
-            ["}", "else", "{", "    " + call, "}"]
+    def pick(tests, other):
+        """The main of tests, or the lines of other when the first fails."""
+        if not tests:
+            return other
+        (test, name), rest = tests[0], tests[1:]
+        return ["if (%s)" % test, "{"] + ["    " + ln for ln in pick(rest, [name + "();"])] + \
+            ["}", "else", "{"] + ["    " + ln for ln in other] + ["}"]
 
+    lines = ["o2n_main();"]
+    for tests in reversed(picks):
+        lines = pick(tests, lines)
     return ("%s\n%s\nvoid main()\n{\n%s}\n" %
-            (head, "\n".join(mains), "".join("    %s\n" % ln for ln in pick(0)))).encode(), count
+            (head, "\n".join(mains), "".join("    %s\n" % ln for ln in lines))).encode(), len(seen)
 
 
 def skip_weights(opts, key, data, least):
@@ -1397,7 +1442,9 @@ def source(opts, key):
     vertex shader of a shader_trim line, without the work for a texture side
     that weighs nothing (shader_skip_weight) and without the inputs a pixel
     shader can work out (position_roles), with the constant words of a
-    shader_fixed line written in. glsl/ keeps the translator's."""
+    shader_fixed line written in, and for a pixel shader that writes no
+    colour and no depth with the line that says so (no_colour). glsl/ keeps
+    the translator's."""
     data = read_glsl(opts, key)
     reads = getattr(opts, "trim", {}).get(key)
     if reads is not None and data is not None:
@@ -1411,9 +1458,11 @@ def source(opts, key):
         data, changed = fewer_inputs(data, roles, opts.camera)
         if changed:
             opts.fewer_done.add(key)
-    groups = getattr(opts, "fixed", {}).get(key)
-    if groups and data is not None:
-        data = fix_words(data, groups)[0]
+    ways = getattr(opts, "fixed", {}).get(key)
+    if ways and data is not None:
+        data = fix_words(data, *ways)[0]
+    if getattr(opts, "outputs", {}).get(key) in NO_OUTPUT and data is not None:
+        data = no_colour(data)
     return data
 
 
@@ -1433,7 +1482,7 @@ def save_jobs(opts, jobs, old=None):
 
 # --- translation ------------------------------------------------------------------
 
-BATCH = 300  # jobs per translator process
+BATCH = 600  # jobs per translator process: each compiles its own code first (2 s)
 
 
 DONE_NAME = "xlate_done.txt"  # a translator's pass over every shader, so far
@@ -1562,7 +1611,7 @@ def translate_chunk(opts, i, jobs):
         json.dump(jobs, f)
     r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
                        ([opts.host] if opts.host else []), capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace", env={**XLATE_ENV, **os.environ})
     os.unlink(jp)
     out = {}
     for line in r.stderr.splitlines():
@@ -1643,6 +1692,88 @@ def sph(opts, k):
     with open(os.path.join(opts.extract, "parts", part), "rb") as f:
         f.seek(off + nctl)
         return f.read(0x50)
+
+
+def header_outputs(h):
+    """What a pixel shader's program header says it writes: the colour
+    components (word 18, 4 bits per target), and 1 for a sample mask + 2 for
+    a depth (word 19). The same place in the Switch 2's and in uam's."""
+    colour, other = struct.unpack_from("<2I", h, 0x48)
+    return colour, other & 3
+
+
+def game_outputs(opts, jobs):
+    """{pixel shader of jobs: header_outputs of the game's own header}."""
+    out, files = {}, PartFiles(opts.extract, keep=1)
+    try:
+        for k in sorted((j["key"] for j in jobs if j["stage"] == "ps"),
+                        key=lambda k: opts.rows[k][1:3]):
+            _st, part, off, nctl, ncode = opts.rows[k]
+            if ncode >= 0x50:
+                out[k] = header_outputs(files.read(part, off + nctl, 0x50))
+    finally:
+        files.close()
+    return out
+
+
+def module_outputs(path):
+    """header_outputs of the single-program uam module at path; None if it
+    cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(4096)
+        at, poff = struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<I", b, 16)[0]
+        return header_outputs(b[at + struct.unpack_from("<I", b, poff + 4)[0]:])
+    except (OSError, struct.error):
+        return None
+
+
+def wrong_outputs(opts, jobs, picked=()):
+    """[(key, the game's, the module's, the shader it replaces or None)] of
+    the built pixel shaders among jobs whose module does not list the outputs
+    the game's header lists: the GPU then writes leftover registers into a
+    target, or leaves out what the shader wrote. picked: those whose module
+    is the second version's. A replacement goes by the shader it replaces."""
+    def look(j):
+        game = opts.outputs.get(j.get("swap_of") or j["key"])
+        if j["stage"] != "ps" or game is None:
+            return None
+        where = ("b", "pick") if j["key"] in picked else ("dksh",)
+        module = module_outputs(os.path.join(opts.work, *where, j["key"] + ".dksh"))
+        return (j["key"], game, module, j.get("swap_of")) if module not in (None, game) else None
+
+    with cf.ThreadPoolExecutor(opts.j) as ex:
+        return [w for w in ex.map(look, jobs) if w]
+
+
+def wrong_output_lines(wrong):
+    """The summary's lines about wrong_outputs."""
+    if not wrong:
+        return []
+    out = ["pixel shaders whose module lists other outputs than the game's header: %d" % len(wrong)]
+    for key, game, module, swap_of in wrong:
+        diff = ["%s 0x%x, the game's 0x%x" % (name, m, g) for name, g, m in zip(
+            ("colour map", "depth and sample mask"), game, module) if m != g]
+        out.append("  %s: %s%s" % (key, "; ".join(diff),
+                                   " (replaces %s)" % swap_of if swap_of else ""))
+    return out
+
+
+# header_outputs of a pixel shader without a colour or a depth: uam lists all
+# of target 0 for it. One that writes depth gets no colour by itself.
+NO_OUTPUT = ((0, 0), (0, 1))
+OMAP = re.compile(rb"^[ \t]*#[ \t]*pragma[ \t]+o2n_omap[ \t]", re.M)
+
+
+def no_colour(data):
+    """The GLSL of a pixel shader that writes no colour, with the line that
+    tells uam so (it would list all of target 0). The translator writes the
+    line for a target written in part only; this one is added here, so that a
+    new translator does not translate every shader of a pack again."""
+    first, end, rest = data.partition(b"\n")
+    if not first.startswith(b"#version") or OMAP.search(data):
+        return data
+    return first + end + b"#pragma o2n_omap 0x00000000\n" + rest
 
 
 def sph_passthrough(h):
@@ -2036,6 +2167,44 @@ def run_in_memory(workers, total, work, fn):
         ex.shutdown(wait=True, cancel_futures=True)
 
 
+SERVE_BYTES = 64 << 10  # the largest GLSL a serving uam gets
+SERVE_COUNT = 150  # sources one of them compiles before the next takes over
+SERVE_SECONDS = 120  # a source it works on for longer is compiled alone
+
+
+class Served:
+    """A uam that stays and compiles one source after the other (--serve).
+    Starting uam takes longer than compiling most shaders does."""
+
+    def __init__(self, command, env, out):
+        """out: where its modules go. It runs there, so that only their names
+        go through the pipe."""
+        self.p = subprocess.Popen(command + ["--serve"], cwd=out, env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.left = SERVE_COUNT
+        self.until = None  # when the source it works on has taken too long
+
+    def compile(self, stage, data, name, timeout):
+        """True once the module of this GLSL is in the file `name`."""
+        self.until = time.monotonic() + timeout
+        try:
+            self.p.stdin.write(b"%s %d %s\n" % (stage.encode(), len(data), name.encode()) + data)
+            self.p.stdin.flush()
+            answer = self.p.stdout.readline()
+        except OSError:
+            answer = b""
+        self.until = None
+        self.left = self.left - 1 if answer in (b"ok\n", b"failed\n") else 0
+        return answer == b"ok\n"
+
+    def close(self):
+        """Ends it: it stops at the end of its input."""
+        with contextlib.suppress(OSError):
+            self.p.stdin.close()
+        self.p.stdout.close()
+        self.p.wait()
+
+
 class Compiler:
     def __init__(self, opts):
         self.opts = opts
@@ -2048,6 +2217,66 @@ class Compiler:
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
         self.memory = opts.mem if opts.mem else memory_budget(free_memory())
+        self.worker = threading.local()  # .served: this worker's serving uam
+        self.served = set()  # all of them
+        self.served_lock = threading.Lock()
+        self.can_serve = None  # not asked yet
+        self.ended = threading.Event()
+
+    def serves(self):
+        """Whether this uam knows --serve (one without a source id is not
+        ours and is not asked)."""
+        with self.served_lock:
+            if self.can_serve is None:
+                try:
+                    self.can_serve = bool(self.uam_id) and subprocess.run(
+                        [self.opts.uam, "--serve"], stdin=subprocess.DEVNULL, timeout=60,
+                        capture_output=True).returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    self.can_serve = False
+                if self.can_serve:
+                    threading.Thread(target=self.watch, daemon=True).start()
+            return self.can_serve
+
+    def watch(self):
+        """Ends a serving uam that is over the time limit: its worker then
+        compiles the source in a process of its own."""
+        while not self.ended.wait(1):
+            with self.served_lock:
+                late = [s for s in self.served if s.until and s.until < time.monotonic()]
+            for s in late:
+                s.p.kill()
+
+    def serve(self, st, data, name):
+        """True if this worker's serving uam made the module. If not, run()
+        says why."""
+        s = getattr(self.worker, "served", None)
+        if s is None:
+            s = self.worker.served = Served(self.prefix + [os.path.abspath(self.opts.uam)], self.env,
+                                            os.path.join(self.opts.work, "dksh"))
+            with self.served_lock:
+                self.served.add(s)
+        ok = s.compile(UAM_STAGE[st], data, name, min(self.opts.timeout, SERVE_SECONDS))
+        if s.left <= 0:
+            self.end_serving()
+        return ok
+
+    def end_serving(self):
+        """Ends this worker's serving uam, if it has one."""
+        s = getattr(self.worker, "served", None)
+        if s is not None:
+            self.worker.served = None
+            with self.served_lock:
+                self.served.discard(s)
+            s.close()
+
+    def close(self):
+        """Ends every serving uam."""
+        self.ended.set()
+        with self.served_lock:
+            served, self.served = self.served, set()
+        for s in served:
+            s.close()
 
     def run(self, st, dst, src, cap=0):
         """(rc, text): crashed(rc) for a crash or a timeout. cap: the
@@ -2113,6 +2342,12 @@ class Compiler:
         if h is None:
             h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
+        if not cap and len(data) <= SERVE_BYTES and self.serves():
+            t0 = time.time()
+            if self.serve(st, data, key + ".dksh"):
+                return self.keep(key, memo, h, data, cap, 0, "", t0, "")
+        # One process per worker: a large source gets the memory for itself.
+        self.end_serving()
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
             f.write(data)
@@ -2140,6 +2375,10 @@ class Compiler:
                 err = err + "; without precise: " + err2[:300]
         if rc != 0 and os.path.exists(dst):
             os.unlink(dst)
+        return self.keep(key, memo, h, data, cap, rc, err, t0, note)
+
+    def keep(self, key, memo, h, data, cap, rc, err, t0, note):
+        """Writes the result of a source that began at t0; compile()'s answer."""
         out = {"glsl": h, "uam": self.uam_hash, "rc": rc, "err": err[:2000],
                "secs": round(time.time() - t0, 2), "note": note, "calls": glsl_calls(data)}
         if self.uam_id:
@@ -2198,16 +2437,19 @@ def compile_all(opts, comp, todo):
     left = TimeLeft([compile_cost(size[j["key"]]) for j in todo_c])
     work = sorted(((compile_memory(size[j["key"]], j["stage"]), j) for j in todo_c),
                   key=lambda w: -w[0])
-    for key, rc, err, secs, note in run_in_memory(opts.j, c.memory, work,
-                                                  lambda j: c.fresh(j, sha[j["key"]])):
-        comp[key] = (rc, err, secs, note)
-        done += 1
-        left.done(compile_cost(size[key]))
-        now = time.monotonic()
-        if done == len(reps) or now - shown >= 2:
-            shown = now
-            print("o2n_shbuild: %scompiled %d of %d%s" % (lab, done, len(reps), left.text()),
-                  flush=True)
+    try:
+        for key, rc, err, secs, note in run_in_memory(opts.j, c.memory, work,
+                                                      lambda j: c.fresh(j, sha[j["key"]])):
+            comp[key] = (rc, err, secs, note)
+            done += 1
+            left.done(compile_cost(size[key]))
+            now = time.monotonic()
+            if done == len(reps) or now - shown >= 2:
+                shown = now
+                print("o2n_shbuild: %scompiled %d of %d%s" % (lab, done, len(reps), left.text()),
+                      flush=True)
+    finally:
+        c.close()
 
     save_learned(opts, c.changes.learned)
     if c.kept:
@@ -2445,9 +2687,11 @@ def main():
         print("o2n_shbuild: shader_trim = %s left out: %s" % (k, why), flush=True)
     n = len(opts.fixed.keys() & set(keys))
     if n:
-        print("o2n_shbuild: %d shader(s) build with constant words written in (shader_fixed)" % n,
+        print("o2n_shbuild: %d shader(s) build with constant words written in (shader_fixed, "
+                  "shader_faster)" % n,
               flush=True)
     jobs = make_jobs(opts, rows, keys)
+    opts.outputs = game_outputs(opts, jobs)
     # Inputs are written per batch; ones left by a stopped run go.
     shutil.rmtree(os.path.join(opts.work, "in"), ignore_errors=True)
     opts.tools = tool_hashes(opts)
@@ -2510,6 +2754,8 @@ def main():
     retried = txq_retry(opts, jobs, comp, fails) | sbuf_retry(opts, jobs, comp, fails)
     picked = second_version(opts, jobs, comp, fails, redo | retried) if opts.second else {}
     jobs = jobs + build_swaps(opts, jobs, comp, fails)
+    wrong = wrong_outputs(opts, [j for j in jobs if j["key"] not in fails and
+                                 comp[j["key"]][0] == 0], picked)
 
     stat = collections.defaultdict(collections.Counter)
     xclass, cclass = collections.Counter(), collections.Counter()
@@ -2544,7 +2790,7 @@ def main():
                                      opts.lighter_done[k])
                     if k in opts.fixed:
                         extra.append("%d constant word(s) written in" %
-                                     fix_words(read_glsl(opts, k), opts.fixed[k])[1])
+                                     fix_words(read_glsl(opts, k), *opts.fixed[k])[1])
                     if k in picked:
                         extra.append("second version: %s" % picked[k])
                     res, det = "ok", "; ".join(["uam %.1f s" % secs] + extra)
@@ -2588,6 +2834,7 @@ def main():
     if no_precise:
         lines.append("compiled without 'precise' after a uam crash or timeout: %d (%s)" % (
             len(no_precise), " ".join(no_precise[:20])))
+    lines += wrong_output_lines(wrong)
     if img_notes:
         lines.append("image formats:")
         lines += ["  " + n for n in img_notes]

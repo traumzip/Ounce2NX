@@ -123,6 +123,9 @@ PARTS = [
     ("AMD FidelityFX Super Resolution 1 (shaders ported to GLSL)", "", "MIT",
      "https://github.com/GPUOpen-Effects/FidelityFX-FSR", ("runtime",),
      {"FSR1.txt": "src/runtime/shaders/LICENSE-FSR1.txt"}, ""),
+    ("Snapdragon Game Super Resolution 1 (shaders rewritten for the runtime)", "", "BSD-3-Clause",
+     "https://github.com/SnapdragonStudios/snapdragon-gsr", ("runtime",),
+     {"SGSR1.txt": "src/runtime/shaders/LICENSE-SGSR1.txt"}, ""),
     ("nxnative (the runtime's video decoder protocol; the shader translator's Ampere decoder "
      "and fixes)", "", "MIT", "",
      ("runtime", "tools"), {"nxnative.txt": RYU + "LICENSE-nxnative.txt"}, ""),

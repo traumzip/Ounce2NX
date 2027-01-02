@@ -53,8 +53,8 @@
 // 00-diagnostics.ini probes the race's mesh levels and pixel error.
 
 //! base = 0x230
-//! option = lod:game off Level of detail: Game's choice
-//! option = lod:low on Level of detail: Lower
+//! option = lod:game on Level of detail: Game's choice
+//! option = lod:low off Level of detail: Lower
 //! option = lod:lowest off Level of detail: Lowest
 //! note = lod:low Simpler distant scenery, lighter
 //! note = lod:lowest Simplest distant scenery, lightest

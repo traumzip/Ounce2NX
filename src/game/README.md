@@ -10,6 +10,6 @@ profile in [`games/`](../../games/).
 | File | Contents |
 |---|---|
 | `main.c` | start-up; a packed title also installs its settings files on the SD card |
-| `start_screen.c` | the start screen, where + or - opens the settings app |
+| `start_screen.c` | the start screen, on a thread of its own beside the boot; + or - there opens the settings app |
 | `hbnro_launch.c`, `hbnro_entry.s` | run the settings app inside the title |
 | `title_log.c` | the log of a run that does not start the game |

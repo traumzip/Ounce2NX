@@ -446,7 +446,7 @@ static bool gb_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem
     if (!(have_p = nvnMemoryPoolInitialize(&ppool, &ppoolb))) {
         goto out;
     }
-    NvnPoolHost *ph = &g_nvn.pools[((const NvnPool *)&ppool)->slot - 1];
+    NvnPoolHost *ph = nvn_pool(((const NvnPool *)&ppool)->slot);
     const uint64_t given = GBT_SIZE - 2 * VP_PAGE;
     *step = "zero pages given back";
     *got = (uint32_t)(__atomic_load_n(&ph->gb_bytes, __ATOMIC_ACQUIRE) >> 10);
@@ -464,7 +464,7 @@ static bool gb_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem
     if (!(have_v = nvnMemoryPoolInitialize(&vpool, &vpoolb))) {
         goto out;
     }
-    NvnPoolHost *vh = &g_nvn.pools[((const NvnPool *)&vpool)->slot - 1];
+    NvnPoolHost *vh = nvn_pool(((const NvnPool *)&vpool)->slot);
     *step = "a map before first use waits";
     const NvnMapRequest m = {(const NvnPool *)&ppool, 0, 0, GBT_SIZE,
                              (int32_t)O2N_NVN_CLASS_DEFAULT, 0};
@@ -660,7 +660,7 @@ static bool ximg_test(void *dev, void *queue, void *sync, void *pool, uint8_t *m
     if (!(have_p = nvnMemoryPoolInitialize(&xpool, &xpoolb))) {
         goto out;
     }
-    NvnPoolHost *xh = &g_nvn.pools[((const NvnPool *)&xpool)->slot - 1];
+    NvnPoolHost *xh = nvn_pool(((const NvnPool *)&xpool)->slot);
     *step = "colour texture on a block without deko3d's image mappings";
     nvnTextureBuilderSetDefaults(&texb);
     nvnTextureBuilderSetDevice(&texb, dev);
@@ -946,6 +946,466 @@ out:
     }
     free(ctl);
     free(om);
+    return ok;
+}
+
+/* Blocks over the same memory that share its GPU driver handles
+   (nvn_share.c, o2n/gpushare.h). A pool of a window and a bit, whose last
+   page is not a whole one: a texture inside the first window makes a block
+   over that window, one across the window's end a block over all of the pool
+   and with it the second handle, the pool's address a third block. All
+   three must hold each byte once, and the GPU must read and write across
+   the border between the handles: the texture there reads as the same
+   texture inside the first window, a buffer copy across the border and one
+   at the pool's end give their words, a depth texture across it (its kind
+   goes to pages of both handles) is cleared and read as one inside the
+   window, and a clear of the colour texture shows in the buffer's words on
+   both sides. The verdict (g_nvn_share_test) decides whether games' blocks
+   share. */
+#define SH_WIN (1u << NVN_RANGE_SHIFT)
+#define SH_SIZE (SH_WIN + 2 * VP_PAGE + 0x1000u)
+#define SH_IN_OFF (SH_WIN / 2)        /* the textures inside the window */
+#define SH_OVER_OFF (SH_WIN - VP_PAGE) /* those across its end: a page on each side */
+#define SH_TEX_W 256
+#define SH_TEX_H 128
+static bool share_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
+                       const char **step, uint32_t *got)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnMemoryPoolGetBufferAddress, uint64_t, const void *);
+    FN(nvnMemoryPoolInvalidateMappedRange, void, void *, int64_t, size_t);
+    FN(nvnQueueSubmitCommands, void, void *, int, const uint64_t *);
+    FN(nvnQueueFenceSync, void, void *, void *, int, int);
+    FN(nvnQueueFlush, void, void *);
+    FN(nvnSyncWait, int, const void *, uint64_t);
+    FN(nvnCommandBufferInitialize, bool, void *, void *);
+    FN(nvnCommandBufferFinalize, void, void *);
+    FN(nvnCommandBufferAddCommandMemory, void, void *, const void *, int64_t, size_t);
+    FN(nvnCommandBufferAddControlMemory, void, void *, void *, size_t);
+    FN(nvnCommandBufferBeginRecording, void, void *);
+    FN(nvnCommandBufferEndRecording, uint64_t, void *);
+    FN(nvnCommandBufferSetRenderTargets, void, void *, int, const void *const *,
+       const void *const *, const void *, const void *);
+    FN(nvnCommandBufferClearColor, void, void *, int, const float *, int);
+    FN(nvnCommandBufferClearDepthStencil, void, void *, float, int, int, int);
+    FN(nvnCommandBufferCopyBufferToBuffer, void, void *, uint64_t, uint64_t, size_t, int);
+    FN(nvnCommandBufferCopyTextureToBuffer, void, void *, const void *, const void *,
+       const NvnCopyRegion *, uint64_t, int);
+    FN(nvnTextureBuilderSetDefaults, void, void *);
+    FN(nvnTextureBuilderSetDevice, void, void *, void *);
+    FN(nvnTextureBuilderSetFormat, void, void *, int);
+    FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
+    FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureBuilderGetStorageSize, size_t, const void *);
+    FN(nvnTextureInitialize, bool, void *, const void *);
+    FN(nvnTextureFinalize, void, void *);
+
+    static Blob spool, spoolb, cmd, texb, tex[4]; /* colour in, over, depth in, over */
+    bool ok = false, have_p = false, have_c = false;
+    uint32_t ntex = 0;
+    uint8_t *sm = memalign(VP_PAGE, SH_SIZE);
+    void *ctl = malloc(CTL_SIZE);
+    NvnHandles h0, h;
+    o2n_nvn_handles(&h0);
+    *got = 0;
+    *step = "memory";
+    if (!sm || !ctl) {
+        goto out;
+    }
+    memset(sm, 0, SH_SIZE);
+    for (uint32_t i = 0; i < VP_SIZE / 4; i++) {
+        uint32_t w = (i < VP_PAGE / 4 ? 0x33000000u : 0x44000000u) | i;
+        ((uint32_t *)(sm + SH_IN_OFF))[i] = w;
+        ((uint32_t *)(sm + SH_OVER_OFF))[i] = w;
+    }
+    for (uint32_t i = 0; i < 64; i++) {
+        ((uint32_t *)(sm + SH_SIZE))[(int)i - 64] = 0x77000000u | i;
+    }
+    armDCacheFlush(sm, SH_SIZE);
+    *step = "pool";
+    nvnMemoryPoolBuilderSetDefaults(&spoolb);
+    nvnMemoryPoolBuilderSetDevice(&spoolb, dev);
+    nvnMemoryPoolBuilderSetFlags(&spoolb, NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&spoolb, sm, SH_SIZE);
+    if (!(have_p = nvnMemoryPoolInitialize(&spool, &spoolb))) {
+        goto out;
+    }
+    *step = "textures";
+    nvnTextureBuilderSetDefaults(&texb);
+    nvnTextureBuilderSetDevice(&texb, dev);
+    nvnTextureBuilderSetSize2D(&texb, SH_TEX_W, SH_TEX_H);
+    const bool depth = g_nvn_vp_rekind == 1; /* depth kinds work */
+    for (; ntex < (depth ? 4 : 2); ntex++) {
+        nvnTextureBuilderSetFormat(&texb, ntex < 2 ? NVN_FORMAT_RGBA8 : 0x35);
+        nvnTextureBuilderSetStorage(&texb, &spool, ntex & 1 ? SH_OVER_OFF : SH_IN_OFF);
+        if (nvnTextureBuilderGetStorageSize(&texb) != VP_SIZE ||
+            !nvnTextureInitialize(&tex[ntex], &texb)) {
+            *got = ntex;
+            goto out;
+        }
+    }
+    *step = "the pool's address";
+    uint64_t va = nvnMemoryPoolGetBufferAddress(&spool);
+    uint64_t rb = nvnMemoryPoolGetBufferAddress(pool);
+    if (!va || !rb) {
+        goto out;
+    }
+    *step = "three blocks hold each byte once";
+    o2n_nvn_handles(&h);
+    *got = (uint32_t)((h.shared - h0.shared) >> 10);
+    if (h.nblocks != h0.nblocks + 3 || h.shared != h0.shared + SH_SIZE || h.apart != h0.apart ||
+        h.blocks <= h0.blocks + 2 * SH_WIN) {
+        goto out;
+    }
+    *step = "command buffer";
+    if (!(have_c = nvnCommandBufferInitialize(&cmd, dev))) {
+        goto out;
+    }
+    rb += VP_RB_OFF;
+    nvnCommandBufferAddControlMemory(&cmd, ctl, CTL_SIZE);
+    VpRec r = {queue,
+               sync,
+               pool,
+               &cmd,
+               mem,
+               0,
+               nvnCommandBufferAddCommandMemory,
+               nvnCommandBufferBeginRecording,
+               nvnCommandBufferEndRecording,
+               nvnQueueSubmitCommands,
+               nvnQueueFenceSync,
+               nvnQueueFlush,
+               nvnSyncWait,
+               nvnMemoryPoolInvalidateMappedRange};
+    /* The first and the last columns: the texture's first and second page. */
+    const NvnCopyRegion left = {0, 0, 0, VP_TEX_W, VP_TEX_W, 1};
+    const NvnCopyRegion right = {SH_TEX_W - VP_TEX_W, SH_TEX_H - VP_TEX_W, 0, VP_TEX_W, VP_TEX_W, 1};
+    *step = "GPU copies from the buffer";
+    vp_begin(&r);
+    nvnCommandBufferCopyBufferToBuffer(&cmd, va + SH_WIN - 256, rb, 512, 0);
+    nvnCommandBufferCopyBufferToBuffer(&cmd, va + SH_SIZE - 256, rb + 512, 256, 0);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[1], NULL, &left, rb + 0x400, 0);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[1], NULL, &right, rb + 0x800, 0);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[0], NULL, &left, rb + 0xC00, 0);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[0], NULL, &right, rb + 0x1000, 0);
+    if (!vp_run(&r, 512, 256, 0x77000000u, 1, ~0u, got)) {
+        goto out;
+    }
+    *step = "a buffer across the border";
+    if (memcmp(mem + VP_RB_OFF, sm + SH_WIN - 256, 512) != 0) {
+        *got = *(const uint32_t *)(mem + VP_RB_OFF + 256);
+        goto out;
+    }
+    *step = "a texture across the border reads as one inside the window";
+    if (!vp_same(&r, 0x400, 0xC00, 2 * VP_REF_BYTES, got)) {
+        goto out;
+    }
+    *step = "its last columns lie in the second page";
+    *got = *(const uint32_t *)(mem + VP_RB_OFF + 0x800);
+    if (*got >> 24 != 0x44 || mem[VP_RB_OFF + 0x403] != 0x33) {
+        goto out;
+    }
+    if (depth) {
+        *step = "GPU clear of the depth textures";
+        vp_begin(&r);
+        for (uint32_t i = 2; i < 4; i++) {
+            nvnCommandBufferSetRenderTargets(&cmd, 0, NULL, NULL, &tex[i], NULL);
+            nvnCommandBufferClearDepthStencil(&cmd, 1.0f, 1, 0x5A, 0xFF);
+        }
+        if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+            goto out;
+        }
+        *step = "GPU copies from the depth textures";
+        vp_begin(&r);
+        nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[3], NULL, &left, rb, 0);
+        nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[3], NULL, &right, rb + 0x400, 0);
+        nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[2], NULL, &left, rb + 0x800, 0);
+        nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[2], NULL, &right, rb + 0xC00, 0);
+        if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+            goto out;
+        }
+        *step = "a depth texture across the border reads as one inside the window";
+        if (!vp_same(&r, 0, 0x800, 2 * VP_REF_BYTES, got)) {
+            goto out;
+        }
+        *step = "the cleared depth texture reads not zero";
+        *got = *(const uint32_t *)(mem + VP_RB_OFF + 0x400);
+        if (!*got || !*(const uint32_t *)(mem + VP_RB_OFF)) {
+            goto out;
+        }
+    }
+    *step = "GPU clear of the colour texture across the border";
+    vp_begin(&r);
+    const void *rt[1] = {&tex[1]};
+    nvnCommandBufferSetRenderTargets(&cmd, 1, rt, NULL, NULL, NULL);
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    nvnCommandBufferClearColor(&cmd, 0, white, 0xF);
+    if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+        goto out;
+    }
+    *step = "the clear seen through the buffer on both sides";
+    vp_begin(&r);
+    nvnCommandBufferCopyBufferToBuffer(&cmd, va + SH_WIN - 256, rb, 512, 0);
+    if (!vp_run(&r, 0, 512, 0xFFFFFFFFu, 0, ~0u, got)) {
+        goto out;
+    }
+    *step = "done";
+    ok = true;
+out:
+    while (ntex) {
+        nvnTextureFinalize(&tex[--ntex]);
+    }
+    if (have_c) {
+        nvnCommandBufferFinalize(&cmd);
+    }
+    if (have_p) {
+        nvnMemoryPoolFinalize(&spool);
+    }
+    free(ctl);
+    free(sm);
+    o2n_nvn_handles(&h);
+    if (ok && (h.shared != h0.shared || h.nblocks != h0.nblocks)) {
+        *step = "the blocks are gone with their pool";
+        *got = (uint32_t)((h.shared - h0.shared) >> 10);
+        ok = false;
+    }
+    return ok;
+}
+
+/* The verdict on shared handles: the test above, then the virtual pool and
+   image mapping tests again with blocks that share, as far as they worked
+   without. */
+static void share_verdict(void *dev, void *queue, void *sync, void *pool, uint8_t *mem)
+{
+    NvnHandles h;
+    o2n_nvn_handles(&h);
+    /* Lanes need what the virtual pools' test just tried. */
+    o2n_nvn_lanes_on(g_nvn_vp_mode == 1);
+    if (h.off || g_nvn_ximg_test != 1) {
+        O2N_INFO("NVN self-test: GPU blocks that share the driver's handles not tested (%s); each "
+                 "has its own",
+                 h.off ? "gpu_map_once off" : "image mappings of the runtime's own do not work");
+        return;
+    }
+    const char *step = "start", *part = "", *s2 = "";
+    uint32_t got = 0, g2 = 0;
+    bool b0 = false, b1 = false, b2 = false;
+    const uint8_t rekind = g_nvn_vp_rekind;
+    g_nvn_share_test = 3;
+    bool ok = share_test(dev, queue, sync, pool, mem, &step, &got);
+    if (ok && g_nvn_vp_mode == 1) {
+        part = "virtual pools: ";
+        g_nvn_vp_rekind = 3;
+        ok = vpool_test(dev, queue, sync, pool, mem, &step, &got, &b0, &s2, &g2, &b1, &b2, &g2);
+        g_nvn_vp_rekind = rekind;
+        if (ok && rekind == 1 && !(b0 && b1)) {
+            ok = false;
+            step = s2;
+            got = g2;
+        }
+    }
+    if (ok) {
+        part = "image mappings: ";
+        ok = ximg_test(dev, queue, sync, pool, mem, &step, &got, &b0, &g2);
+    }
+    if (ok && g_nvn_ximg_offpage == 1) {
+        part = "depth textures off a page: ";
+        ok = ximg_offpage_test(dev, queue, sync, pool, mem, &step, &got);
+    }
+    g_nvn_share_test = ok ? 1 : 2;
+    if (ok) {
+        O2N_INFO("NVN self-test: GPU blocks over the same memory share the driver's handles (each "
+                 "byte held once; buffers, colour and depth textures across two handles, virtual "
+                 "pools and image mappings all read back by the GPU)");
+    } else {
+        o2n_nvn_lanes_on(false);
+        O2N_ERR("NVN self-test: GPU blocks that share the driver's handles FAILED at \"%s%s\" "
+                "(0x%08x); each block has its own, and memory under several blocks counts "
+                "several times against the driver's limit",
+                part, step, got);
+    }
+}
+
+/* negative_index_probe (nvn_indexprobe.c): a compute shader reads, writes,
+   adds and compares-and-swaps before the start of storage buffers. Inside a
+   pool, and in a virtual pool on a mapped page, that must meet the memory
+   there and change just the word it means. Before a pool's start, before the
+   lane and on an unmapped page it must find nothing: reads give 0 and nothing
+   changes. Then a page is unmapped, another one gets other memory and a pool
+   goes: the same places must be empty, or the new memory's. The GPU must go on
+   all the while. */
+static bool g_index_probe;
+
+void o2n_nvn_set_index_probe(bool on)
+{
+    g_index_probe = on;
+}
+
+#define IX_WORDS (VP_PAGE / 4)
+#define IX_PAGES 4u /* of a pool */
+#define IX_POOL (IX_PAGES * IX_WORDS)
+#define IX_BACK(words) (-(int32_t)(words))
+
+/* One run of the shader over the n spots, and the words of pm against what
+   they should be after it (mem). why: what was wrong. */
+static bool index_run(const NvnIndexSpot *spot, uint32_t n, uint32_t *pm, uint32_t *mem, char *why,
+                      size_t whysz)
+{
+    NvnCall c = {.op = NC_INDEX_PROBE, .a = {n, whysz}, .p = {spot}, .out = {mem, why}};
+    const uint32_t rc = o2n_gfx_run(o2n_nvn_service, &c, CSTEST_RPC_MS);
+    if (rc) {
+        snprintf(why, whysz, "the service call failed (0x%x)", rc);
+    }
+    if (rc || c.result) {
+        return false;
+    }
+    armDCacheFlush(pm, 2 * IX_POOL * 4);
+    for (uint32_t i = 0; i < 2 * IX_POOL; i++) {
+        if (pm[i] != mem[i]) {
+            snprintf(why, whysz, "word 0x%x of pool %u is 0x%08x, should be 0x%08x", i % IX_POOL,
+                     i / IX_POOL, pm[i], mem[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool index_probe(void *dev)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnMemoryPoolGetBufferAddress, uint64_t, const void *);
+    FN(nvnMemoryPoolMapVirtual, bool, void *, int, const void *);
+
+    static Blob pb, pools[2], vpool;
+    bool have[2] = {false, false}, have_v = false, ok = false;
+    char why[200] = "no memory";
+    const int32_t cls = (int32_t)O2N_NVN_CLASS_DEFAULT;
+    const size_t bytes = 2 * IX_POOL * 4;
+    uint32_t *pm = memalign(VP_PAGE, bytes), *mem = malloc(bytes), n = 0;
+    uint64_t gpu[2], at[2] = {0, 0}, v = 0;
+    NvnIndexSpot s[12];
+    if (!pm || !mem) {
+        goto out;
+    }
+    for (uint32_t i = 0; i < 2 * IX_POOL; i++) {
+        pm[i] = mem[i] = 0x66000000u | i;
+    }
+    armDCacheFlush(pm, bytes);
+    for (uint32_t i = 0; i < 2; i++) {
+        nvnMemoryPoolBuilderSetDefaults(&pb);
+        nvnMemoryPoolBuilderSetDevice(&pb, dev);
+        nvnMemoryPoolBuilderSetFlags(&pb, NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED);
+        nvnMemoryPoolBuilderSetStorage(&pb, pm + i * IX_POOL, IX_POOL * 4);
+        have[i] = nvnMemoryPoolInitialize(&pools[i], &pb);
+        gpu[i] = have[i] ? nvnMemoryPoolGetBufferAddress(&pools[i]) : 0;
+        if (!o2n_nvn_lane_sparse(gpu[i], &at[i])) {
+            snprintf(why, sizeof(why), "pool %u at GPU 0x%lx is in no sparse range that is mapped "
+                     "twice", i, (unsigned long)gpu[i]);
+            goto out;
+        }
+    }
+    /* lo, hi: the pool at the lower address and the other; their words in pm. */
+    const uint32_t lo = gpu[0] > gpu[1], hi = !lo, wl = lo * IX_POOL, wh = hi * IX_POOL;
+    const uint32_t apart = (uint32_t)((gpu[hi] - gpu[lo]) / 4);
+    if (gpu[hi] - at[hi] != gpu[lo] - at[lo]) {
+        snprintf(why, sizeof(why), "the pools at GPU 0x%lx and 0x%lx are not in one range",
+                 (unsigned long)gpu[lo], (unsigned long)gpu[hi]);
+        goto out;
+    }
+    s[n++] = (NvnIndexSpot){"inside a pool", gpu[lo] + VP_PAGE + 0x100, -1, wl + IX_WORDS + 0x40,
+                            wl + IX_WORDS + 0x3F};
+    s[n++] = (NvnIndexSpot){"far back inside a pool", gpu[lo] + 3 * VP_PAGE,
+                            IX_BACK(3 * IX_WORDS - 5), wl + 3 * IX_WORDS, wl + 5};
+    s[n++] = (NvnIndexSpot){"before a pool", gpu[lo], -1, wl, O2N_INDEX_NONE};
+    s[n++] = (NvnIndexSpot){"before the next pool", gpu[hi], -1, wh, O2N_INDEX_NONE};
+    s[n++] = (NvnIndexSpot){"before the range", gpu[lo], IX_BACK((at[lo] + O2N_GS_BEFORE) / 4), wl,
+                            O2N_INDEX_NONE};
+    s[n++] = (NvnIndexSpot){"from a pool into the one below", gpu[hi],
+                            IX_BACK(apart - 2 * IX_WORDS - 7), wh, wl + 2 * IX_WORDS + 7};
+    if (g_nvn_vp_mode == 1) {
+        nvnMemoryPoolBuilderSetDefaults(&pb);
+        nvnMemoryPoolBuilderSetDevice(&pb, dev);
+        nvnMemoryPoolBuilderSetFlags(&pb, NVN_POOL_VIRTUAL | NVN_POOL_CPU_NO_ACCESS |
+                                              NVN_POOL_GPU_CACHED);
+        nvnMemoryPoolBuilderSetStorage(&pb, NULL, 8 * VP_PAGE);
+        have_v = nvnMemoryPoolInitialize(&vpool, &pb);
+        v = have_v ? nvnMemoryPoolGetBufferAddress(&vpool) : 0;
+        /* Its pages 1, 3 and 4 are the higher pool's 1, 2 and 3. */
+        const NvnMapRequest m[2] = {
+            {(const NvnPool *)&pools[hi], VP_PAGE, VP_PAGE, VP_PAGE, cls, 0},
+            {(const NvnPool *)&pools[hi], 2 * VP_PAGE, 3 * VP_PAGE, 2 * VP_PAGE, cls, 0}};
+        uint64_t off;
+        if (!o2n_nvn_lane_sparse(v, &off) || !nvnMemoryPoolMapVirtual(&vpool, 2, m)) {
+            snprintf(why, sizeof(why), "the virtual pool was not made in such a range");
+            goto out;
+        }
+        s[n++] = (NvnIndexSpot){"a virtual pool, before a page", v + 4 * VP_PAGE, -1,
+                                wh + 3 * IX_WORDS, wh + 3 * IX_WORDS - 1};
+        s[n++] = (NvnIndexSpot){"a virtual pool, over an unmapped page", v + 3 * VP_PAGE,
+                                IX_BACK(2 * IX_WORDS - 9), wh + 2 * IX_WORDS, wh + IX_WORDS + 9};
+        s[n++] = (NvnIndexSpot){"a virtual pool, on an unmapped page", v + 3 * VP_PAGE, -1,
+                                wh + 2 * IX_WORDS, O2N_INDEX_NONE};
+        s[n++] = (NvnIndexSpot){"a virtual pool, before its first page", v + VP_PAGE, -1,
+                                wh + IX_WORDS, O2N_INDEX_NONE};
+    }
+    if (!index_run(s, n, pm, mem, why, sizeof(why))) {
+        goto out;
+    }
+    const uint32_t first = n;
+    n = 0;
+    nvnMemoryPoolFinalize(&pools[lo]);
+    have[lo] = false;
+    s[n++] = (NvnIndexSpot){"from a pool into one that went", gpu[hi],
+                            IX_BACK(apart - 2 * IX_WORDS - 7), wh, O2N_INDEX_NONE};
+    s[n++] = (NvnIndexSpot){"inside the pool that is left", gpu[hi] + VP_PAGE, -1, wh + IX_WORDS,
+                            wh + IX_WORDS - 1};
+    if (have_v) {
+        const NvnMapRequest m[2] = {
+            {NULL, 0, VP_PAGE, VP_PAGE, 0, 0},
+            {(const NvnPool *)&pools[hi], 0, 3 * VP_PAGE, VP_PAGE, cls, 0}};
+        if (!nvnMemoryPoolMapVirtual(&vpool, 2, m)) {
+            snprintf(why, sizeof(why), "the virtual pool's pages were not changed");
+            goto out;
+        }
+        s[n++] = (NvnIndexSpot){"a virtual pool, on a page unmapped again", v + 4 * VP_PAGE,
+                                IX_BACK(3 * IX_WORDS - 9), wh + 3 * IX_WORDS, O2N_INDEX_NONE};
+        s[n++] = (NvnIndexSpot){"a virtual pool, on a page with other memory", v + 4 * VP_PAGE,
+                                IX_BACK(11), wh + 3 * IX_WORDS, wh + IX_WORDS - 11};
+    }
+    if (!index_run(s, n, pm, mem, why, sizeof(why))) {
+        goto out;
+    }
+    n += first;
+    ok = true;
+out:
+    if (have_v) {
+        nvnMemoryPoolFinalize(&vpool);
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        if (have[i]) {
+            nvnMemoryPoolFinalize(&pools[i]);
+        }
+    }
+    free(mem);
+    free(pm);
+    if (ok) {
+        O2N_INFO("negative index probe: PASSED (a shader's read, store, add and compare-and-swap "
+                 "before the start of %u storage buffers met the memory there, or nothing where "
+                 "none is mapped; virtual pools %s)",
+                 n, have_v ? "too" : "not tested");
+    } else {
+        O2N_ERR("negative index probe: FAILED: %s", why);
+    }
     return ok;
 }
 
@@ -2190,7 +2650,7 @@ out:
    must be written (no green left), the outer columns must keep their
    colours away from the middle rows (so a flipped picture fails), and a
    column at the seam must hold some of both (the copy is filtered). With
-   Bilinear + sharpening or FSR 1 for the scene (scene_upscale) the
+   one of the runtime's upscalers for the scene (scene_upscale) the
    runtime's upscaler runs in place of the copy (nvn_dk.c dlss_upscale),
    with FXAA first under scene_fxaa (it blends the outer columns' texels
    beside the middle rows by about 5%, a quarter of which reaches the rows
@@ -2745,6 +3205,10 @@ static bool run(uint32_t *pixel)
                         "drawn",
                         ostep, ogot);
             }
+        }
+        share_verdict(&dev, &queue, &sync, &pool, mem);
+        if (g_index_probe) {
+            index_probe(&dev);
         }
     }
     if (g_o2n_gfx.diagnostics) {

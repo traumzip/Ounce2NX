@@ -38,6 +38,7 @@ void o2n_log_set_dir(const char *game)
 static FILE *g_file;
 static void (*g_mirror)(const char *line, size_t len);
 static uint64_t g_dropped_seen;
+static bool g_hold;
 
 static void sink(void *ctx, const char *line, size_t len)
 {
@@ -78,7 +79,8 @@ bool o2n_logfile_open(const char *path)
 void o2n_logfile_pump(void)
 {
     static int busy;
-    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&g_hold, __ATOMIC_RELAXED) ||
+        __atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
         return;
     }
     uint64_t dropped = o2n_log_dropped();
@@ -104,6 +106,11 @@ void o2n_logfile_close(void)
         fclose(g_file);
         g_file = NULL;
     }
+}
+
+void o2n_logfile_hold(bool on)
+{
+    __atomic_store_n(&g_hold, on, __ATOMIC_RELAXED);
 }
 
 void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len))

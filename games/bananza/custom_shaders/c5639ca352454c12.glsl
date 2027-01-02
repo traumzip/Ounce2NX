@@ -21,11 +21,15 @@
 #extension GL_EXT_shader_image_load_formatted : enable
 #extension GL_ARB_compute_shader : enable
 
+#ifdef O2N_RUNTIME
+#include "sharpening.inc"
+#else
 layout (binding = 0, std140) uniform _support
 {
     vec4 translator[128];
     uvec4 runtime; // x: 1 when sampler 0 filters
 } support;
+#endif
 
 layout (binding = 1, std140) uniform _cp_c24
 {
@@ -52,10 +56,19 @@ int quot(int a, int b)
     return q;
 }
 
+#ifdef O2N_RUNTIME
+// What the pixel and each neighbour count: 1.5 and 0.125 at full strength.
+float own = 1.0 + 0.5 * SHARPENING, others = 0.125 * SHARPENING;
+#endif
+
 // Pixel c, the sum of its neighbours, and the lowest and highest of the five.
 vec3 sharp(vec3 c, vec3 sum, vec3 lo, vec3 hi)
 {
+#ifdef O2N_RUNTIME
+    return max(min(own * c - others * sum, hi), lo);
+#else
     return max(min(1.5 * c - 0.125 * sum, hi), lo);
+#endif
 }
 
 vec3 tap(float u, float v)

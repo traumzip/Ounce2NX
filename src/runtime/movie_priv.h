@@ -49,6 +49,7 @@ typedef struct {
     void *ev[4]; /* the entries that were events at registration */
     int32_t w, h; /* picture size, fixed by the first packet (lk) */
     bool fmt_sent; /* (lk) */
+    bool stopped;  /* (lk) Stop came and no Start since: a Configure is for another movie */
     O2nMvCore c;   /* (lk) */
     uint8_t *in[O2N_MV_NIN];
     /* Worker: one NV12 picture per slot, made at first use. */

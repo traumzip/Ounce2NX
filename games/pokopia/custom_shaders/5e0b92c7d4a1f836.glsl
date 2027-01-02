@@ -18,6 +18,10 @@ layout (binding = 0) uniform sampler2D cp_t_tcb_8;
 layout (binding = 0, rgba8) uniform image2D cp_i_tcb_48_rgba8;
 layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef O2N_RUNTIME
+#include "sharpening.inc"
+#endif
+
 // The sharpened pixel e from its upper, left, right and lower neighbours.
 vec3 sharpen(vec3 b, vec3 d, vec3 e, vec3 f, vec3 h)
 {
@@ -27,6 +31,9 @@ vec3 sharpen(vec3 b, vec3 d, vec3 e, vec3 f, vec3 h)
     precise vec3 light = (-max(e, hi) + 1.0) * (1.0 / fma(lo, vec3(4.0), vec3(-4.0)));
     precise vec3 lobes = max(dark, light);
     precise float lobe = max(min(0.0, max(lobes.x, max(lobes.y, lobes.z))), -0.1875) * cp_c3.data[0].x;
+#ifdef O2N_RUNTIME
+    lobe *= SHARPENING;
+#endif
     precise float w = fma(lobe, 4.0, 1.0);
     int guess = 0x7EF19FFF - floatBitsToInt(w);
     precise float r = intBitsToFloat(guess) * fma(-w, intBitsToFloat(guess), 2.0);

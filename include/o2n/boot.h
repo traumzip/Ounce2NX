@@ -4,7 +4,8 @@
  * Boot probe: loads a game dump, rewrites and maps its modules into this
  * process and enters it, logging everything to the SD card.
  *
- * Steps (each one is logged and flushed before the next):
+ * Steps (each one is logged and flushed before the next; beside a start
+ * screen the log reaches the card when that is over):
  *   1. self-test: rewrite, map and run a synthetic blob through the same path
  *   2. read the dump: NPDM, module headers, build IDs
  *   3. load: decompress and hash-check every module into the arena source
@@ -15,7 +16,8 @@
  * cfg->boot_stop ends the run after step 1 (selftest) or 5 (map; everything
  * is unmapped again). If anything fails before step 6, everything is undone
  * and the function returns, so the title can show the reason and close
- * normally. Once the game is entered, the runtime only supervises: when the
+ * normally. Steps 1 to 4 can run while the title's start screen is up
+ * (O2nBootHooks go). Once the game is entered, the runtime only supervises: when the
  * game stops (exit, abort, crash, retry loop), the report is written and the
  * application exits through am.
  */
@@ -30,7 +32,20 @@ typedef struct {
     void (*print)(const char *line, size_t len);
     /* Called right before the game is entered; release the display. */
     void (*release_display)(void);
+    /* A start screen that is up while o2n_boot works on another thread (both
+       NULL: none is). left: whether the player left it for something other
+       than the game (no waiting; o2n_boot asks between its longer steps and
+       then stops). go: waits until it is over; true when the game is to
+       start. o2n_boot loads, rewrites and maps the modules before it calls
+       go, and only then opens the log file (the earlier runs' logs stay when
+       the game does not start) and does what it could not undo. */
+    bool (*left)(void);
+    bool (*go)(void);
 } O2nBootHooks;
+
+/* What o2n_boot returns when go said no: everything is undone, and the log
+   lines are still in the ring. */
+#define O2N_BOOT_LEFT 1
 
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              const O2nBootHooks *hooks, char *err, size_t errsz);
@@ -54,6 +69,9 @@ void o2n_log_set_dir(const char *game);
 bool o2n_logfile_open(const char *path);
 void o2n_logfile_pump(void); /* drain the ring to the file and fsync */
 void o2n_logfile_close(void);
+/* While on, o2n_logfile_pump leaves the lines in the ring: the file they
+   belong in opens later. */
+void o2n_logfile_hold(bool on);
 void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));
 
 /* One-line summary of the last run, kept next to the log. */

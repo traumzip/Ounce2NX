@@ -9,7 +9,7 @@ calls and services, and the graphics.
 ### Which games work?
 
 Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
-Fever, Fast Fusion, Mewgenics and Donkey Kong Bananza (experimental).
+Fever, Fast Fusion, Mewgenics and Donkey Kong Bananza.
 
 ### Does it work on stock firmware?
 

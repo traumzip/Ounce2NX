@@ -146,8 +146,9 @@ uint32_t o2n_vd_release(O2nVdCore *c, uint32_t i, O2nVdFilled *filled, O2nVdDrop
 uint32_t o2n_vd_props(const O2nVdCore *c, uint32_t i, uint16_t *w, uint16_t *h, int64_t *ts,
                       bool *eos);
 /* Whether a sync handle (index, generation) is reached: its buffer holds
-   the picture of that registration or release. An index out of range reads
-   as reached; a buffer unregistered since is never filled. */
+   the picture of that registration or release. An index out of range and a
+   buffer unregistered since read as reached: a game that waits for one would
+   wait without end. */
 bool o2n_vd_sync_reached(const O2nVdCore *c, uint32_t i, uint32_t gen);
 
 /* Worker: takes the next packet when there is room for its picture. */

@@ -102,6 +102,10 @@ static inline O2nRewriteTarget *o2n_rewrite_area(O2nRewriteTarget *t, uint64_t s
  * O2N_SITE_UNSUPPORTED. */
 int o2n_rewrite_classify(uint32_t insn, const O2nRewriteOptions *opt);
 
+/* The first word from `from` on that may be a site (the words before it are
+ * O2N_SITE_NONE, whatever the options), or `words` when none is. */
+size_t o2n_rewrite_next(const uint32_t *text, size_t from, size_t words);
+
 /* Upper bound of patch words one site needs (0 for in-place rewrites). */
 size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt);
 

@@ -413,7 +413,11 @@ static uint32_t hk_configure(void **self, void *md)
         SDK(FnFindI32, md_find_i32)(md, "height", &h);
     }
     o2n_spin_lock(&d->lk);
-    if (w > 0 && h > 0 && !d->fmt_sent) {
+    if (d->stopped && (w <= 0 || h <= 0)) {
+        d->fmt_sent = false; /* the size comes from the first key frame */
+        d->w = d->h = 0;
+    } else if (w > 0 && h > 0 && (d->stopped || !d->fmt_sent)) {
+        d->fmt_sent &= w == d->w && h == d->h;
         d->w = w;
         d->h = h;
     }
@@ -454,6 +458,7 @@ static uint32_t hk_start(void **self)
     }
     o2n_spin_lock(&d->lk);
     o2n_mv_start(&d->c);
+    d->stopped = false;
     o2n_spin_unlock(&d->lk);
     if (trace(d, C_START)) {
         O2N_INFO("movie: decoder %u: Start", dec_index(d));
@@ -474,6 +479,9 @@ static uint32_t hk_stop(void **self)
     events_off(d);
     request(d, MV_REQ_CLOSE);
     events_drop(d);
+    o2n_spin_lock(&d->lk);
+    d->stopped = true;
+    o2n_spin_unlock(&d->lk);
     return 0;
 }
 
@@ -491,6 +499,7 @@ static uint32_t hk_reset(void **self)
     events_drop(d);
     o2n_spin_lock(&d->lk);
     d->fmt_sent = false;
+    d->w = d->h = 0;
     o2n_spin_unlock(&d->lk);
     return 0;
 }

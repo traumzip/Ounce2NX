@@ -9,7 +9,8 @@
 #define FILE_ENTRY 0x20u
 
 typedef struct {
-    char *path; /* full path, leading '/'; "" for the root */
+    const char *path; /* in its entry's path, len bytes; none for the root */
+    uint32_t len;
     uint32_t name_off, name_len;
     uint32_t parent; /* index into the sorted directories */
     uint32_t entry_offset;
@@ -46,9 +47,28 @@ uint32_t o2n_romfs_buckets(uint32_t n)
     return c;
 }
 
+/* As strcmp of the two paths. */
+static int path_cmp(const char *a, uint32_t alen, const char *b, uint32_t blen)
+{
+    int c = memcmp(a, b, alen < blen ? alen : blen);
+    return c ? c : alen < blen ? -1 : alen > blen;
+}
+
 static int by_path(const void *a, const void *b)
 {
-    return strcmp(((const Node *)a)->path, ((const Node *)b)->path);
+    const Node *x = (const Node *)a, *y = (const Node *)b;
+    return path_cmp(x->path, x->len, y->path, y->len);
+}
+
+/* Sorts, unless v is sorted already, as what a pack or a dump lists is. */
+static void sort_nodes(Node *v, uint32_t n)
+{
+    for (uint32_t i = 1; i < n; i++) {
+        if (by_path(&v[i - 1], &v[i]) > 0) {
+            qsort(v, n, sizeof(Node), by_path);
+            return;
+        }
+    }
 }
 
 static uint32_t align4(uint32_t v)
@@ -56,17 +76,13 @@ static uint32_t align4(uint32_t v)
     return (v + 3) & ~3u;
 }
 
-/* Index of the directory with this full path in the sorted array, or NONE. */
-static uint32_t find_dir(const Node *dirs, uint32_t n, const char *path, size_t len)
+/* Index of the node with this path in the sorted array, or NONE. */
+static uint32_t find_node(const Node *v, uint32_t n, const char *path, uint32_t len)
 {
     uint32_t lo = 0, hi = n;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
-        const char *p = dirs[mid].path;
-        int c = strncmp(p, path, len);
-        if (c == 0 && p[len] != 0) {
-            c = 1;
-        }
+        int c = path_cmp(v[mid].path, v[mid].len, path, len);
         if (c == 0) {
             return mid;
         }
@@ -79,30 +95,39 @@ static uint32_t find_dir(const Node *dirs, uint32_t n, const char *path, size_t 
     return NONE;
 }
 
-static char *full_path(const char *rel, size_t len)
-{
-    char *p = (char *)malloc(len + 2);
-    if (p) {
-        p[0] = '/';
-        memcpy(p + 1, rel, len);
-        p[len + 1] = 0;
-    }
-    return p;
-}
-
 static void set_name(Node *n)
 {
-    const char *slash = strrchr(n->path, '/');
-    n->name_off = slash ? (uint32_t)(slash - n->path + 1) : 0;
-    n->name_len = (uint32_t)strlen(n->path) - n->name_off;
+    uint32_t k = n->len;
+    while (k && n->path[k - 1] != '/') {
+        k--;
+    }
+    n->name_off = k;
+    n->name_len = n->len - k;
 }
 
-static void free_nodes(Node *v, uint32_t n)
+/* The directory n lies in; last: that of the node before it, most often the
+   same. */
+static uint32_t find_parent(const Node *dirs, uint32_t nd, const Node *n, uint32_t last)
 {
-    for (uint32_t i = 0; v && i < n; i++) {
-        free(v[i].path);
+    const uint32_t len = n->name_off ? n->name_off - 1 : 0;
+    if (last != NONE && dirs[last].len == len && memcmp(dirs[last].path, n->path, len) == 0) {
+        return last;
     }
-    free(v);
+    return find_node(dirs, nd, n->path, len);
+}
+
+/* How far two paths are the same. */
+static uint32_t common(const char *a, uint32_t alen, const char *b, uint32_t blen)
+{
+    const uint32_t end = alen < blen ? alen : blen;
+    uint32_t n = 0;
+    while (n + 8 <= end && o2n_rd64((const uint8_t *)a + n) == o2n_rd64((const uint8_t *)b + n)) {
+        n += 8;
+    }
+    while (n < end && a[n] == b[n]) {
+        n++;
+    }
+    return n;
 }
 
 void o2n_romfs_free(O2nRomfsImage *img)
@@ -116,8 +141,9 @@ int o2n_romfs_build(const O2nRomfsEntry *entries, uint32_t count, O2nRomfsImage 
                     size_t errsz)
 {
     memset(img, 0, sizeof(*img));
-    /* Upper bounds: every file, and every path component of every entry. */
-    uint32_t max_dirs = 1, nf = 0;
+    /* Upper bounds: every file, and every path component of every entry that
+       the entry before does not have too. */
+    uint32_t max_dirs = 1, nf = 0, last = 0;
     for (uint32_t i = 0; i < count; i++) {
         const char *p = entries[i].path;
         size_t len = strlen(p);
@@ -125,9 +151,10 @@ int o2n_romfs_build(const O2nRomfsEntry *entries, uint32_t count, O2nRomfsImage 
             o2n_snprintf(err, errsz, "bad RomFS path \"%s\"", p);
             return -1;
         }
-        for (size_t k = 0; k < len; k++) {
+        for (size_t k = i ? common(entries[i - 1].path, last, p, (uint32_t)len) : 0; k < len; k++) {
             max_dirs += p[k] == '/';
         }
+        last = (uint32_t)len;
         max_dirs += entries[i].dir;
         nf += !entries[i].dir;
     }
@@ -141,51 +168,44 @@ int o2n_romfs_build(const O2nRomfsEntry *entries, uint32_t count, O2nRomfsImage 
     }
     uint32_t nd = 0;
     int rc = -1;
-    dirs[nd++].path = full_path("", 0);
-    dirs[0].path[0] = 0;
+    dirs[nd++].path = "";
     nf = 0;
     for (uint32_t i = 0; i < count; i++) {
         const char *p = entries[i].path;
-        size_t len = strlen(p);
-        for (size_t k = 0; k <= len; k++) {
-            if ((k < len && p[k] == '/') || (k == len && entries[i].dir)) {
-                dirs[nd++].path = full_path(p, k);
-                if (!dirs[nd - 1].path) {
-                    goto out;
-                }
+        const uint32_t len = (uint32_t)strlen(p);
+        for (uint32_t k = i ? common(entries[i - 1].path, last, p, len) : 0; k < len; k++) {
+            if (p[k] == '/') {
+                dirs[nd].path = p;
+                dirs[nd++].len = k;
             }
         }
-        if (!entries[i].dir) {
-            files[nf].path = full_path(p, len);
-            if (!files[nf].path) {
-                goto out;
-            }
-            files[nf].src = i;
-            files[nf].size = entries[i].size;
-            nf++;
-        }
+        Node *n = entries[i].dir ? &dirs[nd++] : &files[nf++];
+        n->path = p;
+        n->len = len;
+        n->src = i;
+        n->size = entries[i].size;
+        last = len;
     }
     /* Sort, then drop repeated directories. */
-    qsort(dirs, nd, sizeof(Node), by_path);
+    sort_nodes(dirs, nd);
     uint32_t u = 0;
     for (uint32_t i = 0; i < nd; i++) {
-        if (u && strcmp(dirs[u - 1].path, dirs[i].path) == 0) {
-            free(dirs[i].path);
-            continue;
+        if (!u || by_path(&dirs[u - 1], &dirs[i]) != 0) {
+            dirs[u++] = dirs[i];
         }
-        dirs[u++] = dirs[i];
     }
     nd = u;
-    qsort(files, nf, sizeof(Node), by_path);
+    sort_nodes(files, nf);
     for (uint32_t i = 1; i < nf; i++) {
-        if (strcmp(files[i - 1].path, files[i].path) == 0) {
-            o2n_snprintf(err, errsz, "RomFS path \"%s\" twice", files[i].path);
+        if (by_path(&files[i - 1], &files[i]) == 0) {
+            o2n_snprintf(err, errsz, "RomFS path \"/%s\" twice", files[i].path);
             goto out;
         }
     }
-    for (uint32_t i = 0; i < nf; i++) {
-        if (find_dir(dirs, nd, files[i].path, strlen(files[i].path)) != NONE) {
-            o2n_snprintf(err, errsz, "RomFS path \"%s\" is a file and a directory", files[i].path);
+    for (uint32_t i = 0; i < nd; i++) {
+        uint32_t f = find_node(files, nf, dirs[i].path, dirs[i].len);
+        if (f != NONE) {
+            o2n_snprintf(err, errsz, "RomFS path \"/%s\" is a file and a directory", files[f].path);
             goto out;
         }
     }
@@ -197,9 +217,9 @@ int o2n_romfs_build(const O2nRomfsEntry *entries, uint32_t count, O2nRomfsImage 
         Node *d = &dirs[i];
         set_name(d);
         d->child = d->sibling = d->file = NONE;
-        d->parent = i == 0 ? 0 : find_dir(dirs, nd, d->path, d->name_off - 1);
+        d->parent = i == 0 ? 0 : find_parent(dirs, nd, d, dirs[i - 1].parent);
         if (d->parent == NONE) {
-            o2n_snprintf(err, errsz, "RomFS directory \"%s\" has no parent", d->path);
+            o2n_snprintf(err, errsz, "RomFS directory \"/%.*s\" has no parent", (int)d->len, d->path);
             goto out;
         }
         d->entry_offset = dir_table;
@@ -209,9 +229,9 @@ int o2n_romfs_build(const O2nRomfsEntry *entries, uint32_t count, O2nRomfsImage 
         Node *f = &files[i];
         set_name(f);
         f->sibling = NONE;
-        f->parent = find_dir(dirs, nd, f->path, f->name_off - 1);
+        f->parent = find_parent(dirs, nd, f, i ? files[i - 1].parent : NONE);
         if (f->parent == NONE) {
-            o2n_snprintf(err, errsz, "RomFS file \"%s\" has no parent", f->path);
+            o2n_snprintf(err, errsz, "RomFS file \"/%s\" has no parent", f->path);
             goto out;
         }
         f->entry_offset = file_table;
@@ -306,8 +326,8 @@ out:
         }
         o2n_romfs_free(img);
     }
-    free_nodes(dirs, nd);
-    free_nodes(files, nf);
+    free(dirs);
+    free(files);
     return rc;
 }
 

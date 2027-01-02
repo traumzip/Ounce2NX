@@ -116,13 +116,25 @@ static void load_settings(O2nConfig *cfg, const O2nGameInfo *gi, const char *fol
     o2n_log_set_level(cfg->log_level);
 }
 
-/* Boots the game; shows why when it did not start. */
-static void run_game(const O2nConfig *cfg, const O2nGameInfo *gi, const char *folder)
+static bool left_for(const char *folder, O2nStartChoice choice);
+
+static bool screen_go(void)
+{
+    return o2n_title_screen_end() == O2N_START_GAME;
+}
+
+/* Boots the game; shows why when it did not start. screen: the start screen
+   is up on its own thread, and the boot goes on beside it. */
+static void run_game(const O2nConfig *cfg, const O2nGameInfo *gi, const char *folder, bool screen)
 {
     char err[256];
-    O2nBootHooks hooks = {print_line, release_display};
+    O2nBootHooks hooks = {print_line, release_display, screen ? o2n_title_screen_left : NULL,
+                          screen ? screen_go : NULL};
     int rc = o2n_boot(cfg, gi, folder, &hooks, err, sizeof(err));
     /* o2n_boot returns only when the game was not entered. */
+    if (screen && !left_for(folder, o2n_title_screen_end())) {
+        return;
+    }
     char title[200], text[400];
     snprintf(title, sizeof(title), "%s - Ounce2NX %s", gi->name[0] ? gi->name : folder,
              O2N_VERSION);
@@ -214,34 +226,10 @@ static void title_failed(const char *text)
     o2n_title_message("Ounce2NX " O2N_VERSION, text, O2N_TITLE_LOG);
 }
 
-/* The start screen, when the game's settings have it on (start_screen),
-   and the settings app opened from it. True: start the game now; false:
+/* What the player chose at the start screen. True: start the game; false:
    the title was closed there, or the settings app did not start (shown). */
-static bool title_start(const char *folder, const O2nGameInfo *gi, const O2nConfig *cfg)
+static bool left_for(const char *folder, O2nStartChoice choice)
 {
-    if (g_dump_title) {
-        /* Its own start screen, whatever start_screen says: the run is not
-           the game's. */
-        O2N_INFO("title: the module dump title: the game runs once without its picture");
-        o2n_dump_mode_set(gi->name[0] ? gi->name : folder);
-        if (o2n_title_dump_intro(gi->name[0] ? gi->name : NULL) == O2N_START_CLOSE) {
-            O2N_INFO("title: closed at the start screen");
-            o2n_title_log_open();
-            o2n_title_log_close();
-            return false;
-        }
-        return true;
-    }
-    if (restarted_for_game(folder)) {
-        O2N_INFO("title: restarted after the settings app: no start screen");
-        return true;
-    }
-    if (!cfg->start_screen) {
-        O2N_INFO("title: no start screen (start_screen = off)");
-        return true;
-    }
-    bool settings = o2n_title_settings_ok(O2N_TITLE_SETTINGS_NRO);
-    O2nStartChoice choice = o2n_title_start_screen(gi->name[0] ? gi->name : NULL, settings);
     if (choice == O2N_START_CLOSE) {
         O2N_INFO("title: closed at the start screen");
         o2n_title_log_open();
@@ -257,6 +245,38 @@ static bool title_start(const char *folder, const O2nGameInfo *gi, const O2nConf
         return false;
     }
     return true;
+}
+
+/* The start screen, when the game's settings have it on (start_screen).
+   True: start the game now, with *screen while the start screen is still up
+   on its own thread; false: the title is done (left_for). */
+static bool title_start(const char *folder, const O2nGameInfo *gi, const O2nConfig *cfg,
+                        bool *screen)
+{
+    *screen = false;
+    if (g_dump_title) {
+        /* Its own start screen, whatever start_screen says: the run is not
+           the game's. */
+        O2N_INFO("title: the module dump title: the game runs once without its picture");
+        o2n_dump_mode_set(gi->name[0] ? gi->name : folder);
+        return left_for(folder, o2n_title_dump_intro(gi->name[0] ? gi->name : NULL));
+    }
+    if (restarted_for_game(folder)) {
+        O2N_INFO("title: restarted after the settings app: no start screen");
+        return true;
+    }
+    if (!cfg->start_screen) {
+        O2N_INFO("title: no start screen (start_screen = off)");
+        return true;
+    }
+    bool settings = o2n_title_settings_ok(O2N_TITLE_SETTINGS_NRO);
+    const char *name = gi->name[0] ? gi->name : NULL;
+    /* The process handle first: getting it closes sm: for a moment, in which
+       the screen could not open its services (libnx's nvInitialize never
+       returns then). It is kept, so the boot does not close sm: again. */
+    uint32_t rc;
+    *screen = o2n_loader_self(&rc) != 0 && o2n_title_screen_begin(name, settings);
+    return *screen || left_for(folder, o2n_title_start_screen(name, settings));
 }
 
 static void run_packed(uint64_t pid)
@@ -292,11 +312,12 @@ static void run_packed(uint64_t pid)
     load_settings(&cfg, &gi, pk.folder);
     O2N_INFO("packed title: %s, stamp %s, packed by %s", pk.folder, pk.stamp,
              pk.runtime[0] ? pk.runtime : "(unknown)");
-    if (!title_start(pk.folder, &gi, &cfg)) {
+    bool screen;
+    if (!title_start(pk.folder, &gi, &cfg, &screen)) {
         return;
     }
     o2n_boot_set_files(O2N_PACKED_GAME_DIR);
-    run_game(&cfg, &gi, pk.folder);
+    run_game(&cfg, &gi, pk.folder, screen);
 }
 
 /* A title without the game's files, installed over a packed one of the
@@ -358,8 +379,9 @@ int main(int argc, char **argv)
     drop_packed_mark(folder, pid);
     O2nConfig cfg;
     load_settings(&cfg, &gi, folder);
-    if (title_start(folder, &gi, &cfg)) {
-        run_game(&cfg, &gi, folder);
+    bool screen;
+    if (title_start(folder, &gi, &cfg, &screen)) {
+        run_game(&cfg, &gi, folder, screen);
     }
     return 0;
 }

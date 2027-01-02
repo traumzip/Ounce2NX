@@ -21,6 +21,9 @@
     "                              a branch of the module made by the version before goes to",
     "                              its first code bundle",
     "An empty list: no module changes. An entry without rule: every shader is compiled again.",
+    "corrected_at_load: true when the runtime puts the shaders of the change right as it loads",
+    "them, so a pack from before it is as good as a new one. The builds go by its rule like any",
+    "other; the settings app and the desktop app do not advise a new pack for it.",
     "tools/shaders/o2n_shbuild.py keeps a compiled shader of an earlier version when no rule",
     "after it reaches the shader; tools/shaders/o2n_uamcheck.py compiles work folders with both",
     "versions to check a rule before it goes in.",
@@ -135,6 +138,19 @@
       "rule": [
         {"glsl": "image\\w+\\(uvec2\\("}
       ]
+    },
+    {
+      "id": "e7660ff6d45ef3d6",
+      "what": "a pixel shader with the line '#pragma o2n_omap 0' (o2n_shbuild.py's, where the Switch 2 header lists no colour output) lists no colour component: it listed all four of target 0, and the GPU wrote whatever the registers held into it",
+      "rule": [
+        {"glsl": "o2n_omap\\s+(0x)?0+\\s"}
+      ],
+      "corrected_at_load": true
+    },
+    {
+      "id": "c05630c2d69ba809",
+      "what": "compiles in a fifth to a third less time: fewer searches through long lists in the register allocator, the SSA pass, the peephole passes and the GLSL passes, and passes left out that have nothing to find. --serve compiles many shaders in one process. The modules are the same (2726 shaders of five games)",
+      "rule": []
     }
   ]
 }

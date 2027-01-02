@@ -3138,14 +3138,17 @@ class GamesTab : public brls::Box
         }
         const json::Value& up = titleUpdate(st);
         bool update           = !n.done && up["can"].truthy();
+        // The shader pack is to be built again first (protocol 1.30).
+        bool oldShaders = !n.done && (update || !waiting) && (*n.step)["old_shaders"].truthy();
         bool can = !n.busy && !n.blocked && !rebuildBlocked && !building && !sending && !copying;
         enable(s.main, can && (update || !waiting));
         enable(s.full, can && !waiting);
         bool made = !up["path"].str().empty(); // the update; once built, only the full title is left
-        s.main->setLabel(n.done ? (made ? "Build full title" : "Build again")
-                                : update ? "Build update"
-                                         : "Build");
-        if (!update) {
+        s.main->setLabel(n.done       ? (made ? "Build full title" : "Build again")
+                         : oldShaders ? "Build without new shaders"
+                         : update     ? "Build update"
+                                      : "Build");
+        if (!update || oldShaders) {
             n.hide.insert(s.full);
         }
         if (waiting && !update) {

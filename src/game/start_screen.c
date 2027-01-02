@@ -64,6 +64,26 @@ static bool prepare(O2nSplash *s, const char *game, bool settings, const char *l
     return ok;
 }
 
+/* libnx nv.h: the driver's memory (gfx_service.c sets it for the game). */
+extern u32 __nx_nv_transfermem_size;
+
+/* The start screen on its own thread (o2n_title_screen_begin). */
+static struct {
+    Thread thread;
+    bool up;
+    const char *game;
+    bool settings;
+    O2nStartChoice choice;
+    bool left;
+} g_side;
+
+static void leave_for(O2nStartChoice choice)
+{
+    if (choice != O2N_START_GAME) {
+        __atomic_store_n(&g_side.left, true, __ATOMIC_RELEASE);
+    }
+}
+
 static O2nStartChoice show(const char *game, bool settings, const char *line1,
                            const char *line2)
 {
@@ -73,8 +93,14 @@ static O2nStartChoice show(const char *game, bool settings, const char *line1,
     }
     Framebuffer fb;
     memset(&fb, 0, sizeof(fb));
+    /* Two pictures need little of the GPU driver's memory, which the title's
+       heap pays while the boot beside this screen uses it too: libnx's own
+       size here, the runtime's again for the game. */
+    const u32 driver = __nx_nv_transfermem_size;
+    __nx_nv_transfermem_size = 8u << 20;
     Result rc = framebufferCreate(&fb, nwindowGetDefault(), O2N_SPLASH_W, O2N_SPLASH_H,
                                   PIXEL_FORMAT_RGBA_8888, 2);
+    __nx_nv_transfermem_size = driver;
     if (R_SUCCEEDED(rc)) {
         rc = framebufferMakeLinear(&fb);
     }
@@ -96,6 +122,7 @@ static O2nStartChoice show(const char *game, bool settings, const char *line1,
     for (;;) {
         if (!appletMainLoop()) {
             choice = O2N_START_CLOSE;
+            leave_for(choice);
             break;
         }
         t = (double)armTicksToNs(armGetSystemTick() - t0) / 1e9;
@@ -104,6 +131,7 @@ static O2nStartChoice show(const char *game, bool settings, const char *line1,
         if (settings && choice == O2N_START_GAME &&
             (padGetButtons(&pad) & (HidNpadButton_Plus | HidNpadButton_Minus))) {
             choice = O2N_START_SETTINGS;
+            leave_for(choice);
             o2n_splash_leave(&s, t);
             O2N_INFO("start screen: + or - at %u ms: the settings app opens",
                      (unsigned)(t * 1000.0));
@@ -128,6 +156,46 @@ static O2nStartChoice show(const char *game, bool settings, const char *line1,
 O2nStartChoice o2n_title_start_screen(const char *game, bool settings)
 {
     return show(game, settings, NULL, NULL);
+}
+
+static void side_main(void *arg)
+{
+    (void)arg;
+    g_side.choice = show(g_side.game, g_side.settings, NULL, NULL);
+}
+
+bool o2n_title_screen_begin(const char *game, bool settings)
+{
+    g_side.game = game;
+    g_side.settings = settings;
+    g_side.choice = O2N_START_GAME;
+    g_side.left = false;
+    /* Core 1: the boot, on the main thread, has core 0 to itself. */
+    Result rc = threadCreate(&g_side.thread, side_main, NULL, NULL, 256u << 10, 0x2C, 1);
+    if (R_SUCCEEDED(rc) && R_FAILED(rc = threadStart(&g_side.thread))) {
+        threadClose(&g_side.thread);
+    }
+    if (R_FAILED(rc)) {
+        O2N_INFO("start screen: no thread of its own (0x%x); the boot follows it", rc);
+        return false;
+    }
+    g_side.up = true;
+    return true;
+}
+
+bool o2n_title_screen_left(void)
+{
+    return __atomic_load_n(&g_side.left, __ATOMIC_ACQUIRE);
+}
+
+O2nStartChoice o2n_title_screen_end(void)
+{
+    if (g_side.up) {
+        threadWaitForExit(&g_side.thread);
+        threadClose(&g_side.thread);
+        g_side.up = false;
+    }
+    return g_side.choice;
 }
 
 O2nStartChoice o2n_title_dump_intro(const char *game)

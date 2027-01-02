@@ -161,15 +161,25 @@ void o2n_ipc_set_temporary_storage(uint64_t program, uint64_t bytes);
    and msg holds the reply. False: nothing was done. */
 bool o2n_ipc_temporary_storage(const O2nIpcCall *c, void *msg, size_t cap, uint32_t *rc);
 /* CloseHandle of a game session: true if the handle was one of several game
-   references to one session (a fsp-srv clone the runtime answered with the
-   same handle) and only the reference was dropped; then the handle must not
-   be closed. */
+   references to one session (a clone the runtime answered with the same
+   handle) and only the reference was dropped; then the handle must not be
+   closed. */
 bool o2n_ipc_release_alias(uint32_t handle);
 
 /* The game's open sessions by service, as "name count, ..." in out (clones
    and sessions a command returned count under their service); *total gets
-   the number of sessions. */
+   the number of sessions. Only real ones: a clone answered with the same
+   handle is none. */
 void o2n_ipc_session_census(char *out, size_t outsz, uint32_t *total);
+/* The shared sessions (o2n/sesspool.h) by service: how many the game holds,
+   how many are real, how many it used at once. Empty without any. */
+void o2n_ipc_shared_sessions(char *out, size_t outsz);
+/* CloneCurrentObject for the runtime on a game's session, sent with send from
+   msg (cap bytes, at least 0x100), whose first 0x100 bytes are as before
+   afterwards. *out gets the new session's handle, 0 without one. Returns the
+   kernel's or the service's result. */
+uint32_t o2n_ipc_clone_request(O2nIpcSendFn send, void *send_ctx, uint32_t handle, void *msg,
+                               size_t cap, uint32_t *out);
 
 /* Requests the game sends on its shared fsp-srv session (O2nIpcCall.fs).
    enter counts one and returns whether another was still in flight, so this

@@ -66,6 +66,14 @@ def newest_uam():
         return json.load(f)["changes"][-1]["id"]
 
 
+def current_uam(uam_id):
+    """Whether a pack this uam built is as good as one of the newest: every
+    change since leaves the modules as they are or is one the runtime corrects
+    at load."""
+    steps = shbuild().UamChanges("", newest_uam()).steps(uam_id, advice=True)
+    return steps is not None and not any(steps)
+
+
 def movies():
     return "%s %s" % (o2n_profile.MOVIE_DEFAULTS["movie_size"],
                       o2n_profile.MOVIE_DEFAULTS["movie_fps"])
@@ -90,7 +98,7 @@ def shaders_of(pack, profile):
                     ("calls", " ".join(record["calls"]))]
         # A record from before it named the shaders. The rewriting of pixel
         # shaders by a profile's lines came later than that.
-        if "shaders" not in record and record["uam_id"] and record["uam_id"] == newest_uam() and \
+        if "shaders" not in record and current_uam(record["uam_id"]) and \
                 not any(shbuild().profile_pixel_lines(profile)):
             return [("uam", record["uam_id"]), ("shaders", shbuild().shader_recipe(profile))]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -101,8 +109,11 @@ def shaders_of(pack, profile):
 def title_text(profile, prof, base=None):
     """parts.ini of a title built now with the profile's local paths prof.
     base: for an update, the text of its title, whose movies and menu
-    pictures stay ("" when an older Ounce2NX built it)."""
+    pictures stay ("" when an older Ounce2NX built it), and its shader pack
+    when none is here."""
     pack = os.path.expanduser(prof.get("shader_pack") or "")
+    if base and not os.path.isfile(pack):
+        return base
     out = shaders_of(pack, profile) if pack else [("shaders", "none")]
     if base is None:
         out += [("movies", movies() if prof.get("movie_pack") else "none"),
@@ -119,7 +130,7 @@ def uam_lines():
     ch = shbuild().UamChanges("", newest_uam())
     out = []
     for old in list(ch.order) + list(ch.also):
-        steps = ch.steps(old)
+        steps = ch.steps(old, advice=True)
         tests = ["*"] if steps is None else [
             rx.pattern if kind == "glsl" else "*" for rule in steps for kind, rx in rule]
         out += ["uam %s %s" % (old, t) for t in (["*"] if "*" in tests else

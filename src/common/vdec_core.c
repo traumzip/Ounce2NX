@@ -246,7 +246,11 @@ bool o2n_vd_sync_reached(const O2nVdCore *c, uint32_t i, uint32_t gen)
     if (i >= O2N_VD_BUFS) {
         return true;
     }
-    return c->buf[i].filled && c->buf[i].filled_gen >= gen;
+    const O2nVdBuf *b = &c->buf[i];
+    if (!b->reg && b->gen != gen) {
+        return true; /* unregistered since: no picture comes */
+    }
+    return b->filled && b->filled_gen >= gen;
 }
 
 bool o2n_vd_take(O2nVdCore *c, uint32_t *slot, O2nVdPacket *p, uint32_t *epoch, bool *reopen)

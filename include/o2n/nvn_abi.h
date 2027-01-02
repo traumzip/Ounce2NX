@@ -17,6 +17,7 @@
  * runtime never keeps pointers to them).
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -126,6 +127,27 @@ typedef struct {
     uint64_t data;       /* GPU address of the code */
     const void *control; /* CPU address of the control section */
 } NvnShaderData;
+
+/* The control section of a Switch 2 shader (NVN2) begins with these two
+   words. */
+#define NVN2_CONTROL_MAGIC 0x98761234u
+#define NVN2_CONTROL_VERSION 0xc9u
+/* A pixel shader's byte here is its highest colour target + 1, and 0 exactly
+   when the colour map in its program header (word 18, in the code) is 0. */
+#define NVN2_CONTROL_TARGETS 0x62u
+
+/* Whether the control section at ctl (NULL allowed) says that its shader, if
+   it is a pixel shader, writes no colour. False for one that is not NVN2's. */
+static inline bool o2n_nvn2_no_colour(const void *ctl)
+{
+    uint32_t w[2];
+    if (!ctl) {
+        return false;
+    }
+    __builtin_memcpy(w, ctl, sizeof(w));
+    return w[0] == NVN2_CONTROL_MAGIC && w[1] == NVN2_CONTROL_VERSION &&
+           ((const uint8_t *)ctl)[NVN2_CONTROL_TARGETS] == 0;
+}
 
 /* An element of nvnProgramSetShadersExt's array (NVN2): a shader as
    NvnShaderData, then a pointer (NULL allowed) to 24 bytes of per-stage

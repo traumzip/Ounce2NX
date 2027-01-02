@@ -31,6 +31,7 @@ PROFILE_NAME = "profile.ini"
 LOCAL_NAME = "local.ini"
 PATCH_DIR = "patches"
 VERSIONS_DIR = "versions"  # versions/<version>/ of a profile of several updates
+RUNTIME_SHADERS_DIR = "runtime_shaders"  # replacement shaders the runtime brings
 VERSION_NAME = "version.ini"
 # The title keys a version's version.ini may hold (the others are shared).
 VERSION_TITLE_KEYS = ("module_id", "game_version", "dump")
@@ -53,7 +54,7 @@ OVERCLOCKING = ("not_required", "required")
 # shader_skip_weight: tools/shaders/o2n_weights.py), never
 # written to the console's game.ini.
 SHADER_BUILD_KEYS = ("shader_host", "shader_image", "shader_camera", "shader_keep_inputs",
-                     "shader_skip_weight", "shader_trim", "shader_fixed")
+                     "shader_skip_weight", "shader_trim", "shader_fixed", "shader_faster")
 # performance_profile = 0x<configuration> (game.ini): the default of the
 # game's Performance profile row in the settings app, the apm configuration
 # the runtime asks for in handheld mode (o2n_perf_profiles in
@@ -120,6 +121,28 @@ def profile_folder(path):
     if os.path.isdir(path):
         return path
     return os.path.dirname(path) if os.path.basename(path) == PROFILE_NAME else None
+
+
+def runtime_shader(path, key):
+    """The source of the shader_swap replacement `key` when the runtime brings
+    it (games/<folder>/runtime_shaders, tools/shaders/o2n_ownshaders.py), or
+    None: then it is the shader pack's."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    src = os.path.join(folder, RUNTIME_SHADERS_DIR, key.lower() + ".glsl")
+    return src if os.path.isfile(src) else None
+
+
+RUNTIME_PART = re.compile(r"^#ifdef O2N_RUNTIME\r?\n(.*?)(?:^#else\r?\n(.*?))?^#endif\r?\n",
+                          re.M | re.S)
+
+
+def shader_part(text, runtime):
+    """A replacement shader's source as the runtime brings it, or as a shader
+    pack has it: of each '#ifdef O2N_RUNTIME ... [#else ...] #endif' (no
+    other #if inside) the first part or the second. A custom_shaders file
+    with such a part comes in both, and the runtime's goes before the
+    pack's."""
+    return RUNTIME_PART.sub(lambda m: m.group(1) if runtime else m.group(2) or "", text)
 
 
 def versions(path):

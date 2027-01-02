@@ -9,8 +9,9 @@ console dependencies, so it also builds on a PC.
 | Dumps, versions and DLC on the SD card | `dump.c`, `content.c`, `dlc.c`, `romfs.c`, `remove.c` |
 | Game code files | `nso.c`, `nro.c`, `npdm.c`, `codec.c` |
 | Memory | `commit.c`, `slab.c`, `giveback.c`, `heapfree.c`, `ztail.c` |
+| Pauses of the game's threads | `pauseset.c`, `starve.c` |
 | Graphics commands, formats and memory pools | `nvn_cmd.c`, `nvn_fmt.c`, `nvn_vmap.c`, `nvn_state.c` |
-| Shaders and upscaling | `dksh_edit.c`, `gsfold.c`, `upscale.c` |
+| Shaders and upscaling | `readahead.c`, `dksh_edit.c`, `gsfold.c`, `upscale.c` |
 | Frame generation and frame rate overlays | `fgpace.c`, `fgsched.c`, `fgfill.c`, `fpsblock.c` |
 | Movies | `movie_core.c`, `vdec_core.c`, `yuv.c` |
 | Packed titles and the start screen | `packed.c`, `hbnro.c`, `settings_start.c`, `splash.c` |

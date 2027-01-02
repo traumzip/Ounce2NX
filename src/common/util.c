@@ -332,14 +332,38 @@ int o2n_snprintf(char *dst, size_t dstsz, const char *fmt, ...)
 
 #ifdef __SWITCH__
 #include <switch/types.h>
+#include <switch/arm/tls.h>
 #include <switch/kernel/svc.h>
 
-void o2n_spin_yield(void)
+/* Not in one of the SDK's critical sections, where the kernel refuses every
+   call and the thread never gets out of one it makes (o2n/pinfault.h). */
+static bool may_call(void)
 {
-    svcSleepThread(-2); /* yield to any thread, including lower priority ones */
+    return *(const volatile uint32_t *)((const uint8_t *)armGetTls() + 0x100) == 0;
+}
+
+void o2n_spin_lock_wait(O2nSpin *l)
+{
+    if (may_call()) {
+        svcWaitForAddress(&l->v, ArbitrationType_WaitIfEqual, 2, 1000000);
+    }
+}
+
+void o2n_spin_lock_wake(O2nSpin *l)
+{
+    if (may_call()) {
+        svcSignalToAddress(&l->v, SignalType_Signal, 0, 1);
+    }
 }
 #else
-void o2n_spin_yield(void)
+/* On the host the lock tries again without a sleep. */
+void o2n_spin_lock_wait(O2nSpin *l)
 {
+    (void)l;
+}
+
+void o2n_spin_lock_wake(O2nSpin *l)
+{
+    (void)l;
 }
 #endif

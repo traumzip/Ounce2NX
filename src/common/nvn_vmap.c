@@ -95,6 +95,33 @@ uint64_t o2n_copy_extent(int32_t width, int32_t height, int32_t depth, uint32_t 
     return (d - 1) * im + (rows - 1) * r + line;
 }
 
+bool o2n_copy_cut(uint32_t lw, uint32_t lh, uint32_t x, uint32_t y, uint32_t *w, uint32_t *h,
+                  uint32_t bw, uint32_t bh, uint32_t bpb, bool flip_x, bool flip_y, uint32_t *row,
+                  uint32_t *image, uint64_t *add)
+{
+    *add = 0;
+    /* A small level of a block format still has whole blocks. */
+    lw = (lw + bw - 1) / bw * bw;
+    lh = (lh + bh - 1) / bh * bh;
+    const uint32_t nw = x >= lw ? 0 : *w < lw - x ? *w : lw - x;
+    const uint32_t nh = y >= lh ? 0 : *h < lh - y ? *h : lh - y;
+    if (nw == *w && nh == *h) {
+        return nw && nh;
+    }
+    const uint32_t cols = (*w + bw - 1) / bw, rows = (*h + bh - 1) / bh;
+    *row = *row ? *row : cols * bpb;
+    *image = *image ? *image : rows * *row;
+    if (flip_x) {
+        *add += (uint64_t)(cols - (nw + bw - 1) / bw) * bpb;
+    }
+    if (flip_y) {
+        *add += (uint64_t)(rows - (nh + bh - 1) / bh) * *row;
+    }
+    *w = nw;
+    *h = nh;
+    return nw && nh;
+}
+
 /* The newer GPUs' page kinds (NVIDIA's Turing MMU header dev_mmu.h,
    NV_MMU_PTE_KIND_*), as the Switch 2 driver's storage classes carry them. */
 #define NKIND_PITCH 0x00u

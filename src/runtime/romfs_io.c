@@ -6,8 +6,11 @@
 #include <switch/kernel/svc.h>
 #include <switch/types.h>
 
+#include "o2n/fslanes.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/nearread.h"
+#include "o2n/readtrace.h"
 #include "o2n/romfs_io.h"
 #include "o2n/spin.h"
 #include "o2n/util.h"
@@ -16,6 +19,12 @@
 #define IPC_BUFFER 0x100
 _Static_assert(IPC_BUFFER == O2N_ROMFS_MSG_SIZE, "one message buffer size");
 #define FS_PATH_BUF 0x301 /* FS_MAX_PATH: the path buffer IFileSystem takes */
+
+/* A read waits this long at most for a window another thread reads, and looks
+   this many times. Then it reads its file itself: the other thread may have
+   no core. */
+#define NEAR_WAIT_NS 2000000
+#define NEAR_WAITS 3
 
 /* Unusual reads logged, each kind up to this many times. */
 #define ODD_LOGS 8
@@ -320,13 +329,24 @@ void o2n_romfs_io_report(void)
     }
 }
 
+/* The request in the thread's message buffer, on h's session or another to
+   the same objects (o2n/fslanes.h). */
+static uint32_t send(const O2nRomfsHandle *h)
+{
+    uint32_t lane;
+    const uint32_t session = o2n_fs_lane_take(h->session, &lane);
+    const uint32_t rc = svcSendSyncRequest(session);
+    o2n_fs_lane_give(lane);
+    return rc;
+}
+
 /* One IStorage::Read on a packed title's own RomFS (o2n_romfs_storage_read_msg,
    built in the thread's message buffer). */
 static uint32_t storage_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size)
 {
     uint8_t *m = (uint8_t *)armGetTls();
     o2n_romfs_storage_read_msg(m, h->object, off, addr, size);
-    uint32_t rc = svcSendSyncRequest(h->session);
+    uint32_t rc = send(h);
     if (rc) {
         return rc;
     }
@@ -372,7 +392,7 @@ uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
     o2n_wr32(p + 8, 0); /* Read */
     o2n_wr64(p + 24, off);
     o2n_wr64(p + 32, size);
-    uint32_t rc = svcSendSyncRequest(h->session);
+    uint32_t rc = send(h);
     if (rc) {
         return rc;
     }
@@ -581,6 +601,83 @@ static void lazy_give(O2nRomfsLazy *z)
     __atomic_sub_fetch(&z->refs, 1, __ATOMIC_SEQ_CST);
 }
 
+/* Read-ahead for small files (o2n/nearread.h): the windows' table, under
+   g_near_lock, and their memory. */
+static O2nNear g_near;
+static O2nSpin g_near_lock = O2N_SPIN_INIT;
+static uint8_t *g_near_mem; /* O2N_NEAR_BYTES; NULL: off */
+
+void o2n_romfs_io_near_set(uint8_t *mem)
+{
+    __atomic_store_n(&g_near_mem, mem, __ATOMIC_RELEASE);
+}
+
+void o2n_romfs_io_near_stats(O2nNear *out)
+{
+    o2n_spin_lock(&g_near_lock);
+    out->fills = g_near.fills;
+    out->filled = g_near.filled;
+    out->gives = g_near.gives;
+    out->given = g_near.given;
+    o2n_spin_unlock(&g_near_lock);
+}
+
+/* o2n_romfs_file_read through the windows: at most up to one's end. */
+static uint32_t near_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size,
+                          uint64_t *got)
+{
+    uint8_t *mem = __atomic_load_n(&g_near_mem, __ATOMIC_ACQUIRE);
+    if (!mem || !h->object || size > O2N_NEAR_SMALL) {
+        return o2n_romfs_file_read(h, off, addr, size, got);
+    }
+    const uint64_t base = h->storage ? h->base : 0, at = base + off;
+    for (uint32_t waits = 0;;) {
+        uint32_t k;
+        o2n_spin_lock(&g_near_lock);
+        const O2nNearWhat what =
+            o2n_near_find(&g_near, h->object, at, (uint32_t)size, h->near_end, &k);
+        o2n_spin_unlock(&g_near_lock);
+        if (what == O2N_NEAR_DIRECT) {
+            return o2n_romfs_file_read(h, off, addr, size, got);
+        }
+        /* Nobody changes a window that is being filled or copied from. */
+        O2nNearWindow *w = &g_near.w[k];
+        if (what == O2N_NEAR_WAIT) {
+            if (waits++ == NEAR_WAITS) {
+                return o2n_romfs_file_read(h, off, addr, size, got);
+            }
+            svcWaitForAddress(&w->state, ArbitrationType_WaitIfEqual, O2N_NEAR_FILLING, NEAR_WAIT_NS);
+            continue;
+        }
+        uint8_t *p = mem + (uint64_t)k * O2N_NEAR_MAX;
+        if (what == O2N_NEAR_FILL) {
+            const uint64_t n = w->hi - w->lo;
+            uint64_t have = 0;
+            const uint32_t rc =
+                o2n_romfs_file_read(h, w->lo - base, (uint64_t)(uintptr_t)p, n, &have);
+            const bool ok = !rc && have == n;
+            o2n_spin_lock(&g_near_lock);
+            o2n_near_filled(&g_near, k, ok);
+            o2n_spin_unlock(&g_near_lock);
+            svcSignalToAddress(&w->state, SignalType_Signal, 0, -1);
+            if (!ok) {
+                if (__atomic_exchange_n(&g_near_mem, NULL, __ATOMIC_RELAXED)) {
+                    O2N_ERR("romfs: a read ahead of 0x%lx bytes at 0x%lx gave 0x%x, 0x%lx bytes; "
+                            "each file is read alone from now on",
+                            (unsigned long)n, (unsigned long)w->lo, rc, (unsigned long)have);
+                }
+                return o2n_romfs_file_read(h, off, addr, size, got);
+            }
+        }
+        *got = size < w->hi - at ? size : w->hi - at;
+        o2n_memcpy((void *)(uintptr_t)addr, p + (at - w->lo), *got);
+        o2n_spin_lock(&g_near_lock);
+        o2n_near_give(&g_near, k, (uint32_t)*got);
+        o2n_spin_unlock(&g_near_lock);
+        return 0;
+    }
+}
+
 /* One read of a file's data, within one part for a file in parts (the
    caller reads on from where it ends). A file or part opened when first
    read is opened here if it is not open. */
@@ -593,7 +690,7 @@ static uint32_t file_read(const O2nRomfsServe *s, const O2nRomfsHandle *h, uint6
         /* The base of a handle in parts is its start in the run of parts;
            an IStorage handle's own base is added by o2n_romfs_file_read. */
         off += h->base;
-        if (s->nholes) {
+        if (s->nholes && !h->apart) {
             uint64_t stored, room;
             bool hole = o2n_romfs_hole_at(s->holes, s->nholes, off, &stored, &room);
             size = size < room ? size : room;
@@ -615,7 +712,8 @@ static uint32_t file_read(const O2nRomfsServe *s, const O2nRomfsHandle *h, uint6
         size = size < left ? size : left;
     }
     if (!leaf->lazy) {
-        return o2n_romfs_file_read(leaf, off, addr, size, got);
+        return leaf->near_end ? near_read(leaf, off, addr, size, got)
+                              : o2n_romfs_file_read(leaf, off, addr, size, got);
     }
     O2nRomfsHandle t;
     uint32_t rc = lazy_take(s, leaf->lazy, &t);
@@ -698,9 +796,8 @@ uint32_t o2n_romfs_io_read_entry(const O2nRomfsServe *s, uint32_t entry, uint64_
     return own_read(s, entry, off, addr, size);
 }
 
-uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size)
+static uint32_t image_read(O2nRomfsServe *s, uint64_t off, uint64_t addr, uint64_t size)
 {
-    O2nRomfsServe *s = (O2nRomfsServe *)ctx;
     const O2nRomfsImage *img = s ? __atomic_load_n(&s->img, __ATOMIC_ACQUIRE) : NULL;
     if (!img) {
         return O2N_FS_RC_OUT_OF_RANGE;
@@ -769,4 +866,56 @@ uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size
     __atomic_add_fetch(&s->reads, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s->bytes, asked, __ATOMIC_RELAXED);
     return 0;
+}
+
+/* The read trace (o2n/readtrace.h). */
+static O2nReadRec *g_trace;
+static uint32_t g_trace_n, g_traced, g_in_flight;
+static uint64_t g_trace_t0;
+
+void o2n_romfs_io_trace(O2nReadRec *ring, uint32_t n)
+{
+    g_trace_n = n;
+    g_trace_t0 = armGetSystemTick();
+    __atomic_store_n(&g_trace, ring, __ATOMIC_RELEASE);
+}
+
+static uint32_t trace_us(uint64_t ticks)
+{
+    return (uint32_t)(ticks * 1000000u / armGetSystemTickFreq());
+}
+
+uint32_t o2n_romfs_io_traced(void)
+{
+    return __atomic_load_n(&g_traced, __ATOMIC_ACQUIRE);
+}
+
+static uint32_t traced_read(O2nReadRec *ring, O2nRomfsServe *s, uint64_t off, uint64_t addr,
+                            uint64_t size)
+{
+    O2nRomfsSpan sp;
+    const bool file = o2n_romfs_span(s->img, off, size, &sp) && sp.kind == O2N_ROMFS_SPAN_FILE;
+    const uint32_t with = __atomic_add_fetch(&g_in_flight, 1, __ATOMIC_RELAXED);
+    const uint64_t t0 = armGetSystemTick();
+    const uint32_t rc = image_read(s, off, addr, size);
+    const uint32_t us = trace_us(armGetSystemTick() - t0);
+    __atomic_sub_fetch(&g_in_flight, 1, __ATOMIC_RELAXED);
+    O2nReadRec *r = &ring[__atomic_fetch_add(&g_traced, 1, __ATOMIC_ACQ_REL) & (g_trace_n - 1)];
+    r->at = trace_us(t0 - g_trace_t0);
+    r->file = file ? sp.file : UINT32_MAX;
+    r->off = file ? (uint32_t)sp.file_off : 0;
+    r->size = (uint32_t)size;
+    r->thread = (uint16_t)((uint64_t)(uintptr_t)armGetTls() >> 9);
+    r->with = (uint8_t)(with < 255 ? with : 255);
+    r->other = !file || sp.len != size;
+    __atomic_store_n(&r->took, us ? us : 1u, __ATOMIC_RELEASE);
+    return rc;
+}
+
+uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size)
+{
+    O2nRomfsServe *s = (O2nRomfsServe *)ctx;
+    O2nReadRec *ring = __atomic_load_n(&g_trace, __ATOMIC_ACQUIRE);
+    return ring && s == &g_base && size ? traced_read(ring, s, off, addr, size)
+                                        : image_read(s, off, addr, size);
 }

@@ -105,6 +105,15 @@ uint32_t o2n_cpuaddr_in_pool(uint64_t a, uint64_t n, uint64_t cpu, uint64_t size
 uint64_t o2n_copy_extent(int32_t width, int32_t height, int32_t depth, uint32_t bw, uint32_t bh,
                          uint32_t bpb, int64_t row, int64_t image);
 
+/* Cuts a copy between a buffer and a texture to the texture: lw x lh texels
+   at the copied level, the region at x, y. *w and *h become what fits; when
+   that is less, *row and *image become the strides of the whole region (in
+   bytes, 0 was packed), and *add is how far into the buffer the part that is
+   left starts (not 0 only for a mirrored copy). False: nothing is left. */
+bool o2n_copy_cut(uint32_t lw, uint32_t lh, uint32_t x, uint32_t y, uint32_t *w, uint32_t *h,
+                  uint32_t bw, uint32_t bh, uint32_t bpb, bool flip_x, bool flip_y, uint32_t *row,
+                  uint32_t *image, uint64_t *add);
+
 /* deko3d's page kind for an image format without compression (deko3d
    maxwell/image_formats.cpp pickImageMemoryKind): the depth kinds for depth
    and stencil formats, pitch for linear and buffer textures, generic 16Bx2

@@ -343,6 +343,8 @@ void o2n_upscale_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, si
         o2n_snprintf(out, outsz, "Only used below %ux%u", O2N_OUTPUT_WIDTH, O2N_OUTPUT_HEIGHT);
     } else if (rt == O2N_UP_SHARP) {
         o2n_strlcpy(out, "Lighter than FSR 1", outsz);
+    } else if (rt == O2N_UP_SGSR) {
+        o2n_strlcpy(out, "Smoother edges, lighter than FSR 1", outsz);
     } else if (rt == O2N_UP_FSR1) {
         o2n_strlcpy(out, "Sharpest, heaviest", outsz);
     } else if (k < 0) {
@@ -352,6 +354,61 @@ void o2n_upscale_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, si
     } else {
         /* With upscale_always the text is drawn at the render size too. */
         o2n_strlcpy(out, gi->upscale_always ? "" : "Text stays sharp", outsz);
+    }
+}
+
+bool o2n_sharpening_row(const O2nGameInfo *gi)
+{
+    O2nConfig c;
+    o2n_config_defaults(&c);
+    bool any = false;
+    for (uint32_t i = 1; i < o2n_upscale_choices(gi); i++) {
+        o2n_upscale_set(gi, &c, i);
+        any |= o2n_upscale_sharpens(gi, &c);
+    }
+    return any;
+}
+
+#define SHARPENING_STEP 10u /* percent */
+
+uint32_t o2n_sharpening_choices(void)
+{
+    return 100 / SHARPENING_STEP + 1;
+}
+
+uint32_t o2n_sharpening_choice(const O2nConfig *cfg)
+{
+    uint32_t v = cfg->sharpening < 100 ? cfg->sharpening : 100;
+    return (v + SHARPENING_STEP / 2) / SHARPENING_STEP;
+}
+
+void o2n_sharpening_set(O2nConfig *cfg, uint32_t choice)
+{
+    cfg->sharpening = choice < o2n_sharpening_choices() ? choice * SHARPENING_STEP : 100;
+}
+
+void o2n_sharpening_value(uint32_t choice, char *out, size_t outsz)
+{
+    o2n_snprintf(out, outsz, "%u%%", choice * SHARPENING_STEP);
+}
+
+bool o2n_sharpening_inactive(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    return !o2n_upscale_sharpens(gi, cfg) || o2n_upscale_inactive(gi, cfg);
+}
+
+void o2n_sharpening_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz)
+{
+    uint32_t up = o2n_upscale_choice(gi, cfg);
+    out[0] = 0;
+    if (!up) {
+        o2n_strlcpy(out, "Upscaling is off", outsz);
+    } else if (!o2n_upscale_sharpens(gi, cfg)) {
+        char name[O2N_OPTION_LABEL_MAX];
+        o2n_upscale_value(gi, up, name, sizeof(name));
+        o2n_snprintf(out, outsz, "%s does not sharpen", name);
+    } else if (o2n_upscale_inactive(gi, cfg)) {
+        o2n_snprintf(out, outsz, "Only used below %ux%u", O2N_OUTPUT_WIDTH, O2N_OUTPUT_HEIGHT);
     }
 }
 

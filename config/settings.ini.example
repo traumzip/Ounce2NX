@@ -28,10 +28,13 @@ video_capture = off
 # the game offers (another value: the largest offered size not above it).
 render = 1280x720
 # none: everything is drawn at the render resolution and stretched to the
-# screen; or one of the game's upscalers (such as fsr1), which upscales the
-# 3D scene to 1280x720 and draws the text at 1280x720. Without the line:
-# the upscaler the game's profile turns on by default, else none.
+# screen; or one of the game's upscalers (such as sharp, sgsr or fsr1), which
+# upscales the 3D scene to 1280x720 and draws the text at 1280x720. Without
+# the line: the upscaler the game's profile turns on by default, else none;
+# sgsr for a game whose profile has no upscalers.
 # upscaling = none
+# How strongly the upscaler sharpens: 0 to 100 (its full strength).
+# sharpening = 100
 # on: lower the 3D scene, as far as dynamic_floor, to hold fps_limit.
 dynamic = on
 dynamic_floor = 640x360

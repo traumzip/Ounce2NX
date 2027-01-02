@@ -4,6 +4,7 @@
 #include "o2n/dlc.h"
 #include "o2n/iface.h"
 #include "o2n/log.h"
+#include "o2n/sesspool.h"
 #include "o2n/spin.h"
 #include "o2n/util.h"
 
@@ -442,7 +443,7 @@ bool o2n_ipc_release_alias(uint32_t handle)
         released = true;
     }
     o2n_spin_unlock(&g_lock);
-    return released;
+    return released || o2n_sesspool_release(handle);
 }
 
 /* The game's sm session (ConnectToNamedPort "sm:"), or 0. */
@@ -877,6 +878,7 @@ void o2n_ipc_forget(uint32_t handle)
     if (!handle) {
         return;
     }
+    o2n_sesspool_forget(handle);
     o2n_spin_lock(&g_lock);
     obj_forget_locked(handle);
     Sess *s = find_locked(handle);
@@ -904,7 +906,7 @@ uint32_t o2n_ipc_take_all(uint32_t *out, uint32_t max)
     }
     o2n_memset(g_objs, 0, sizeof(g_objs));
     o2n_spin_unlock(&g_lock);
-    return n;
+    return n + o2n_sesspool_take_all(out + n, max - n);
 }
 
 void o2n_ipc_handle_name(uint32_t handle, char *out, size_t outsz)
@@ -2887,6 +2889,63 @@ static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
     return true;
 }
 
+/* --- clones of the other services' sessions (o2n/sesspool.h) ---------------
+   CloneCurrentObject on a session that is a domain. Only those: the clones of
+   a plain session may become domains of their own later, so each has to be a
+   session. CloneCurrentObjectEx (control 4) is always sent: its argument
+   picks another part of the service's module for the clone. */
+static bool session_clone(O2nIpcCall *c, void *msg, size_t cap)
+{
+    uint32_t h = c->handle;
+    o2n_spin_lock(&g_lock);
+    bool domain = domain_of_locked(h) != 0;
+    o2n_spin_unlock(&g_lock);
+    uint32_t held = domain && cap >= 64 ? o2n_sesspool_share(h) : 0;
+    if (!held) {
+        return false;
+    }
+    if (!write_plain_reply(msg, cap, 0, NULL, 0, &h, 1)) {
+        o2n_sesspool_release(h);
+        return false;
+    }
+    c->local = true;
+    if (held == 2) {
+        O2N_INFO("ipc %s: the game's clones are answered with the same session; a real one is "
+                 "made when its requests overlap",
+                 c->name);
+    }
+    return true;
+}
+
+#define CLONE_MSG 0x100u
+
+uint32_t o2n_ipc_clone_request(O2nIpcSendFn send, void *send_ctx, uint32_t handle, void *msg,
+                               size_t cap, uint32_t *out)
+{
+    uint8_t *b = (uint8_t *)msg, keep[CLONE_MSG];
+    *out = 0;
+    if (cap < CLONE_MSG) {
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    o2n_memcpy(keep, b, sizeof(keep));
+    o2n_memset(b, 0, 48);
+    o2n_wr32(b, 5); /* Control, no arguments: 8 words with the padding */
+    o2n_wr32(b + 4, 8);
+    o2n_wr32(b + 16, MAGIC_SFCI);
+    o2n_wr32(b + 24, 2);
+    uint32_t rc = send(send_ctx, handle, msg, cap);
+    O2nIpcMsg r;
+    if (!rc) {
+        bool ok = o2n_ipc_parse(msg, cap, O2N_IPC_RESPONSE_CMIF, &r) == 0 && r.cmif;
+        rc = !ok ? O2N_IPC_RC_UNKNOWN_COMMAND : r.result;
+        if (!rc && r.num_move == 1 && r.num_copy < O2N_IPC_MAX_HANDLES) {
+            *out = r.handles[r.num_copy];
+        }
+    }
+    o2n_memcpy(b, keep, sizeof(keep));
+    return rc;
+}
+
 /* A session name without the ":<command>" parts that name clones and the
    sessions commands return ("fsp-srv:2:2" -> "fsp-srv", "audren:u:0" ->
    "audren:u"). */
@@ -2910,13 +2969,22 @@ void o2n_ipc_session_census(char *out, size_t outsz, uint32_t *total)
     enum { CENSUS_MAX = 64 };
     static char names[CENSUS_MAX][O2N_IPC_NAME_MAX];
     static uint16_t counts[CENSUS_MAX];
-    uint32_t n = 0, all = 0, other = 0;
+    uint32_t n = 0, all = 0, other = 0, pools = 0;
+    /* The real sessions behind a shared one count under its service. */
+    O2nSessStats pool[O2N_SESS_GROUPS];
+    while (pools < O2N_SESS_GROUPS && o2n_sesspool_stats(pools, &pool[pools])) {
+        pools++;
+    }
     o2n_spin_lock(&g_lock);
     for (unsigned k = 0; k < SESS_MAX; k++) {
         if (!g_sess[k].handle) {
             continue;
         }
-        all++;
+        uint32_t real = 1;
+        for (uint32_t p = 0; p < pools; p++) {
+            real = pool[p].handle == g_sess[k].handle && pool[p].real ? pool[p].real : real;
+        }
+        all += real;
         size_t len = service_len(g_sess[k].name);
         uint32_t i = 0;
         while (i < n && !(o2n_strlen(names[i]) == len &&
@@ -2932,7 +3000,7 @@ void o2n_ipc_session_census(char *out, size_t outsz, uint32_t *total)
             names[n][len] = 0;
             counts[n++] = 0;
         }
-        counts[i]++;
+        counts[i] = (uint16_t)(counts[i] + real);
     }
     o2n_spin_unlock(&g_lock);
     size_t used = 0;
@@ -2948,6 +3016,25 @@ void o2n_ipc_session_census(char *out, size_t outsz, uint32_t *total)
         o2n_snprintf(out + used, outsz - used, ", %u more", other);
     }
     *total = all;
+}
+
+void o2n_ipc_shared_sessions(char *out, size_t outsz)
+{
+    size_t used = 0;
+    if (outsz) {
+        out[0] = 0;
+    }
+    O2nSessStats s;
+    for (uint32_t k = 0; used + 1 < outsz && o2n_sesspool_stats(k, &s); k++) {
+        char name[O2N_IPC_NAME_MAX];
+        o2n_ipc_handle_name(s.handle, name, sizeof(name));
+        name[service_len(name)] = 0;
+        int w = o2n_snprintf(out + used, outsz - used,
+                             "%s%s %u held, %u real (at most %u), at most %u in use, %lu waited",
+                             k ? "; " : "", name, s.held, s.real, s.most_real, s.most_in_use,
+                             (unsigned long)s.waited);
+        used += w > 0 ? (size_t)w : 0;
+    }
 }
 
 static uint32_t g_fs_inflight;
@@ -3041,9 +3128,10 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     if (c->sm_get && sm_absent(c, msg, cap)) {
         return true;
     }
-    /* The close request of a shared fsp-srv session: the session stays open
-       for the game's other references (fs_clone). */
-    if (c->parsed && c->req.type == 2 && sess_aliases(c->handle)) {
+    /* The close request of a shared session: the session stays open for the
+       game's other references (fs_clone, session_clone). */
+    if (c->parsed && c->req.type == 2 &&
+        (sess_aliases(c->handle) || o2n_sesspool_shared(c->handle))) {
         c->local = true;
         c->local_kernel_rc = O2N_IPC_KERNEL_SESSION_CLOSED; /* as a real close ends */
         return true;
@@ -3052,6 +3140,9 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
     c->fs = kind == SESS_FS;
     if (kind == SESS_FS && c->req.control && (c->req.cmd == 2 || c->req.cmd == 4)) {
         return fs_clone(c, msg, cap);
+    }
+    if (kind == SESS_PLAIN && c->parsed && c->req.cmif && c->req.control && c->req.cmd == 2) {
+        return session_clone(c, msg, cap);
     }
     /* A packed title's own data on fsp-srv before it is a domain (the domain
        form is below): never sent. */
@@ -3123,11 +3214,12 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
 
     if (c->req.domain_cmd == 2) {
         /* Close: a local object is closed here; a real one goes to the
-           service (and is dropped from the table on its reply). */
+           service. Out of the table before that: once the service has closed
+           it, another thread's call may get an object with the same ID. */
+        obj_del(c->handle, id);
         if (!local_target) {
             return false;
         }
-        obj_del(c->handle, id);
         result = 0;
     } else if (c->req.domain_cmd != 1) {
         return false;
@@ -3427,9 +3519,6 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
         } else if (child != O2N_IF_NONE && !o2n_iface_local(child)) {
             obj_set(c->handle, o2n_rd32(resp.payload), child);
         }
-    }
-    if (kernel_rc == 0 && !c->local && c->req.domain && c->req.domain_cmd == 2) {
-        obj_del(c->handle, c->req.object_id);
     }
     if (have_resp && result == 0 && !c->local && c->iface == O2N_IF_AM_APP_FUNCS &&
         c->req.cmd == 21 && resp.payload && resp.payload_size >= 8 &&

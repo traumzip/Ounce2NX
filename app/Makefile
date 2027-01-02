@@ -18,7 +18,7 @@ FRONT       ?= game
 INCLUDES    := ../include ../third_party/stb
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.8
+APP_VERSION := 0.1.8.1
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -38,6 +38,8 @@ APP_TITLE   := Ounce2NX game runtime
 # for the GPU fault report (nvn_dk.c), and with the create to count the blocks.
 # The driver calls that make a block are wrapped to keep the driver's error
 # of a refused block (nvn_dk.c), which deko3d does not report.
+# The libnx calls deko3d makes a block with are wrapped to share handles of the
+# GPU driver between blocks over the same game memory (nvn_share.c).
 # The allocation of a channel's queue in the driver is wrapped to ask for more
 # room than libnx (nvn_dk.c), and deko3d's queue destroy to free the command
 # rings the queue has outgrown (third_party/deko3d/o2n_dk_queue.cpp).
@@ -46,11 +48,17 @@ APP_TITLE   := Ounce2NX game runtime
 # deko3d's 2D engine blit is wrapped to give it an image's true width
 # (third_party/deko3d/o2n_dk_blit.cpp), and its vertex buffer bind to ask for
 # the command words it writes (o2n_dk_vtxbuf.cpp there).
+# libnx's session manager is wrapped so that file reads can use each of its
+# file sessions (o2n/fslanes.h).
 DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
                  -Wl,--wrap=nvGpuChannelAppendEntry \
+                 -Wl,--wrap=sessionmgrCreate -Wl,--wrap=sessionmgrAttachClient \
+                 -Wl,--wrap=sessionmgrDetachClient \
                  -Wl,--wrap=nvioctlNvmap_Create -Wl,--wrap=nvioctlNvmap_Alloc \
                  -Wl,--wrap=nvioctlNvmap_GetId -Wl,--wrap=nvioctlNvhostAsGpu_MapBufferEx \
+                 -Wl,--wrap=nvMapCreate -Wl,--wrap=nvMapClose \
+                 -Wl,--wrap=nvAddressSpaceMap -Wl,--wrap=nvAddressSpaceUnmap \
                  -Wl,--wrap=dkMemBlockCreate \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D) \
                  -Wl,--wrap=dkCmdBufBindVtxBuffers \
@@ -101,6 +109,8 @@ BINFILES    += $(GLSLFILES:.glsl=.dksh)
 # The upscaler passes' tone-mapped variants (o2n/upscale.h): each
 # up*_fsh.glsl again with O2N_TM defined, as up*tm_fsh (rule below).
 BINFILES    += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(filter up%_fsh.glsl,$(GLSLFILES)))
+# The games' replacement shaders the runtime brings (rule below).
+BINFILES    += own_shaders.pack
 
 ifeq ($(strip $(CPPFILES)),)
     export LD := $(CC)
@@ -167,8 +177,10 @@ $(OFILES_SRC): $(HFILES_BIN)
 # its span lookup runs on game threads. misalign.o runs in the exception
 # entry, which saves no SIMD register around it.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o \
+                    slottab.o \
                     commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o spinsleep.o spinlook.o \
-                    heapfree.o freedrop.o freekeep.o misalign.o corenum.o
+                    heapfree.o freedrop.o freekeep.o misalign.o corenum.o \
+                    fslanes.o nearread.o sesspool.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib
@@ -299,6 +311,9 @@ benchfast%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tool
 # The draw bench's shaders (benchdraw*, nvn_drawbench.c) stand for a game's
 # material shaders, which that uam compiles.
 benchdraw%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
+# The negative index probe (index*, nvn_indexprobe.c) is about how that uam
+# adds an index to a storage buffer's address.
+index%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
 # Frame generation's own shaders (fg*, nvn_fg.c) too: frame generation is
 # built only with that uam (below), the uam limitlessNX's are built with.
 fg%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
@@ -317,10 +332,31 @@ $(info Ounce2NX's uam is not built (make shader-tools): this runtime keeps its p
 endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
-O2N_GLSL := $(foreach p,fg benchfast benchdraw,$(wildcard $(TOPDIR)/../src/runtime/shaders/$(p)*.glsl))
+O2N_GLSL := $(foreach p,fg benchfast benchdraw index,$(wildcard $(TOPDIR)/../src/runtime/shaders/$(p)*.glsl))
 O2N_DKSH := $(UP_DKSH) $(patsubst %.glsl,%.dksh,$(notdir $(O2N_GLSL)))
 nvn_upscale.o: uam-kind
 $(O2N_DKSH): uam-kind $(wildcard $(O2N_UAM))
+# The games' replacement shaders the runtime brings itself
+# (games/*/runtime_shaders, and those in custom_shaders with a part for the
+# runtime, docs/profile.md Shader swaps), compiled into one small shader
+# pack; an empty one without Ounce2NX's uam. o2n_ownshaders.py
+# also puts the files of #include lines into the sources here that have some.
+OWN_TOOL := $(TOPDIR)/../tools/shaders/o2n_ownshaders.py
+OWN_GLSL := $(wildcard $(TOPDIR)/../games/*/runtime_shaders/*.glsl) \
+            $(shell grep -ls '^#ifdef O2N_RUNTIME' $(TOPDIR)/../games/*/custom_shaders/*.glsl)
+OWN_INC  := $(wildcard $(TOPDIR)/../src/runtime/shaders/*.inc)
+# The list changes when a shader comes or goes.
+ifneq ($(shell cat own-shaders 2>/dev/null),$(strip $(OWN_GLSL)))
+$(shell echo '$(strip $(OWN_GLSL))' > own-shaders)
+endif
+own_shaders.pack: $(OWN_GLSL) $(OWN_INC) $(OWN_TOOL) $(TOPDIR)/../tools/host/o2n_shpack.py \
+                  $(TOPDIR)/../scripts/o2n_profile.py \
+                  own-shaders uam-kind $(wildcard $(O2N_UAM))
+	@python3 -I $(OWN_TOOL) $(if $(wildcard $(O2N_UAM)),--uam $(O2N_UAM),--stock) --out $@ \
+	    $(if $(wildcard $(O2N_UAM)),$(OWN_GLSL))
+%.pack.o %_pack.h: %.pack
+	@echo $(notdir $<)
+	@$(bin2o)
 # limitlessNX's frame generation (third_party/limitlessnx, unmodified) as
 # libo2nlfg.a, with the flags of limitlessNX's own build. Its own compute
 # shaders are compiled with Ounce2NX's uam, the uam limitlessNX is built and
@@ -365,11 +401,21 @@ nvn_fg.o: CFLAGS += -DO2N_FG_BUILT=1
 -include lfg/fg.d
 endif
 
+# The dependency files name the headers made here with their full path: the
+# same files as without it. Without this rule make builds them a second time,
+# by the general rules below and with the stock uam.
+$(CURDIR)/%.h: %.h ;
+
 # A tone-mapped variant's source: the pass's, with O2N_TM defined after
 # its #version line. Kept in the build folder.
 .PRECIOUS: %tm_fsh.glsl
 %tm_fsh.glsl: %_fsh.glsl
 	@{ head -n 1 $<; echo '#define O2N_TM'; tail -n +2 $<; } > $@
+# SGSR 1's core is a file of its own (sgsr1.inc), put in first.
+upsgsr_fsh.dksh upsgsrtm_fsh.dksh: %.dksh: %.glsl $(OWN_INC) $(OWN_TOOL)
+	@echo $(notdir $<)
+	@python3 -I $(OWN_TOOL) --expand $< $*.full
+	@$(UAM) -s frag -o $@ $*.full
 %_vsh.dksh: %_vsh.glsl
 	@echo $(notdir $<)
 	@$(UAM) -s vert -o $@ $<

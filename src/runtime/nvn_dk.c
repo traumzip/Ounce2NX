@@ -68,6 +68,7 @@
 #include "o2n/clearskip.h"
 #include "o2n/slotmap.h"
 #include "o2n/diagfile.h"
+#include "o2n/readahead.h"
 #include "o2n/romfs_io.h"
 #include "o2n/sched.h"
 #include "o2n/slab.h"
@@ -79,6 +80,7 @@
 #include "o2n/heapalias.h"
 
 #include "benchflat_fsh_dksh.h"
+#include "own_shaders_pack.h"
 
 #define SC_WIDTH O2N_OUTPUT_WIDTH
 #define SC_HEIGHT O2N_OUTPUT_HEIGHT
@@ -267,16 +269,16 @@ static void *arena_alloc(size_t align, size_t size)
     return p;
 }
 
-/* A block of the program or texture table (1024 entries, never freed),
-   zeroed: from the GPU arena, else from the runtime heap. The runtime heap
-   is fixed (O2N_LAUNCHER_HEAP) and fills up in long play; a table block
-   that cannot be made there fails nvnProgramSetShaders or nvnTextureInit,
-   and a game that uses the program or texture anyway crashes. The arena
-   grows on demand (with lazy memory). what: "program" or "texture", for the
-   log. */
+/* A block of a table that grows (programs, textures, memory pools: 1024
+   entries; the index of GPU blocks), never freed, zeroed: from the GPU arena,
+   else from the runtime heap. The runtime heap is fixed (O2N_LAUNCHER_HEAP)
+   and fills up in long play; a table block that cannot be made there fails
+   nvnProgramSetShaders, nvnTextureInit or nvnMemoryPoolInitialize, and a game
+   that uses the program, texture or pool anyway crashes. The arena grows on
+   demand (with lazy memory). what: the table, for the log. */
 static void *table_block(size_t size, const char *what)
 {
-    void *p = arena_alloc(64, size); /* NvnTexHost's alignment */
+    void *p = arena_alloc(64, size); /* NvnTexHost's and O2nSlotBlock's alignment */
     if (!p) {
         p = memalign(64, size);
     }
@@ -291,6 +293,12 @@ static void *table_block(size_t size, const char *what)
                 (unsigned long)(mi.uordblks >> 10), (unsigned long)(mi.fordblks >> 10));
     }
     return p;
+}
+
+/* More room for the index of GPU memory blocks (o2n/spanset.h). */
+static void *span_alloc(size_t size)
+{
+    return table_block(size, "GPU block index");
 }
 
 /* Gives the arena's free end back to the system, in GPU_ARENA_STEP steps
@@ -952,10 +960,15 @@ DkMemBlock __wrap_dkMemBlockCreate(DkMemBlockMaker const *maker)
 static void refused_log(uint32_t size, uint32_t pool)
 {
     static uint32_t n;
+    if (!g_guard_expected) {
+        o2n_nvn_handles_refused();
+    }
     if (g_guard_expected || (++n > 16 && (n & (n - 1)) != 0)) {
         return;
     }
     char why[128], st[96];
+    NvnHandles nh;
+    o2n_nvn_handles(&nh);
     if (!g_refused.step) {
         snprintf(why, sizeof(why), "no GPU driver call failed");
     } else if (g_refused.error) {
@@ -968,9 +981,11 @@ static void refused_log(uint32_t size, uint32_t pool)
     o2n_nv_status_text(st, sizeof(st));
     o2n_log_long(O2N_LOG_ERROR,
                  "NVN: a GPU memory block of 0x%x bytes for pool %u (0: the runtime's own) was "
-                 "refused: %s; %u blocks with %lu MiB in all are there; GPU driver memory %s; %u "
-                 "refused so far",
-                 size, pool, why, __atomic_load_n(&g_blocks_n, __ATOMIC_RELAXED),
+                 "refused: %s; %lu MiB in %u memory handles are there (the GPU driver takes about "
+                 "4090 MiB), for %u blocks with %lu MiB in all; GPU driver memory %s; %u refused "
+                 "so far",
+                 size, pool, why, (unsigned long)(nh.bytes >> 20), nh.n,
+                 __atomic_load_n(&g_blocks_n, __ATOMIC_RELAXED),
                  (unsigned long)(__atomic_load_n(&g_blocks_bytes, __ATOMIC_RELAXED) >> 20), st, n);
 }
 
@@ -1049,10 +1064,15 @@ typedef struct {
     uint32_t count;
     bool z; /* its entries are packed (O2N_PACK_MAGIC_Z) */
     char *path; /* for the prefetch thread's own handle */
+    const uint8_t *mem; /* the runtime's own pack: the whole file, in memory (no f, no path) */
 } PackPart;
 static PackPart g_packs[O2N_PACK_PARTS + 1]; /* the fix pack, then the parts */
 static uint32_t g_npacks;
 static bool g_fix_open; /* g_packs[0] is the fix pack */
+/* The replacement shaders the runtime brings itself (app/Makefile
+   own_shaders.pack), searched before the game's packs: a pack can have an
+   older one of the same key. */
+static PackPart g_own;
 /* The O2N_PACK_ALT_NAMES packs open: their shaders loaded beside the pack's,
    and those left out. g_alt_now: whose shaders draws use now, 0 the pack's,
    else 1 + the entry here (service thread). */
@@ -1312,12 +1332,26 @@ static void gsfold_open(void)
 
 static void warm_read(void);
 
+static void own_open(void)
+{
+    const O2nPackHeader *h = (const O2nPackHeader *)own_shaders_pack;
+    if (own_shaders_pack_size < sizeof(*h) || memcmp(h->magic, O2N_PACK_MAGIC, 8) != 0 ||
+        h->count > (own_shaders_pack_size - sizeof(*h)) / sizeof(O2nPackIndex)) {
+        O2N_ERR("NVN: the runtime's own shaders are not a shader pack");
+        return;
+    }
+    g_own.mem = own_shaders_pack;
+    g_own.index = (O2nPackIndex *)(uintptr_t)(h + 1);
+    g_own.count = h->count;
+}
+
 static void pack_open(void)
 {
     if (g_pack_tried) {
         return;
     }
     g_pack_tried = true;
+    own_open();
     sbuf_fix_open();
     gsfold_open();
     warm_read();
@@ -1433,32 +1467,32 @@ static const O2nPackIndex *part_find(const PackPart *pp, uint64_t key)
 
 static const O2nPackIndex *pack_find(uint64_t key, PackPart **part)
 {
-    for (uint32_t n = 0; n < g_npacks; n++) {
-        const O2nPackIndex *e = part_find(&g_packs[n], key);
-        if (e) {
-            *part = &g_packs[n];
-            return e;
-        }
+    *part = &g_own;
+    const O2nPackIndex *e = part_find(&g_own, key);
+    for (uint32_t n = 0; !e && n < g_npacks; n++) {
+        *part = &g_packs[n];
+        e = part_find(&g_packs[n], key);
     }
-    return NULL;
+    return e;
 }
 
 /* The entry e of pp (e->size bytes, for dk_free), read through f, which is
    pp->f or another handle of the same file; NULL when there is no memory for
-   it or it cannot be read. w: the calling thread's tables. ahead: read
-   before it is needed, so left out when the runtime heap has no room. */
-static uint8_t *entry_read(const PackPart *pp, FILE *f, const O2nPackIndex *e, O2nInflate *w,
-                           bool ahead)
+   it or it cannot be read. w: the calling thread's tables. */
+static uint8_t *entry_read(const PackPart *pp, FILE *f, const O2nPackIndex *e, O2nInflate *w)
 {
     const uint32_t n = pp->z ? e[1].off - e->off : e->size;
     const uint32_t room = n > e->size ? n : e->size;
-    uint8_t *buf = ahead ? malloc(room) : heap_or_arena(16, room);
+    uint8_t *buf = heap_or_arena(16, room);
+    if (buf && pp->mem) {
+        return memcpy(buf, pp->mem + e->off, n);
+    }
     if (!buf || fseek(f, (long)e->off, SEEK_SET) != 0 || fread(buf, 1, n, f) != n) {
         dk_free(NULL, buf);
         return NULL;
     }
     if (pp->z) {
-        uint8_t *tmp = ahead ? malloc(e->size) : heap_or_arena(16, e->size);
+        uint8_t *tmp = heap_or_arena(16, e->size);
         const bool ok = tmp && o2n_pack_unpack(w, buf, n, tmp, buf, e->size);
         dk_free(NULL, tmp);
         if (!ok) {
@@ -1466,6 +1500,32 @@ static uint8_t *entry_read(const PackPart *pp, FILE *f, const O2nPackIndex *e, O
             return NULL;
         }
     }
+    return buf;
+}
+
+/* As entry_read in two steps, for a shader kept as it is stored: its *n stored
+   bytes (as they are when the pack is not compressed), and the entry of size
+   bytes unpacked from them. Both to be freed, NULL without memory: they are
+   read ahead, so they are left out when the runtime heap has no room. */
+static uint8_t *entry_stored(const PackPart *pp, FILE *f, const O2nPackIndex *e, uint32_t *n)
+{
+    *n = pp->z ? e[1].off - e->off : e->size;
+    uint8_t *raw = malloc(*n);
+    if (raw && (fseek(f, (long)e->off, SEEK_SET) != 0 || fread(raw, 1, *n, f) != *n)) {
+        free(raw);
+        return NULL;
+    }
+    return raw;
+}
+
+static uint8_t *entry_open(const uint8_t *raw, uint32_t n, uint32_t size, O2nInflate *w)
+{
+    uint8_t *buf = malloc(size), *tmp = malloc(size);
+    if (!buf || !tmp || !o2n_pack_unpack(w, raw, n, tmp, buf, size)) {
+        free(buf);
+        buf = NULL;
+    }
+    free(tmp);
     return buf;
 }
 
@@ -1575,10 +1635,14 @@ static FILE *g_loaded_file;
    it loads) into memory, so the load finds them read. Only those, so that
    shaders the game registers but never draws with are not read. A load
    whose entry is being read waits for that read; one whose entry is only
-   queued reads it itself. At most PF_BYTES are kept in at most PF_ENTS
-   entries (8 MiB in 512 by default); the oldest read entries go first.
-   shader_prefetch_mib sets another size, in up to PF_ENTS_MAX entries, for
-   games whose first loads come long after the registration.
+   queued reads it itself. At most g_pf_bytes (8 MiB by default,
+   shader_prefetch_mib) are kept, as the pack stores them: most of a game's
+   shaders are registered many seconds before their first draw, and unpacked
+   only a part of them would fit. When one is loaded, the thread unpacks the
+   ones registered after it, which are mostly drawn next (o2n/readahead.h).
+   Listed shaders that lie near one in the pack are read with it: a game's
+   start registers over a thousand, a few KiB each, and the card takes longer
+   to get to one than to read it.
    The thread's priority is above the game's job threads: it waits on the
    SD card nearly all of its time, and at their priority it would run only
    between them while a scene loads, leaving many reads to the service
@@ -1586,24 +1650,24 @@ static FILE *g_loaded_file;
    frame pacing report. */
 #define WARM_NAME O2N_WARM_NAME
 #define WARM_MAX 32768u
-#define PF_ENTS_MAX 4096u
-#define PF_ENTS g_pf_ents
-#define PF_BYTES g_pf_bytes
-/* shader_prefetch_mib (o2n_nvn_set_shader_prefetch); 0: 512 entries, 8 MiB. */
-static uint32_t g_pf_ents = 512u;
+/* shader_prefetch_mib (o2n_nvn_set_shader_prefetch); 0: 8 MiB. */
 static uint32_t g_pf_bytes = 8u << 20;
+static bool g_pf_bytes_set;
 /* With shader_prefetch_mib, a read is left out unless the runtime's heap
-   (O2N_LAUNCHER_HEAP, 80 MiB) keeps this much free after it. */
+   (O2N_LAUNCHER_HEAP, 80 MiB) keeps this much free after it. Shaders that
+   would come along with another's are never read without it. */
 #define PF_HEAP_SPARE (12ull << 20)
 #define PF_HEAP_AGE_NS 250000000ull /* o2n_heap_in_use */
 
-static bool pf_heap_room(uint32_t size)
+static bool heap_spare(uint32_t size)
 {
-    if (g_pf_ents != PF_ENTS_MAX) {
-        return true;
-    }
     return o2n_heap_taken() + size + PF_HEAP_SPARE <= O2N_LAUNCHER_HEAP ||
            o2n_heap_in_use(PF_HEAP_AGE_NS) + size + PF_HEAP_SPARE <= O2N_LAUNCHER_HEAP;
+}
+
+static bool pf_heap_room(uint32_t size)
+{
+    return !g_pf_bytes_set || heap_spare(size);
 }
 #define PF_STACK 0x4000
 #define PF_PRIO 0x24
@@ -1612,30 +1676,18 @@ static bool pf_heap_room(uint32_t size)
 /* A load waits this long at most for the thread's read, then reads itself. */
 #define PF_WAIT_MAX_NS 100000000ull
 
-enum { PF_FREE, PF_QUEUED, PF_READING, PF_READY };
-
-typedef struct {
-    uint64_t key;
-    uint64_t seq;   /* the order of requests, then of finished reads */
-    uint64_t asked; /* tick of the request */
-    uint8_t *buf;
-    uint32_t size;
-    uint32_t state;
-} PfEnt;
-
 static struct {
     Thread t;
     bool up, failed;
     Mutex lock;
     CondVar work, done;
-    PfEnt e[PF_ENTS_MAX];
-    uint64_t seq;
-    uint32_t bytes;
+    O2nReadAhead a;
     FILE *f[O2N_PACK_PARTS + 1];
     /* Since the start, under lock. */
-    uint64_t asked, dropped, evicted, failed_reads, found, waited, wait_ticks, own;
+    uint64_t asked, dropped, failed_reads, waited, wait_ticks, own;
+    uint64_t found, found_stored; /* loads that had no read to do; of them not unpacked yet */
     uint64_t heap_skips; /* reads left out for the runtime heap's room (pf_heap_room) */
-    uint64_t reads, queue_ticks, read_ticks; /* the thread's reads: request to start, the read */
+    uint64_t reads, queue_ms, read_ticks; /* the thread's reads: request to start, the read */
 } g_pf;
 
 static uint64_t *g_warm;
@@ -1691,14 +1743,24 @@ static void warm_read(void)
         }
     }
     g_warm_n = n;
+    uint64_t *fit = realloc(g_warm, n * sizeof(uint64_t));
+    g_warm = fit ? fit : g_warm;
     O2N_INFO("NVN: %s: %u shaders earlier runs loaded; registered ones among them are read "
              "ahead",
              WARM_NAME, n);
 }
 
+/* Its place in g_warm, -1 when it is not there. */
+static int32_t warm_at(uint64_t key)
+{
+    const uint64_t *p =
+        g_warm_n ? bsearch(&key, g_warm, g_warm_n, sizeof(uint64_t), u64_cmp) : NULL;
+    return p ? (int32_t)(p - g_warm) : -1;
+}
+
 static bool warm_has(uint64_t key)
 {
-    return g_warm_n && bsearch(&key, g_warm, g_warm_n, sizeof(uint64_t), u64_cmp);
+    return warm_at(key) >= 0;
 }
 
 /* A shader this run loaded that the list lacks. */
@@ -1755,81 +1817,153 @@ static int64_t seen_gap(uint64_t key)
     return (int64_t)ms;
 }
 
-/* Frees the oldest read entries (not keep) while more than PF_BYTES are kept. */
-static void pf_evict_locked(const PfEnt *keep)
+static uint32_t pf_ms(void)
 {
-    while (g_pf.bytes > PF_BYTES) {
-        PfEnt *old = NULL;
-        for (uint32_t i = 0; i < PF_ENTS; i++) {
-            PfEnt *e = &g_pf.e[i];
-            if (e->state == PF_READY && e != keep && (!old || e->seq < old->seq)) {
-                old = e;
-            }
+    return (uint32_t)(armTicksToNs(armGetSystemTick()) / 1000000ull);
+}
+
+/* Listed shaders whose stored bytes came along with a neighbour's (o2n_ra_run),
+   until the game registers them: by their place in g_warm. The thread's own,
+   but for the counts. */
+static struct {
+    uint8_t **raw;
+    uint8_t *had; /* a byte each: asked for, or read along */
+    uint32_t bytes;
+    uint64_t runs, given; /* reads of several; entries asked for that were there */
+} g_along;
+#define PF_ALONG_BYTES (8u << 20) /* kept at most, about */
+#define PF_ALONG_IDLE_NS 10000000000ull
+
+static bool along_wanted(const void *ctx, uint64_t key)
+{
+    const int32_t at = warm_at(key);
+    PackPart *part = NULL;
+    return at >= 0 && !g_along.had[at] && pack_find(key, &part) && part == ctx;
+}
+
+/* The game has asked for nothing for a while: frees what nobody asked for. It
+   can come along again. */
+static void along_drop(void)
+{
+    for (uint32_t i = 0; i < g_warm_n; i++) {
+        if (g_along.raw[i]) {
+            free(g_along.raw[i]);
+            g_along.raw[i] = NULL;
+            g_along.had[i] = 0;
         }
-        if (!old) {
-            return;
-        }
-        dk_free(NULL, old->buf);
-        old->buf = NULL;
-        g_pf.bytes -= old->size;
-        old->state = PF_FREE;
-        g_pf.evicted++;
     }
+    g_along.bytes = 0;
+}
+
+/* The stored bytes of entry e of pack part pp, which was asked for, as
+   entry_stored gives them; what is wanted near it is read with it. more:
+   other requests wait. */
+static uint8_t *along_stored(PackPart *pp, FILE *f, const O2nPackIndex *e, bool more, uint32_t *n)
+{
+    const int32_t at = warm_at(e->key);
+    if (!g_along.raw || at < 0) {
+        return entry_stored(pp, f, e, n);
+    }
+    const O2nPackIndex *ix = pp->index;
+    uint32_t i = (uint32_t)(e - ix), first, last;
+    g_along.had[at] = 1;
+    uint8_t *raw = g_along.raw[at];
+    if (raw) {
+        g_along.raw[at] = NULL;
+        *n = o2n_ra_end(ix, i, pp->z) - e->off;
+        g_along.bytes -= *n;
+        __atomic_add_fetch(&g_along.given, 1, __ATOMIC_RELAXED);
+        return raw;
+    }
+    o2n_ra_run(ix, pp->count, pp->z, i, more ? O2N_READAHEAD_RUN : O2N_READAHEAD_ONE, along_wanted,
+               pp, &first, &last);
+    const uint32_t lo = ix[first].off, size = o2n_ra_end(ix, last, pp->z) - lo;
+    uint8_t *run = first != last && g_along.bytes < PF_ALONG_BYTES && heap_spare(2 * size)
+                       ? malloc(size)
+                       : NULL;
+    if (!run || fseek(f, (long)lo, SEEK_SET) != 0 || fread(run, 1, size, f) != size) {
+        free(run);
+        return entry_stored(pp, f, e, n);
+    }
+    __atomic_add_fetch(&g_along.runs, 1, __ATOMIC_RELAXED);
+    for (uint32_t k = first; k <= last; k++) {
+        if (k != i && !along_wanted(pp, ix[k].key)) {
+            continue;
+        }
+        const uint32_t len = o2n_ra_end(ix, k, pp->z) - ix[k].off;
+        uint8_t *one = malloc(len);
+        if (one) {
+            memcpy(one, run + (ix[k].off - lo), len);
+        }
+        if (k == i) {
+            raw = one;
+            *n = len;
+        } else if (one) {
+            const int32_t w = warm_at(ix[k].key);
+            g_along.raw[w] = one;
+            g_along.had[w] = 1;
+            g_along.bytes += len;
+        }
+    }
+    free(run);
+    return raw;
 }
 
 static void pf_main(void *arg)
 {
     (void)arg;
+    static O2nInflate tables;
     mutexLock(&g_pf.lock);
     for (;;) {
-        PfEnt *e = NULL;
-        for (uint32_t i = 0; i < PF_ENTS; i++) {
-            if (g_pf.e[i].state == PF_QUEUED && (!e || g_pf.e[i].seq < e->seq)) {
-                e = &g_pf.e[i];
-            }
-        }
+        O2nReadAheadEnt *e = o2n_ra_next(&g_pf.a);
         if (!e) {
-            condvarWait(&g_pf.work, &g_pf.lock);
+            if (!g_along.bytes) {
+                condvarWait(&g_pf.work, &g_pf.lock);
+            } else if (R_FAILED(condvarWaitTimeout(&g_pf.work, &g_pf.lock, PF_ALONG_IDLE_NS))) {
+                along_drop();
+            }
             continue;
         }
-        e->state = PF_READING; /* nobody else changes it until it is done */
-        uint64_t key = e->key;
-        const uint64_t r0 = armGetSystemTick();
-        g_pf.queue_ticks += r0 - e->asked;
-        mutexUnlock(&g_pf.lock);
-        PackPart *part = NULL;
-        const O2nPackIndex *ix = pack_find(key, &part);
-        uint8_t *buf = NULL;
-        uint32_t size = ix ? ix->size : 0;
-        bool no_room = false;
-        if (ix) {
-            uint32_t n = (uint32_t)(part - g_packs);
-            if (!g_pf.f[n] && part->path) {
-                g_pf.f[n] = open_unbuffered(part->path);
+        /* Nobody else touches e until o2n_ra_done. */
+        const bool more = g_pf.a.first[O2N_RA_QUEUED] != 0;
+        const uint64_t key = e->key;
+        uint8_t *raw = e->raw, *buf = NULL;
+        uint32_t n = e->raw_size, size = e->size;
+        if (raw) {
+            mutexUnlock(&g_pf.lock);
+            if (pf_heap_room(size * 2)) {
+                buf = entry_open(raw, n, size, &tables);
             }
-            no_room = g_pf.f[n] && !pf_heap_room(part->z ? size * 2 : size);
-            static O2nInflate tables;
-            buf = g_pf.f[n] && !no_room ? entry_read(part, g_pf.f[n], ix, &tables, true)
-                                       : NULL;
-        }
-        mutexLock(&g_pf.lock);
-        g_pf.reads++;
-        g_pf.read_ticks += armGetSystemTick() - r0;
-        if (buf) {
-            e->buf = buf;
-            e->size = size;
-            e->seq = ++g_pf.seq;
-            e->state = PF_READY;
-            g_pf.bytes += size;
-            pf_evict_locked(e);
+            mutexLock(&g_pf.lock);
         } else {
-            e->state = PF_FREE;
-            if (no_room) {
-                g_pf.heap_skips++;
-            } else {
-                g_pf.failed_reads++;
+            g_pf.queue_ms += pf_ms() - e->asked;
+            mutexUnlock(&g_pf.lock);
+            const uint64_t r0 = armGetSystemTick();
+            PackPart *part = NULL;
+            const O2nPackIndex *ix = pack_find(key, &part);
+            FILE *f = NULL;
+            bool room = true;
+            if (ix && !part->mem) {
+                const uint32_t p = (uint32_t)(part - g_packs);
+                if (!g_pf.f[p] && part->path) {
+                    g_pf.f[p] = open_unbuffered(part->path);
+                }
+                f = g_pf.f[p];
+                size = ix->size;
+                room = pf_heap_room(size);
+                raw = f && room ? along_stored(part, f, ix, more, &n) : NULL;
+                if (raw && !part->z) {
+                    buf = raw;
+                    raw = NULL;
+                }
             }
+            mutexLock(&g_pf.lock);
+            g_pf.reads++;
+            g_pf.read_ticks += armGetSystemTick() - r0;
+            g_pf.heap_skips += f && !room;
+            g_pf.failed_reads += !raw && !buf && !(f && !room);
         }
+        o2n_ra_done(&g_pf.a, e, raw, raw ? n : 0, buf, size);
         condvarWakeAll(&g_pf.done);
     }
 }
@@ -1839,6 +1973,9 @@ static bool pf_start(void)
     mutexInit(&g_pf.lock);
     condvarInit(&g_pf.work);
     condvarInit(&g_pf.done);
+    o2n_ra_init(&g_pf.a, g_pf_bytes);
+    g_along.had = calloc(g_warm_n, 1);
+    g_along.raw = g_along.had ? calloc(g_warm_n, sizeof(*g_along.raw)) : NULL;
     Result rc = threadCreate(&g_pf.t, pf_main, NULL, NULL, PF_STACK, PF_PRIO, -2);
     if (R_SUCCEEDED(rc)) {
         svcSetThreadCoreMask(g_pf.t.handle, -3, PF_CORES);
@@ -1856,11 +1993,14 @@ static bool pf_start(void)
     }
     g_pf.up = true;
     O2N_INFO("NVN: shader prefetch thread up (priority 0x%x, cores 0x%x, %u MiB kept at most)",
-             PF_PRIO, PF_CORES, PF_BYTES >> 20);
+             PF_PRIO, PF_CORES, g_pf_bytes >> 20);
     return true;
 }
 
 static NvnShader *sh_kept(uint64_t key);
+
+/* What the loads unpack with (service thread). */
+static O2nInflate g_load_tables;
 
 /* NC_SHADER_SEEN (service thread): the game registered key. A shader that
    is loaded already (sh_kept) is not read again. */
@@ -1871,102 +2011,68 @@ static void pf_request(uint64_t key)
     PackPart *part = NULL;
     uint64_t game_key = key;
     key = swap_key(key); /* the module that is read */
-    if (g_pf.failed || !warm_has(game_key) || sh_kept(game_key) || !pack_find(key, &part)) {
+    if (g_pf.failed || !warm_has(game_key) || sh_kept(game_key) || !pack_find(key, &part) ||
+        part->mem) {
         return;
     }
     if (!g_pf.up && !pf_start()) {
         return;
     }
     mutexLock(&g_pf.lock);
-    PfEnt *slot = NULL, *old = NULL;
-    for (uint32_t i = 0; i < PF_ENTS; i++) {
-        PfEnt *e = &g_pf.e[i];
-        if (e->state != PF_FREE && e->key == key) {
-            mutexUnlock(&g_pf.lock);
-            return;
-        }
-        if (e->state == PF_FREE && !slot) {
-            slot = e;
-        }
-        if (e->state == PF_READY && (!old || e->seq < old->seq)) {
-            old = e;
-        }
+    bool dropped;
+    if (o2n_ra_ask(&g_pf.a, key, pf_ms(), &dropped)) {
+        g_pf.asked++;
+        condvarWakeOne(&g_pf.work);
     }
-    if (!slot && old) {
-        dk_free(NULL, old->buf);
-        old->buf = NULL;
-        g_pf.bytes -= old->size;
-        old->state = PF_FREE;
-        g_pf.evicted++;
-        slot = old;
-    }
-    if (!slot) {
-        g_pf.dropped++;
-        mutexUnlock(&g_pf.lock);
-        return;
-    }
-    slot->key = key;
-    slot->seq = ++g_pf.seq;
-    slot->asked = armGetSystemTick();
-    slot->buf = NULL;
-    slot->state = PF_QUEUED;
-    g_pf.asked++;
-    condvarWakeOne(&g_pf.work);
+    g_pf.dropped += dropped;
     mutexUnlock(&g_pf.lock);
 }
 
-/* At a load (service thread): the entry's bytes if the thread read them
-   (the caller frees them), else NULL and the caller reads them. */
+/* At a load (service thread): the entry of size bytes if the thread read it
+   (the caller frees it), else NULL and the caller reads it. */
 static uint8_t *pf_take(uint64_t key, uint32_t size)
 {
     if (!g_pf.up) {
         return NULL;
     }
-    uint8_t *buf = NULL;
+    uint8_t *raw = NULL, *buf = NULL;
+    uint32_t n = 0;
     bool waited = false;
     uint64_t t0 = armGetSystemTick();
     mutexLock(&g_pf.lock);
-    for (;;) {
-        PfEnt *e = NULL;
-        for (uint32_t i = 0; i < PF_ENTS; i++) {
-            if (g_pf.e[i].state != PF_FREE && g_pf.e[i].key == key) {
-                e = &g_pf.e[i];
-                break;
-            }
+    O2nReadAheadEnt *e;
+    while ((e = o2n_ra_find(&g_pf.a, key)) && e->state == O2N_RA_BUSY &&
+           armTicksToNs(armGetSystemTick() - t0) < PF_WAIT_MAX_NS) {
+        waited = true;
+        condvarWaitTimeout(&g_pf.done, &g_pf.lock, 10000000ull);
+    }
+    if (e && e->state != O2N_RA_BUSY) {
+        const bool fits = e->size == size;
+        n = e->raw_size;
+        if (o2n_ra_take(&g_pf.a, e, &raw, &buf)) {
+            condvarWakeOne(&g_pf.work);
         }
-        if (!e) {
-            break;
+        if (!fits) {
+            free(raw);
+            free(buf);
+            raw = buf = NULL;
         }
-        if (e->state == PF_QUEUED) {
-            e->state = PF_FREE; /* read here instead */
-            g_pf.own++;
-            break;
-        }
-        if (e->state == PF_READING) {
-            if (armTicksToNs(armGetSystemTick() - t0) >= PF_WAIT_MAX_NS) {
-                g_pf.own++; /* the thread's read is left to the eviction */
-                break;
-            }
-            waited = true;
-            condvarWaitTimeout(&g_pf.done, &g_pf.lock, 10000000ull);
-            continue;
-        }
-        if (e->size == size) {
-            buf = e->buf;
-            g_pf.found++;
-        } else {
-            dk_free(NULL, e->buf);
-        }
-        e->buf = NULL;
-        g_pf.bytes -= e->size;
-        e->state = PF_FREE;
-        break;
+    }
+    if (raw || buf) {
+        g_pf.found++;
+        g_pf.found_stored += !buf;
+    } else {
+        g_pf.own += e != NULL; /* a read that goes on is left to the eviction */
     }
     if (waited) {
         g_pf.waited++;
         g_pf.wait_ticks += armGetSystemTick() - t0;
     }
     mutexUnlock(&g_pf.lock);
+    if (raw && !buf) {
+        buf = entry_open(raw, n, size, &g_load_tables);
+    }
+    free(raw);
     return buf;
 }
 
@@ -2000,7 +2106,9 @@ static void note_loaded(uint64_t key, const PackPart *part)
        against a read-ahead. */
     uint32_t n = (uint32_t)(part - g_packs);
     const unsigned long up = (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000ull);
-    if (g_fix_open && n == 0) {
+    if (part->mem) {
+        fprintf(g_loaded_file, "%016lx own %lu %ld\n", (unsigned long)key, up, (long)gap);
+    } else if (g_fix_open && n == 0) {
         fprintf(g_loaded_file, "%016lx fix %lu %ld\n", (unsigned long)key, up, (long)gap);
     } else {
         fprintf(g_loaded_file, "%016lx %u %lu %ld\n", (unsigned long)key,
@@ -2154,8 +2262,8 @@ static void note_uncached(uint32_t slot, uint64_t tag, const char *fmt, ...)
 {
     static uint64_t seen[128], last[64]; /* last: users seen, by tag (most calls) */
     static uint32_t n;
-    if (!slot || slot > nvn_pools_top() || n >= 128 ||
-        !(g_nvn.pools[slot - 1].flags & NVN_POOL_GPU_UNCACHED)) {
+    const NvnPoolHost *h = n < 128 ? nvn_pool(slot) : NULL;
+    if (!h || !(h->flags & NVN_POOL_GPU_UNCACHED)) {
         return;
     }
     tag ^= (uint64_t)slot << 48;
@@ -2175,7 +2283,6 @@ static void note_uncached(uint32_t slot, uint64_t tag, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
     va_end(ap);
-    const NvnPoolHost *h = &g_nvn.pools[slot - 1];
     O2N_INFO("NVN: memory pool %u (0x%lx bytes, flags 0x%x) is GPU-uncached, mapped %s the "
              "GPU's L2 cache, and holds %s",
              slot, (unsigned long)h->size, h->flags,
@@ -2354,17 +2461,14 @@ static void sh_table_reset(void)
     g_sh_table_n = 0;
 }
 
-/* What load_shader and alt_module unpack with (service thread). */
-static O2nInflate g_load_tables;
-
 /* The module e of another pack, for a shader whose entry in the game's pack is
-   have (hdr bytes, then the module). False when the two do not take the same
-   bindings or it needs more scratch than most. */
+   have (hdr bytes, then the module). no_colour as load_shader's. False when
+   the two do not take the same bindings or it needs more scratch than most. */
 static bool alt_module(DkShader *out, const PackPart *pack, const O2nPackIndex *e, uint32_t most,
-                       const uint8_t *have, uint32_t hdr)
+                       const uint8_t *have, uint32_t hdr, bool no_colour)
 {
     uint8_t *buf = e->size >= hdr + sizeof(O2nDkshHeader)
-                       ? entry_read(pack, pack->f, e, &g_load_tables, false)
+                       ? entry_read(pack, pack->f, e, &g_load_tables)
                        : NULL;
     bool ok = buf != NULL;
     DkMemBlock mb;
@@ -2384,6 +2488,10 @@ static bool alt_module(DkShader *out, const PackPart *pack, const O2nPackIndex *
             ok = scratch <= most && code_alloc(dh->code_size, &mb, &off);
         }
         if (ok) {
+            if (no_colour && pe->dk_stage == DkStage_Fragment) {
+                o2n_dksh_drop_colour(buf + hdr, dh->control_size, buf + hdr + dh->control_size,
+                                     dh->code_size);
+            }
             memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, buf + hdr + dh->control_size,
                    dh->code_size);
             if (g_subtiling && pe->dk_stage == DkStage_Fragment) {
@@ -2404,7 +2512,8 @@ static bool alt_module(DkShader *out, const PackPart *pack, const O2nPackIndex *
 /* The modules the O2N_PACK_ALT_NAMES packs have for the shader read from the
    pack as src (alt_module). One may need more scratch than the shader itself,
    up to what each of the game's queues has. */
-static void alt_load(NvnShader *s, uint64_t src, const uint8_t *have, uint32_t hdr)
+static void alt_load(NvnShader *s, uint64_t src, const uint8_t *have, uint32_t hdr,
+                     bool no_colour)
 {
     const uint32_t most =
         s->scratch > SMALL_SCRATCH_PER_WARP ? s->scratch : SMALL_SCRATCH_PER_WARP;
@@ -2417,7 +2526,7 @@ static void alt_load(NvnShader *s, uint64_t src, const uint8_t *have, uint32_t h
             s->alt = calloc(O2N_PACK_ALTS, sizeof(*s->alt));
         }
         const bool ok =
-            s->alt && alt_module(&s->alt[i], &g_alt[i].pack, e, most, have, hdr);
+            s->alt && alt_module(&s->alt[i], &g_alt[i].pack, e, most, have, hdr, no_colour);
         s->has_alt |= (uint8_t)((ok ? 1u : 0u) << i);
         g_alt[i].loaded += ok;
         g_alt[i].left_out += !ok;
@@ -2431,7 +2540,10 @@ static inline const DkShader *sh_module(const NvnShader *s)
     return v && s->has_alt >> (v - 1u) & 1u ? &s->alt[v - 1u] : &s->shader;
 }
 
-static NvnShader *load_shader(uint64_t key)
+/* no_colour: the game's shader writes no colour, if it is a pixel shader
+   (NvnProgHost.no_colour). The same for every program with the key: the key
+   covers the shader's program header, which says it too. */
+static NvnShader *load_shader(uint64_t key, bool no_colour)
 {
     NvnShader *kept = sh_kept(key);
     if (kept) {
@@ -2445,14 +2557,16 @@ static NvnShader *load_shader(uint64_t key)
     const O2nPackIndex *e = pack_find(src, &part);
     if (!e && src != key) {
         O2N_ERR("NVN: shader %016lx: its replacement %016lx (shader_swap) is not in the shader "
-                "pack; the game's own shader is used",
+                "pack or the runtime; the game's own shader is used",
                 (unsigned long)key, (unsigned long)src);
         src = key;
         e = pack_find(key, &part);
     } else if (src != key) {
         O2N_INFO("NVN: shader %016lx is loaded as %016lx from %s (shader_swap)", (unsigned long)key,
                  (unsigned long)src,
-                 g_fix_open && part == &g_packs[0] ? O2N_PACK_FIX_NAME : O2N_PACK_NAME);
+                 part->mem                           ? "the runtime"
+                 : g_fix_open && part == &g_packs[0] ? O2N_PACK_FIX_NAME
+                                                     : O2N_PACK_NAME);
     }
     if (!e) {
         note_missing(key);
@@ -2465,7 +2579,7 @@ static NvnShader *load_shader(uint64_t key)
     uint64_t t0 = armGetSystemTick();
     uint8_t *buf = pf_take(src, e->size);
     if (!buf) {
-        buf = entry_read(part, part->f, e, &g_load_tables, false);
+        buf = entry_read(part, part->f, e, &g_load_tables);
     }
     g_ld_read_ticks += armGetSystemTick() - t0;
     if (!buf) {
@@ -2509,6 +2623,16 @@ static NvnShader *load_shader(uint64_t key)
         O2N_INFO("NVN: compute shader %016lx needs 0x%x bytes of scratch per warp: its "
                  "dispatches run on the big-scratch queue",
                  (unsigned long)key, scratch);
+    }
+    if (no_colour && pe->dk_stage == DkStage_Fragment &&
+        o2n_dksh_drop_colour(buf + hdr, dh->control_size, buf + hdr + dh->control_size,
+                             dh->code_size)) {
+        static uint32_t dropped;
+        if (++dropped <= 8) {
+            O2N_INFO("NVN: shader %016lx is loaded without a colour output: the game's writes "
+                     "none%s",
+                     (unsigned long)key, dropped == 8 ? "; later ones are not logged" : "");
+        }
     }
     if (pe->dk_stage == DkStage_Fragment && depth_off_key(key)) {
         bool done = o2n_dksh_drop_depth(buf + hdr, dh->control_size, buf + hdr + dh->control_size,
@@ -2588,7 +2712,7 @@ static NvnShader *load_shader(uint64_t key)
         sbuf_fix_apply(s);
     }
     if (pe->dk_stage != DkStage_Fragment || !depth_off_key(key)) {
-        alt_load(s, src, buf, hdr);
+        alt_load(s, src, buf, hdr, no_colour);
     }
     dk_free(NULL, buf);
     g_shaders_loaded++;
@@ -3003,7 +3127,7 @@ static bool prog_load(NvnProgHost *p)
     uint32_t mask = 0;
     for (uint32_t i = 0; i < p->n; i++) {
         uint64_t t0 = armGetSystemTick();
-        NvnShader *s = load_shader(p->key[i]);
+        NvnShader *s = load_shader(p->key[i], p->no_colour >> i & 1u);
         g_ld_ticks += armGetSystemTick() - t0;
         g_ld_n++;
         if (!s) {
@@ -3546,6 +3670,7 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
         memcpy(p + 0x90, vp, 16);
         float sz[4] = {SC_WIDTH, SC_HEIGHT, 1.0f, 0.0f};
         memcpy(p + 0xA0, sz, 16);
+        memcpy(p + NVN_SUPPORT_SHARPENING, &g_o2n_gfx.sharpening, 4);
     }
     /* Bank 0 (c0_stage): the compute ring, zeroed (the graphics blocks are
        the queues', queue_init). */
@@ -3632,7 +3757,7 @@ void o2n_nvn_set_shader_prefetch(uint32_t mib)
 {
     if (mib) {
         g_pf_bytes = mib << 20;
-        g_pf_ents = PF_ENTS_MAX;
+        g_pf_bytes_set = true;
     }
 }
 
@@ -3779,7 +3904,7 @@ static bool gb_pool(const NvnPoolHost *h)
    back its all-zero chunks before anything maps them for the GPU. */
 static void gb_give_pool(uint32_t slot)
 {
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    NvnPoolHost *h = nvn_pool(slot);
     if (g_nvn_gb_test == 2 || !h->used || !gb_pool(h) || h->state != 0 || h->ranges ||
         !gb_ready()) {
         return;
@@ -3918,7 +4043,7 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size)
    (o2n_nvn_gb_forget). */
 static void gb_take_pool(uint32_t slot)
 {
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    NvnPoolHost *h = nvn_pool(slot);
     if (!g_gb_up || !h->cpu || (h->flags & NVN_POOL_VIRTUAL)) {
         return;
     }
@@ -3986,7 +4111,7 @@ static uint64_t keep_range(uint64_t lo, uint64_t hi)
 
 static void fin_keep(uint32_t slot)
 {
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    NvnPoolHost *h = nvn_pool(slot);
     if (h->alias || h->cmdmem || !o2n_nvn_fin_drop_wanted(h->flags, h->cpu, h->size)) {
         return;
     }
@@ -4002,8 +4127,8 @@ static void fin_keep(uint32_t slot)
         uint64_t lo, hi;
     } keep[FIN_DROP_SHARED];
     uint32_t nk = 0;
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *o = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *o = nvn_pool(s);
         uint64_t oa = (uint64_t)(uintptr_t)o->cpu;
         if (s == slot || !o->used || !oa || !o->size || oa >= hi || oa + o->size <= lo) {
             continue;
@@ -4240,7 +4365,7 @@ static uint32_t g_bk_presents;
 #define BK_AGE 300u                 /* presents a block may wait for its reuse */
 static uint32_t g_bk_flush_want; /* an urgent reclaim pass asks: all go at the next look */
 static struct {
-    uint64_t kept, reused, missed, low, attr_failed;
+    uint64_t kept, reused, missed, low, attr_failed, shared;
     uint64_t gone_cap, gone_age, gone_low, gone_svc, gone_over;
     uint64_t peak;
 } g_bk_st;
@@ -4276,7 +4401,9 @@ void o2n_nvn_kept_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), voi
     int n;
     for (uint32_t t = 0; (n = o2n_bk_pub_read(&g_o2n_bk_pub, lo, hi)) < 0; t++) {
         if (t >= 64) {
-            svcSleepThread(0); /* the service thread may be in the middle of a write */
+            /* The service thread may be in the middle of a write. A sleep, no
+               yield: it may have a lower priority and need this core. */
+            svcSleepThread(20000);
         }
     }
     for (int i = 0; i < n; i++) {
@@ -4379,6 +4506,12 @@ static bool bk_keep(const NvnPoolHost *h, const NvnRange *e)
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     if (used + BK_KEEP_FREE > total) {
         g_bk_st.low++;
+        return false;
+    }
+    /* What is published has to name all memory the block keeps. */
+    if (!o2n_nvn_share_tight(
+            o2n_nvn_block_handle(e->mb, (const void *)(uintptr_t)addr, size))) {
+        g_bk_st.shared++;
         return false;
     }
     const uint32_t f = pool_dk_flags(h);
@@ -4754,17 +4887,19 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
             first_close(first_t0, first_end);
         }
         __atomic_add_fetch(&g_gpu_map_refused, 1, __ATOMIC_RELAXED);
-        if (!h->warned) {
-            h->warned = true;
+        /* A game with a pool for every buffer has thousands that find none. */
+        static uint32_t warned;
+        if (!h->warned && (++warned <= 64 || !(warned & (warned - 1)))) {
             o2n_log_long(O2N_LOG_ERROR,
                          "NVN: memory pool %u: no room to map 0x%lx bytes at pool offset 0x%lx "
                          "for the GPU (needs %lu MiB more, %lu of %lu MiB used, %lu MiB kept for "
-                         "the game); what uses it is not drawn (logged once per pool)",
+                         "the game); what uses it is not drawn (once per pool, %u pools so far)",
                          slot, (unsigned long)size,
                          (unsigned long)(addr - (uint64_t)(uintptr_t)h->cpu),
                          (unsigned long)(need >> 20), (unsigned long)(used >> 20),
-                         (unsigned long)(total >> 20), (unsigned long)(keep >> 20));
+                         (unsigned long)(total >> 20), (unsigned long)(keep >> 20), warned);
         }
+        h->warned = true;
         return k_fail;
     }
     const uint64_t m0 = armGetSystemTick();
@@ -4852,7 +4987,7 @@ static uint64_t g_nvn_blocks_made;
    block covers it yet. Service thread. */
 static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
 {
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    NvnPoolHost *h = nvn_pool(slot);
     if (!size) {
         size = 1;
     }
@@ -4906,7 +5041,9 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
         space_note_at(O2N_SPACE_BLOCK, slot, dkMemBlockGetGpuAddr(mb), hi - lo, 0, false);
     } else {
         g_space_pool = slot;
+        o2n_nvn_share_ask(slot, lo, hi);
         mb = memblock_create(&mm);
+        o2n_nvn_share_ask(0, 0, 0);
     }
     if (!mb && image) {
         mm.flags &= ~DkMemBlockFlags_Image;
@@ -4947,7 +5084,7 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
     g_blk_ticks += armGetSystemTick() - t0;
     h->range_bytes += hi - lo;
     g_nvn.pool_bytes += hi - lo;
-    if (h->nranges <= 4 || !(h->nranges & (h->nranges - 1))) {
+    if (!h->quiet && (h->nranges <= 4 || !(h->nranges & (h->nranges - 1)))) {
         O2N_INFO("NVN: memory pool %u: GPU block %u over pool offsets 0x%lx..0x%lx%s; %lu of "
                  "%lu MiB of this pool mapped, %lu MiB of lazy memory mapped",
                  slot, h->nranges, (unsigned long)lo, (unsigned long)hi,
@@ -5541,7 +5678,7 @@ void __wrap_dkMemBlockDestroy(DkMemBlock mb)
     __real_dkMemBlockDestroy(mb);
 }
 
-static void ranges_destroy(NvnPoolHost *h)
+static void ranges_destroy(uint32_t slot, NvnPoolHost *h)
 {
     NvnRange *e = h->ranges;
     while (e) {
@@ -5549,7 +5686,7 @@ static void ranges_destroy(NvnPoolHost *h)
         o2n_nvn_ximg_destroy(e->ximg);
         if (!bk_keep(h, e)) { /* gpu_block_reuse: kept for a pool made again over it */
             /* Last before the destroy: the wrap then does not note it again. */
-            o2n_nvn_gone_note((uint32_t)(h - g_nvn.pools) + 1, e->gpu, e->hi - e->lo);
+            o2n_nvn_gone_note(slot, e->gpu, e->hi - e->lo);
             dkMemBlockDestroy(e->mb);
         }
         g_nvn.pool_bytes -= e->hi - e->lo;
@@ -5570,16 +5707,21 @@ static uint32_t pool_block(uint32_t slot, bool destroy);
 /* Blocks came or went: raw global memory's table is out of date (raw_stage). */
 static uint32_t g_raw_gen = 1;
 
-/* Service thread. A span the set refuses (no room, or an overlap that
-   should not happen) makes every lookup walk the pools again. */
+/* Service thread. Blocks of a pool that share its GPU range (nvn_share.c)
+   lie over each other: one span. A span the set refuses (no room, or an
+   overlap that should not happen) makes every lookup walk the pools again. */
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off)
 {
     __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
-    const uint32_t grown = g_nvn_gpu_spans.grown;
+    g_nvn_gpu_spans.alloc = span_alloc;
+    const uint32_t room = o2n_spanset_cap(&g_nvn_gpu_spans), had = g_nvn_gpu_spans.n;
     const uint32_t aux = (off & 0xFFF) || (off >> 12) >= NVN_SPAN_OFF_NONE
                              ? NVN_SPAN_OFF_NONE
                              : (uint32_t)(off >> 12);
-    if (gpu && size && !o2n_spanset_add(&g_nvn_gpu_spans, gpu, gpu + size, slot, aux)) {
+    if (gpu && size &&
+        !(aux == NVN_SPAN_OFF_NONE
+              ? o2n_spanset_add(&g_nvn_gpu_spans, gpu, gpu + size, slot, aux)
+              : o2n_spanset_join(&g_nvn_gpu_spans, gpu, gpu + size, slot, aux))) {
         static bool told;
         if (!told) {
             told = true;
@@ -5590,16 +5732,31 @@ void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t o
                      (unsigned long)gpu, (unsigned long)size);
         }
     }
-    if (g_nvn_gpu_spans.grown != grown) {
-        O2N_INFO("NVN: the index of GPU memory blocks now has room for %u (%u blocks)",
-                 o2n_spanset_cap(&g_nvn_gpu_spans), g_nvn_gpu_spans.n);
+    nvn_pool(slot)->spans += g_nvn_gpu_spans.n - had; /* fewer, when it joined several */
+    const uint32_t now = o2n_spanset_cap(&g_nvn_gpu_spans);
+    if (now != room && !(now & (now - 1))) {
+        O2N_INFO("NVN: the index of GPU memory blocks now has room for %u (%u blocks)", now,
+                 g_nvn_gpu_spans.n);
     }
 }
 
+/* Before the pool's blocks go: each span by where its first block starts, the
+   rest of what the pool has, if any, by a walk over the index. */
 void o2n_nvn_gpu_span_drop(uint32_t slot)
 {
+    NvnPoolHost *h = nvn_pool(slot);
     __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
-    (void)o2n_spanset_drop(&g_nvn_gpu_spans, slot);
+    uint32_t left = h->spans;
+    if (left) {
+        left -= o2n_spanset_drop_at(&g_nvn_gpu_spans, h->gpu, slot);
+    }
+    for (const NvnRange *e = h->ranges; e && left; e = e->next) {
+        left -= o2n_spanset_drop_at(&g_nvn_gpu_spans, e->gpu, slot);
+    }
+    if (left) {
+        (void)o2n_spanset_drop(&g_nvn_gpu_spans, slot);
+    }
+    h->spans = 0;
 }
 
 /* Textures the game finalized whose images stay for commands it recorded
@@ -5622,10 +5779,18 @@ static void tex_free(uint32_t slot)
         if (h->pool) {
             /* It may have written over another texture that will look alone
                from now on (ck_others). */
-            g_nvn.pools[h->pool - 1].tex_gen++;
+            nvn_pool(h->pool)->tex_gen++;
             o2n_ck_pool(&g_ck, h->pool);
         }
         o2n_slotmap_free(g_tex_map, slot - 1);
+    }
+}
+
+/* Counts a kept texture in its pool. */
+static void tex_kept(const NvnTexHost *h, int d)
+{
+    if (h && h->pool) {
+        nvn_pool(h->pool)->kept_tex += (uint32_t)d;
     }
 }
 
@@ -5643,7 +5808,10 @@ static void tex_fini(uint32_t slot)
         return;
     }
     h->fini = 1;
-    tex_free(o2n_tex_keep_add(&g_tex_keep, slot));
+    tex_kept(h, 1);
+    const uint32_t out = o2n_tex_keep_add(&g_tex_keep, slot);
+    tex_kept(nvn_tex_host(out), -1);
+    tex_free(out);
 }
 
 /* A kept texture in a pool whose memory goes away is freed. */
@@ -5663,10 +5831,10 @@ static bool tex_kept_in_pool(uint32_t slot, void *arg)
    (nvn_priv.h NVN_SHADER_POOL_GPU). */
 static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
 {
-    if (!slot || slot > NVN_MAX_POOLS) {
+    NvnPoolHost *h = nvn_pool(slot);
+    if (!h) {
         return 0;
     }
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if ((h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_VIRTUAL)) && h->state == 0) {
         pool_block(slot, false); /* a virtual pool's range */
     }
@@ -5707,7 +5875,9 @@ static uint64_t standin_block(void)
         DkMemBlockMaker mm;
         dkMemBlockMakerDefaults(&mm, g_nvn.dev, STANDIN_SIZE);
         mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        o2n_nvn_lane_ask();
         g_standin = memblock_create(&mm);
+        o2n_nvn_share_ask(0, 0, 0);
         if (g_standin) {
             memset(dkMemBlockGetCpuAddr(g_standin), 0, STANDIN_SIZE);
             if (g_standin_fails) {
@@ -5799,12 +5969,13 @@ static void shader_seen(uint64_t addr, uint64_t size)
         return;
     }
     NvnPoolHost *h = NULL;
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop && !h; s++) {
-        NvnPoolHost *p = &g_nvn.pools[s - 1];
+    NVN_EACH_MARKED (s, NVN_POOLS_CODE) {
+        NvnPoolHost *p = nvn_pool(s);
         uint64_t lo = (uint64_t)(uintptr_t)p->cpu;
         if (p->used && lo && (p->flags & NVN_POOL_SHADER_CODE) && addr >= lo &&
             addr + size <= lo + p->size && !(lo & ((1u << SEEN_UNIT_SHIFT) - 1))) {
             h = p;
+            break;
         }
     }
     if (!h) {
@@ -5926,16 +6097,19 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
 
 static uint32_t pool_block(uint32_t slot, bool destroy)
 {
-    if (!slot || slot > NVN_MAX_POOLS) {
+    NvnPoolHost *h = nvn_pool(slot);
+    if (!h) {
         return k_fail;
     }
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if (destroy) {
         o2n_nvn_gpu_span_drop(slot); /* before its blocks go: their GPU ranges can be reused */
         g_desc_gen += o2n_nvn_stale_descs(slot);
-        (void)o2n_tex_keep_drop(&g_tex_keep, tex_kept_in_pool, &slot);
+        if (h->kept_tex) { /* most pools have none, and a game may end a thousand in one frame */
+            (void)o2n_tex_keep_drop(&g_tex_keep, tex_kept_in_pool, &slot);
+            h->kept_tex = 0;
+        }
         o2n_nvn_vpool_destroy(slot);
-        ranges_destroy(h);
+        ranges_destroy(slot, h);
         free(h->seen);
         h->seen = NULL;
         __atomic_store_n(&h->prekeyed, 0, __ATOMIC_RELEASE);
@@ -5965,9 +6139,11 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
         h->gpu = NVN_SHADER_POOL_GPU(slot); /* nvn_priv.h */
         o2n_nvn_gpu_span_add(slot, h->gpu, h->size, 0);
         __atomic_store_n(&h->state, 1, __ATOMIC_RELEASE);
-        O2N_INFO("NVN: memory pool %u holds shader code: no GPU memory block (the code never "
-                 "runs); address 0x%lx names its shaders",
-                 slot, (unsigned long)h->gpu);
+        if (!h->quiet) {
+            O2N_INFO("NVN: memory pool %u holds shader code: no GPU memory block (the code never "
+                     "runs); address 0x%lx names its shaders",
+                     slot, (unsigned long)h->gpu);
+        }
         return 0;
     }
     if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
@@ -5999,7 +6175,9 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     uint32_t f = pool_dk_flags(h) | (own ? 0 : DkMemBlockFlags_Image);
     mm.flags = f;
     g_space_pool = slot;
+    o2n_nvn_share_ask(slot, 0, h->size);
     DkMemBlock mb = memblock_create(&mm);
+    o2n_nvn_share_ask(0, 0, 0);
     h->noimage = own && mb;
     if (!mb && (f & DkMemBlockFlags_Image)) {
         /* A pool that fails with deko3d's image mappings still serves
@@ -6027,11 +6205,13 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     g_nvn.pool_bytes += h->size;
     g_nvn.pools_made++;
     __atomic_store_n(&h->state, 1, __ATOMIC_RELEASE);
-    O2N_INFO("NVN: memory pool %u: GPU 0x%lx (0x%lx bytes, flags 0x%x); %lu MiB in memory "
-             "blocks, %lu MiB of lazy memory mapped",
-             slot, (unsigned long)h->gpu, (unsigned long)h->size, h->flags,
-             (unsigned long)(g_nvn.pool_bytes >> 20),
-             (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
+    if (!h->quiet) {
+        O2N_INFO("NVN: memory pool %u: GPU 0x%lx (0x%lx bytes, flags 0x%x); %lu MiB in memory "
+                 "blocks, %lu MiB of lazy memory mapped",
+                 slot, (unsigned long)h->gpu, (unsigned long)h->size, h->flags,
+                 (unsigned long)(g_nvn.pool_bytes >> 20),
+                 (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20));
+    }
     return 0;
 }
 
@@ -6449,7 +6629,7 @@ static uint32_t tex_init(NvnCall *c)
     h->pool = t->pool && t->pool->magic == NVN_POOL_MAGIC ? t->pool->slot : 0;
     h->poff = t->off;
     if (h->pool) {
-        g_nvn.pools[h->pool - 1].tex_gen++;
+        nvn_pool(h->pool)->tex_gen++;
         o2n_ck_pool(&g_ck, h->pool);
     }
     memcpy(h->swizzle, t->swizzle, 4);
@@ -6506,7 +6686,7 @@ static uint32_t tex_init(NvnCall *c)
         ONCE("NVN: a texture has no memory pool; it is not drawn");
         return 0;
     }
-    NvnPoolHost *ph = &g_nvn.pools[h->pool - 1];
+    NvnPoolHost *ph = nvn_pool(h->pool);
     {
         uint32_t tk = top_add(t, c->a[1], h->pool, c->a[3], c->p[1]);
         h->top_kind = (uint16_t)tk;
@@ -7647,12 +7827,8 @@ enum { TS_TYPE_TIMESTAMP = 0, TS_TYPE_SAMPLES = 1, TS_TYPE_TIMESTAMP_TOP = 16 };
 static uint8_t *ts_cpu(uint64_t gpu, uint64_t n)
 {
     const int slot = o2n_nvn_gpu_pool(gpu);
-    if (!slot) {
-        return NULL;
-    }
-    const uint32_t at = slot > 0 ? (uint32_t)slot - 1 : 0u;
-    for (uint32_t i = at, ptop = slot > 0 ? at + 1u : nvn_pools_top(); i < ptop; i++) {
-        NvnPoolHost *h = &g_nvn.pools[i];
+    NVN_EACH_POOL_AT (s, slot) {
+        NvnPoolHost *h = nvn_pool(s);
         if (!h->used || !h->cpu || (h->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_VIRTUAL))) {
             continue;
         }
@@ -7682,13 +7858,11 @@ static const uint8_t *sc_cpu(uint64_t gpu)
     if (r != 1 || sp.aux == NVN_SPAN_OFF_NONE) {
         return ts_cpu(gpu, 16);
     }
-    if (!sp.tag || sp.tag > NVN_MAX_POOLS || sp.hi - gpu < 16) {
-        return NULL;
-    }
-    const NvnPoolHost *h = &g_nvn.pools[sp.tag - 1];
+    const NvnPoolHost *h = nvn_pool(sp.tag);
     const uint64_t off = (uint64_t)sp.aux << 12, n = sp.hi - sp.lo;
-    if (!h->used || !h->cpu || (h->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_VIRTUAL)) ||
-        off > h->size || n > h->size - off) {
+    if (!h || sp.hi - gpu < 16 || !h->used || !h->cpu ||
+        (h->flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_VIRTUAL)) || off > h->size ||
+        n > h->size - off) {
         return NULL;
     }
     return h->cpu + off + (gpu - sp.lo);
@@ -8465,13 +8639,13 @@ static bool cs_repeat(const NvnReplayState *rs, const uint32_t *values, uint32_t
    (nvn_priv.h NvnWatched). False when there is no room for it. */
 static bool pool_watch(uint32_t slot)
 {
-    NvnPoolHost *ph = &g_nvn.pools[slot - 1];
+    NvnPoolHost *ph = nvn_pool(slot);
     if (ph->watched == ph->serial) {
         return true;
     }
     for (uint32_t i = 0; i < NVN_WATCHED; i++) {
         NvnWatched *w = &g_nvn.watched[i];
-        const NvnPoolHost *p = w->slot ? &g_nvn.pools[w->slot - 1] : NULL;
+        const NvnPoolHost *p = nvn_pool(w->slot);
         if (p && p != ph && p->serial == w->serial && __atomic_load_n(&p->used, __ATOMIC_ACQUIRE)) {
             continue;
         }
@@ -8494,11 +8668,12 @@ static bool pool_lone(NvnPoolHost *ph)
 {
     if (!ph->lone) {
         ph->lone = 1;
-        for (uint32_t i = 0, top = nvn_pools_top(); i < top && ph->lone == 1; i++) {
-            const NvnPoolHost *p = &g_nvn.pools[i];
+        NVN_EACH_POOL (s) {
+            const NvnPoolHost *p = nvn_pool(s);
             if (p != ph && __atomic_load_n(&p->used, __ATOMIC_ACQUIRE) && p->cpu &&
                 p->cpu < ph->cpu + ph->size && p->cpu + p->size > ph->cpu) {
                 ph->lone = 2;
+                break;
             }
         }
     }
@@ -8518,7 +8693,7 @@ static bool pool_lone(NvnPoolHost *ph)
    out from the memory it gave the pool and never asked for one. */
 static const char *ck_others(NvnTexHost *h)
 {
-    NvnPoolHost *ph = &g_nvn.pools[h->pool - 1];
+    NvnPoolHost *ph = nvn_pool(h->pool);
     if ((ph->flags & (NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL)) || ph->alias) {
         return "its pool shares its pages";
     }
@@ -8560,7 +8735,7 @@ static void image_id_note(uint32_t id)
         const NvnRegEntry *e = nvn_reg_find(false, k);
         const NvnTexHost *h = e ? nvn_tex_host(e->slot) : NULL;
         if (h && h->pool) {
-            nvn_pool_mixed(&g_nvn.pools[h->pool - 1]);
+            nvn_pool_mixed(nvn_pool(h->pool));
         }
     }
 }
@@ -8617,7 +8792,7 @@ static bool ck_repeat(NvnQueueHost *q, const RecTarget *t, const uint32_t *value
         g_ck_why_tex = t->tex;
     }
     if (known && sure && !(rs->bench & NVN_BENCH_RUN) && !rs->cond_mode && !rs->rast_discard &&
-        h->samples == 1 && (g_nvn.pools[h->pool - 1].flags & NVN_POOL_CPU_NO_ACCESS) &&
+        h->samples == 1 && (nvn_pool(h->pool)->flags & NVN_POOL_CPU_NO_ACCESS) &&
         pool_watch(h->pool)) {
         o2n_ck_sent(&g_ck, t->tex, h->pool, &id, sizeof(id), values, n * 4, sc->x, sc->y,
                     sc->width, sc->height);
@@ -8918,7 +9093,7 @@ static void skip_log_shader(const NvnQueueHost *q, const char *tag, uint32_t st,
                  "0x%lx (0x%lx bytes, pool %d flags 0x%x)%s %08x %08x %08x %08x",
                  tag, st, (unsigned long)s->key, s->sbuf[k].binding,
                  from_ubo ? "uniform buffer" : "storage buffer", slot, (unsigned long)b[0],
-                 (unsigned long)b[1], ps, ps > 0 ? g_nvn.pools[ps - 1].flags : 0u,
+                 (unsigned long)b[1], ps, ps > 0 ? nvn_pool((uint32_t)ps)->flags : 0u,
                  w ? ":" : ", words not readable:", w ? w[0] : 0, w ? w[1] : 0, w ? w[2] : 0,
                  w ? w[3] : 0);
     }
@@ -9079,7 +9254,8 @@ static uint64_t g_presents_seen; /* the game's presents so far (pass_present) */
    block, else per run of a pool's windows on one partial block (clipped to
    the run, so entries never overlap). By GPU address, for the addresses the
    runtime hands out (GetBufferAddress, BufferGetAddress): an entry per
-   whole-pool block, partial block and virtual pool. Window 0 starts at the
+   whole-pool block, partial block and virtual pool, clipped where a pool's
+   blocks share its GPU range (o2n_gs_raw_clip). Window 0 starts at the
    lowest block, window 1 (O2N_PACK_SBUF_RAW2) at the lowest block reaching
    past window 0's 4 GiB; a window 1 entry's delta adds 1 << 32, so the
    moved address's high word names the window. Blocks past both are left
@@ -9092,10 +9268,7 @@ static uint64_t g_presents_seen; /* the game's presents so far (pass_present) */
 #define RAW_SLOTS 4u
 #define RAW_TABLE (RAW_ENTRIES * 32u)
 #define RAW_TABLES (2u * RAW_SLOTS) /* slot s: s two windows, RAW_SLOTS + s one */
-typedef struct {
-    uint64_t lo, hi, gpu;
-    uint32_t win;
-} RawEnt;
+typedef O2nGsRaw RawEnt;
 static DkMemBlock g_raw_mb;
 static bool g_raw_failed;
 static uint32_t g_raw_built, g_raw_slot, g_raw_n[RAW_TABLES];
@@ -9132,8 +9305,8 @@ static void raw_build(DkCmdBuf cb)
         return;
     }
     uint32_t n = 0, lost = 0;
-    for (uint32_t i = 0, top = nvn_pools_top(); i < top; i++) {
-        const NvnPoolHost *h = &g_nvn.pools[i];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         uint64_t c = (uint64_t)(uintptr_t)h->cpu;
         if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) || (h->flags & NVN_POOL_SHADER_CODE)) {
             continue;
@@ -9189,6 +9362,7 @@ static void raw_build(DkCmdBuf cb)
     }
     base1 = m1 ? base1 : 0;
     qsort(e, m, sizeof(*e), raw_cmp);
+    m = o2n_gs_raw_clip(e, m);
     uint32_t over = 0;
     for (uint32_t k = 1; k < m; k++) {
         over += e[k].lo < e[k - 1].hi;
@@ -9411,6 +9585,56 @@ static void gather_ubos(DkCmdBuf cb, NvnReplayState *rs, StageBinds *want, const
     }
 }
 
+/* A storage buffer at gpu, less than O2N_GS_GAP into a window of its pool: a
+   shader's index before its start (o2n/gpushare.h, lanes) reaches the window
+   before, which is mapped only if something uses it (o2n/rangewin.h). It is
+   mapped here when it holds data. Memory that was never written, or given
+   back as all zeros, reads 0 without that. */
+static uint32_t g_sbuf_before; /* windows mapped for this */
+static uint32_t g_sbuf_short;  /* times there was too little memory for it */
+bool o2n_nvn_index_memory(uint64_t addr, uint64_t size)
+{
+    const uint64_t last = addr + size - O2N_GS_GAP;
+    /* A chunk whose memory is compressed counts as mapped. */
+    const bool data = o2n_commit_inside(&g_o2n_commit, last)
+                          ? o2n_commit_mapped_bytes(&g_o2n_commit, last, O2N_GS_GAP) != 0
+                          : !gb_need(last, 1) || !gb_need(addr + size - 1, 1);
+    const uint64_t need = data ? o2n_nvn_uncommitted(addr, size) : 0;
+    if (need) {
+        /* Most shaders never look there: the game does not wait for it. */
+        u64 used = 0, total = 0;
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+        if (used + need + GPU_MAP_HEADROOM > total) {
+            __atomic_add_fetch(&g_sbuf_short, 1, __ATOMIC_RELAXED);
+            return false;
+        }
+    }
+    return data;
+}
+
+static bool gpu_pool_off(uint64_t gpu, uint32_t *slot, uint64_t *off);
+static __attribute__((noinline)) void sbuf_before(uint64_t gpu)
+{
+    uint32_t slot;
+    uint64_t off;
+    if (!gpu_pool_off(gpu, &slot, &off) || off < O2N_GS_WINDOW ||
+        (off & (O2N_GS_WINDOW - 1)) >= O2N_GS_GAP) {
+        return;
+    }
+    off &= ~(O2N_GS_WINDOW - 1); /* the window before ends here */
+    const NvnPoolHost *h = nvn_pool(slot);
+    bool made = false;
+    if (h->vp) {
+        made = o2n_nvn_vpool_before(slot, off - 1);
+    } else if (h->state != 1 && h->cpu && !o2n_rangewin_find(h->win, h->nwin, off - 1, 1) &&
+               o2n_nvn_index_memory((uint64_t)(uintptr_t)h->cpu + off - O2N_GS_WINDOW,
+                                    O2N_GS_WINDOW)) {
+        made = range_get(slot, off - 1, 1) != NULL;
+    }
+    __atomic_add_fetch(&g_sbuf_before, made, __ATOMIC_RELAXED);
+}
+
 /* Its storage buffers. sti: the stage's bit in gsbuf_miss. */
 static void gather_sbufs(DkCmdBuf cb, NvnReplayState *rs, StageBinds *want, NvnShader *s,
                          DkStage st, uint32_t ns, bool compute, uint32_t sti, bool look)
@@ -9486,6 +9710,11 @@ static void gather_sbufs(DkCmdBuf cb, NvnReplayState *rs, StageBinds *want, NvnS
                               "storage binding %u of shader %016lx at 0x%lx",
                               s->sbuf[k].binding, (unsigned long)s->key,
                               (unsigned long)e.addr);
+            }
+            /* Parts of a lane larger than a window start at a multiple of
+               it: the low bits rule out nearly every address. */
+            if ((e.addr & (O2N_GS_WINDOW - 1)) < O2N_GS_GAP) {
+                sbuf_before(e.addr);
             }
             bind_sbuf(cb, want, st, s->sbuf[k].binding, e);
         }
@@ -10861,12 +11090,9 @@ static bool gpu_cpu_span(uint64_t gpu, uint64_t size, GpuCpuSpan *o)
         return false;
     }
     if (r == 1 && sp.aux != NVN_SPAN_OFF_NONE) {
-        if (!sp.tag || sp.tag > NVN_MAX_POOLS) {
-            return false;
-        }
-        const NvnPoolHost *h = &g_nvn.pools[sp.tag - 1];
+        const NvnPoolHost *h = nvn_pool(sp.tag);
         const uint64_t off = (uint64_t)sp.aux << 12, n = sp.hi - sp.lo;
-        if (!h->used || !h->cpu || off > h->size || n > h->size - off || size > sp.hi - gpu) {
+        if (!h || !h->used || !h->cpu || off > h->size || n > h->size - off || size > sp.hi - gpu) {
             return false;
         }
         o->lo = sp.lo;
@@ -10874,8 +11100,8 @@ static bool gpu_cpu_span(uint64_t gpu, uint64_t size, GpuCpuSpan *o)
         o->cpu = h->cpu + off;
         return true;
     }
-    for (uint32_t i = 0, ptop = nvn_pools_top(); i < ptop; i++) {
-        const NvnPoolHost *h = &g_nvn.pools[i];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         if (!h->used || !h->cpu) {
             continue;
         }
@@ -11591,6 +11817,37 @@ static bool copy_fit(const RecTarget *s, DkImageRect *sr, const RecTarget *d, Dk
     sr->width = dr->width = w;
     sr->height = dr->height = h;
     return w && h;
+}
+
+/* As copy_fit, for a copy between a texture and a buffer. */
+static bool copy_buf_fit(const RecTarget *t, DkImageRect *r, DkCopyBuf *b, uint32_t flags)
+{
+    const NvnTexHost *x = nvn_tex_host(t->tex);
+    uint32_t lw, lh, bw = 1, bh = 1, w = r->width, h = r->height;
+    copy_extent(t, &lw, &lh);
+    if (!lw || !lh || x->target == NVN_TARGET_1D || x->target == NVN_TARGET_1D_ARRAY) {
+        return true;
+    }
+    const O2nNvnFormat *f = o2n_nvn_format((t->view.set & NVN_VIEW_FORMAT) ? t->view.format
+                                                                          : x->format);
+    const uint32_t bpb = f ? o2n_dk_format_block(f->image, &bw, &bh) : 0;
+    uint64_t add;
+    if (!bpb) {
+        return true;
+    }
+    const bool some = o2n_copy_cut(lw, lh, r->x, r->y, &w, &h, bw, bh, bpb,
+                                   flags & DkBlitFlag_FlipX, flags & DkBlitFlag_FlipY,
+                                   &b->rowLength, &b->imageHeight, &add);
+    static uint32_t told;
+    if ((w != r->width || h != r->height) && told++ < 4) {
+        O2N_INFO("NVN: a copy of %ux%u at %u,%u between a buffer and texture %u reaches past it "
+                 "(%ux%u); cut to %ux%u",
+                 r->width, r->height, r->x, r->y, t->tex, lw, lh, w, h);
+    }
+    b->addr += add;
+    r->width = w;
+    r->height = h;
+    return some;
 }
 
 /* Whether both sides of a copy have the same samples a texel. */
@@ -14620,12 +14877,8 @@ static uint32_t rt_layers(const RecRenderTargets *r, const DkImageView *cv, uint
 static bool gpu_block(uint64_t gpu, uint64_t size, DkMemBlock *mb, uint32_t *off)
 {
     const int slot = o2n_nvn_gpu_pool(gpu);
-    if (!slot) {
-        return false;
-    }
-    const uint32_t at = slot > 0 ? (uint32_t)slot - 1 : 0u;
-    for (uint32_t i = at, ptop = slot > 0 ? at + 1u : nvn_pools_top(); i < ptop; i++) {
-        NvnPoolHost *h = &g_nvn.pools[i];
+    NVN_EACH_POOL_AT (s, slot) {
+        NvnPoolHost *h = nvn_pool(s);
         if (!h->used) {
             continue;
         }
@@ -15214,23 +15467,34 @@ static void clear_buffer(NvnQueueHost *q, const RecClearBuf *r)
 }
 
 /* The pool (1-based) and the offset in it of GPU address gpu: inside the
-   pool's GPU address or one of its range blocks. False if none. */
+   pool's GPU address or one of its range blocks. False if none. By the GPU
+   block index; the blocks are walked only where it cannot tell (a pool can
+   have hundreds, and a storage buffer's bind asks this). */
 static bool gpu_pool_off(uint64_t gpu, uint32_t *slot, uint64_t *off)
 {
-    for (uint32_t i = 0, ptop = nvn_pools_top(); i < ptop; i++) {
-        const NvnPoolHost *h = &g_nvn.pools[i];
+    O2nSpan sp;
+    const int r = o2n_spanset_find_span(&g_nvn_gpu_spans, gpu, &sp);
+    if (r == 1 && sp.aux != NVN_SPAN_OFF_NONE) {
+        const NvnPoolHost *h = nvn_pool(sp.tag);
+        *slot = sp.tag;
+        *off = ((uint64_t)sp.aux << 12) + (gpu - sp.lo);
+        return h && h->used && *off < h->size;
+    }
+    const int at = r < 0 ? -1 : r == 1 ? (int)sp.tag : 0;
+    NVN_EACH_POOL_AT (s, at) {
+        const NvnPoolHost *h = nvn_pool(s);
         if (!h->used) {
             continue;
         }
         if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 && gpu >= h->gpu &&
             gpu - h->gpu < h->size) {
-            *slot = i + 1;
+            *slot = s;
             *off = gpu - h->gpu;
             return true;
         }
         for (const NvnRange *e = h->ranges; e; e = e->next) {
             if (e->mb && gpu >= e->gpu && gpu - e->gpu < e->hi - e->lo) {
-                *slot = i + 1;
+                *slot = s;
                 *off = e->lo + (gpu - e->gpu);
                 return true;
             }
@@ -16329,7 +16593,7 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
 
 /* The DLSS stand-in's copy (nvn.c nvnCommandBufferEvaluateDlss, marked
    REC_T2T_DLSS), or the game's own filtered copy of its picture into its
-   window (window_stretch), with Bilinear + sharpening or FSR 1 for the
+   window (window_stretch), with one of the runtime's upscalers for the
    scene (scene_upscale), FXAA first with scene_fxaa: the list ends, the
    upscaler runs from the copy's source to its destination on its own
    queue, and the next list waits for it, as for the scene's stretch. A
@@ -16963,7 +17227,7 @@ static int copy_check_record(const RecCopyB2T *r)
 {
     g_nvn_cc.checked++;
     const uint32_t slot = r->check_slot;
-    const NvnPoolHost *h = slot && slot <= NVN_MAX_POOLS ? &g_nvn.pools[slot - 1] : NULL;
+    const NvnPoolHost *h = nvn_pool(slot);
     const int now = o2n_nvn_gpu_pool(r->src);
     const bool same = h && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) &&
                       h->serial == r->check_serial && (now < 0 || (uint32_t)now == slot);
@@ -18103,7 +18367,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                          r->image > 0 ? (uint32_t)r->image : 0};
         DkImageRect dr = rect(&r->r);
         dr.z += view_slice(&r->dst);
-        dkCmdBufCopyBufferToImage(cb, &src, &v, &dr, copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        const uint32_t flip = copy_flags(r->flags) & DkBlitFlag_Flip_Mask;
+        if (!copy_buf_fit(&r->dst, &dr, &src, flip)) {
+            break;
+        }
+        dkCmdBufCopyBufferToImage(cb, &src, &v, &dr, flip);
         if (r->check_k) {
             copy_check_replay(cb, r);
         }
@@ -18136,8 +18404,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                          r->image > 0 ? (uint32_t)r->image : 0};
         DkImageRect sr = rect(&r->r);
         sr.z += view_slice(&r->src);
+        const uint32_t flip = copy_flags(r->flags) & DkBlitFlag_Flip_Mask;
+        if (!copy_buf_fit(&r->src, &sr, &dst, flip)) {
+            break;
+        }
         wlog_buf(q, W_BUF, r->dst, 0);
-        dkCmdBufCopyImageToBuffer(cb, &v, &sr, &dst, copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        dkCmdBufCopyImageToBuffer(cb, &v, &sr, &dst, flip);
         static uint32_t logged;
         if (logged++ < 4) {
             O2N_INFO("NVN: texture %u read back into a buffer: region %d,%d,%d %dx%dx%d, "
@@ -18847,6 +19119,7 @@ static uint32_t win_init(uint32_t slot)
         w->mem = NULL;
         return k_fail;
     }
+    w->img_taken = false;
     w->sc_interval = w->interval > 0 ? w->interval : 1;
     w->shown_interval = w->interval;
     memset(w->shown_crop, 0, sizeof(w->shown_crop));
@@ -18872,6 +19145,7 @@ static uint32_t win_fini(uint32_t slot)
     if (o2n_fg_queue()) {
         dkQueueWaitIdle(o2n_fg_queue()); /* its presents to this window */
     }
+    w->img_taken = false; /* the swapchain gives it back */
     if (w->sc) {
         dkSwapchainDestroy(w->sc);
     }
@@ -19819,13 +20093,96 @@ static void fg_interval(NvnWinHost *w, int32_t n)
     }
 }
 
+/* --- a present's swapchain image (gpu_present_wait = game) ------------------------
+ *
+ * The buffer queue hands an image out at one refresh of the display, and its
+ * fence passes at the next, when the display stops showing it. A wait for that
+ * fence in the game's queue, in front of the present's copy, holds back all the
+ * game queued after the present for up to a refresh: the next frame's GPU work
+ * and its fences. So the image is taken as soon as there is one, the service
+ * thread looks at the fence, and the present runs once it has passed. Not with
+ * gpu_present_wait = display, where the game waits for that fence itself
+ * (release_fence), nor with frame generation, which presents from a queue of
+ * its own. */
+#define SC_LOOK_NS 250000ull /* one look costs a call into the system */
+
+static bool sc_hold(void)
+{
+    return g_nvn_present_game && !__atomic_load_n(&g_nvn_present_display, __ATOMIC_RELAXED) &&
+           !o2n_fg_on();
+}
+
+/* The display has let go of w's taken image. */
+static bool sc_let_go(NvnWinHost *w)
+{
+    const uint64_t now = armGetSystemTick();
+    if (w->img_look && armTicksToNs(now - w->img_look) < SC_LOOK_NS) {
+        return false;
+    }
+    w->img_look = now ? now : 1u;
+    uint32_t id[4], value[4];
+    const uint32_t n = o2n_dk_fence_syncpoints(&w->img_fence, id, value);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = 0;
+        /* One that cannot be read is left to the GPU's wait (sc_acquire). */
+        if (R_SUCCEEDED(nvioctlNvhostCtrl_SyncptRead(nvFenceGetFd(), id[i], &v)) &&
+            (int32_t)(v - value[i]) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A present to w may run without a wait for its image, on this thread or on
+   the GPU. */
+static bool sc_ready(NvnWinHost *w)
+{
+    if (!w->img_taken) {
+        if (!o2n_gfx_image_wait(0)) {
+            return false;
+        }
+        if (!sc_hold()) {
+            return true;
+        }
+        int img = -1;
+        volatile bool ok = false;
+        NvnGuard g;
+        if (GUARD_TRY(&g)) {
+            guard_log("dkSwapchainAcquireImage");
+        } else {
+            dkSwapchainAcquireImage(w->sc, &img, &w->img_fence);
+            ok = true;
+            GUARD_END(&g);
+        }
+        if (!ok || img < 0) {
+            return true; /* the present meets the error itself */
+        }
+        w->img = img;
+        w->img_look = 0;
+        w->img_taken = true;
+    }
+    return sc_let_go(w);
+}
+
+/* The image for a present that runs now on dq, which waits for its fence:
+   the one taken already, or the next. */
+static int sc_acquire(DkQueue dq, NvnWinHost *w)
+{
+    if (!w->img_taken) {
+        return dkQueueAcquireImage(dq, w->sc);
+    }
+    w->img_taken = false;
+    dkQueueWaitFence(dq, &w->img_fence);
+    return w->img;
+}
+
 /* A swapchain image for the frame generation queue, as present_frame
    waits for one (early calls answered meanwhile). game: stage 0, whose
    wait the frame pacing report counts. */
 static int fg_acquire(NvnWinHost *w, uint64_t *waited, bool game)
 {
     uint64_t t0 = armGetSystemTick();
-    for (uint32_t i = 0; i < 200; i++) {
+    for (uint32_t i = 0; i < 200 && !w->img_taken; i++) {
         uint64_t a = armTicksToNs(armGetSystemTick());
         bool free = o2n_gfx_image_wait(500000);
         o2n_fg_look(free, a);
@@ -19834,7 +20191,7 @@ static int fg_acquire(NvnWinHost *w, uint64_t *waited, bool game)
         }
         (void)o2n_nvn_serve_early();
     }
-    int img = dkQueueAcquireImage(o2n_fg_queue(), w->sc);
+    int img = sc_acquire(o2n_fg_queue(), w);
     *waited = armGetSystemTick() - t0;
     if (game) {
         g_acquire_ticks += *waited;
@@ -20180,10 +20537,10 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
        meanwhile (o2n_nvn_serve_early): a game thread that sets up a
        texture then does not wait for the display. After 100 ms without an
        image the acquire waits by itself. */
-    for (uint32_t i = 0; i < 200 && !o2n_gfx_image_wait(500000); i++) {
+    for (uint32_t i = 0; i < 200 && !w->img_taken && !o2n_gfx_image_wait(500000); i++) {
         (void)o2n_nvn_serve_early();
     }
-    int img = dkQueueAcquireImage(q->q, w->sc);
+    int img = sc_acquire(q->q, w);
     queue_sent(q->q);
     const uint64_t waited = armGetSystemTick() - t0;
     g_acquire_ticks += waited;
@@ -20371,8 +20728,8 @@ bool o2n_nvn_presents_pending(void)
     return g_pp_head != g_pp_tail;
 }
 
-/* A waiting present may run now: the display has an image free, or it
-   waited PP_LONG_NS (then it waits for its image in present_frame: the
+/* A waiting present may run now: the display has an image free (sc_ready), or
+   it waited PP_LONG_NS (then it waits for its image in present_frame: the
    window's buffer event is what tells a free image, and a present must
    never wait for it forever). One that waits that long is logged (4
    times). */
@@ -20383,7 +20740,7 @@ static bool pp_ready(void)
         return false;
     }
     uint64_t a = armTicksToNs(armGetSystemTick());
-    bool free = o2n_gfx_image_wait(0);
+    bool free = sc_ready(&g_nvn.wins[g_pp[g_pp_tail % PP_MAX].w - 1]);
     o2n_fg_look(free, a);
     if (free) {
         return true;
@@ -20522,6 +20879,13 @@ static void pp_run(void)
     present_ran();
 }
 
+/* A present to window slot win would find its image now. */
+static bool present_image_ready(uint32_t win)
+{
+    NvnWinHost *w = win && win <= NVN_MAX_WINDOWS ? &g_nvn.wins[win - 1] : NULL;
+    return !w || !w->sc || sc_ready(w);
+}
+
 /* Runs waiting presents until present at has run (0: all of them). */
 static void pp_flush(uint32_t at)
 {
@@ -20595,6 +20959,7 @@ static void pp_hazard(const NvnCall *c)
     case NC_DEVICE_RESET:
     case NC_GPU_BENCH:
     case NC_CS_TEST:
+    case NC_INDEX_PROBE:
     case NC_GUARD_TEST:
         pp_flush(0);
         break;
@@ -20951,11 +21316,12 @@ static uint32_t device_reset(void)
     g_fold_gpuw_n = 0;
     g_fold_over = 0;
     fold_cpu_forget();
-    for (int i = 0; i < NVN_MAX_POOLS; i++) {
-        if (g_nvn.pools[i].used || g_nvn.pools[i].state == 1) {
+    for (uint32_t s = 1; nvn_pool(s); s++) { /* every entry, pools gone too */
+        NvnPoolHost *h = nvn_pool(s);
+        if (h->used || h->state == 1) {
             return k_fail;
         }
-        g_nvn.pools[i].state = 0;
+        h->state = 0;
     }
     big_fini();
     o2n_nvn_vpool_device_reset();
@@ -21039,6 +21405,7 @@ static uint32_t device_reset(void)
     g_rb_failed = g_rbc_failed = false;
     g_rb_state = 0;
     memset(g_rb_fenced, 0, sizeof(g_rb_fenced));
+    o2n_nvn_share_reset();
     dkDeviceDestroy(g_nvn.dev);
     g_nvn.dev = NULL;
     O2N_INFO("NVN: deko3d device closed (%u deko3d errors so far)", g_dk_errors);
@@ -21072,10 +21439,11 @@ static const char *const k_nc_names[NC_OPS] = {
     [NC_TEX_FINI] = "texture finalize", [NC_SAMPLER_DESC] = "sampler descriptor",
     [NC_WIN_INIT] = "window init",    [NC_WIN_FINI] = "window finalize",
     [NC_PRESENT] = "present",         [NC_PROG_FREE] = "program free",
-    [NC_PROG_BLOCK] = "program block", [NC_DEVICE_RESET] = "device reset",
+    [NC_PROG_BLOCK] = "program block", [NC_POOL_TABLE] = "pool table",
+    [NC_DEVICE_RESET] = "device reset",
     [NC_GUARD_TEST] = "guard test",   [NC_TEXELS] = "texels",
     [NC_SHADER_SEEN] = "shader seen", [NC_SHADER_POOL] = "shader pool",
-    [NC_CS_TEST] = "compute test",
+    [NC_CS_TEST] = "compute test",    [NC_INDEX_PROBE] = "index probe",
     [NC_GPU_BENCH] = "GPU bench",     [NC_SYNC_FINI] = "sync finalize",
 };
 _Static_assert(NC_GPU_BENCH < NC_OPS, "service call counters");
@@ -21153,6 +21521,7 @@ typedef struct {
     uint64_t no;            /* the frame (presents so far when it was presented) */
     uint64_t tick;          /* CPU tick at its present */
     uint64_t nc_ns[NC_OPS]; /* totals at its present */
+    uint64_t nc_calls[NC_OPS];
     uint64_t wait[2], wait_max, faults, pauses, blocks;
     uint64_t zback, zback_ns; /* totals at its present: compressed chunks brought back, ns */
     uint64_t relief;          /* total at its present: starvation relief pauses (stall.c) */
@@ -21195,8 +21564,21 @@ typedef struct {
     bool cs;                /* repeated clears were left out (gpu_clear_skip) */
     bool tb;                /* barriers at render target changes were on (gpu_target_barrier) */
     uint8_t alt;            /* whose shaders it was drawn with (g_alt_now) */
+    uint8_t helpers;        /* the turn of the helper threads it ran in (g_help_turn) */
     bool valid;             /* presented, with the totals above */
 } FpFrame;
+
+/* fourth_core alternate: the frames with the game's helper threads kept to
+   cores 0 to 2 ([0]) and with core 3 open to them too ([1]), their time from
+   present to present, the fps_limit sleep in it, and those of HELPER_LONG_MS
+   or more. Frames of FP_HITCH_MS or more (loads) are left out. */
+#define HELPER_TURN 30u     /* frames a turn */
+#define HELPER_SETTLE 4u    /* its first ones, which count for none */
+#define HELPER_LONG_MS 34u
+typedef struct {
+    uint64_t n[2], cpu[2], limit[2], late[2];
+} O2nHelperTurns;
+static uint8_t g_help_turn; /* this frame's: 1 + the index, 0 none */
 
 static struct {
     DkMemBlock mb;
@@ -21253,6 +21635,7 @@ static struct {
            GPU busy ticks: those with pass timestamps ([][0]) and those
            without ([][1]) */
         uint64_t alt_n[O2N_PACK_ALTS + 1][2], alt_busy[O2N_PACK_ALTS + 1][2];
+        O2nHelperTurns turns; /* fourth_core alternate (FpFrame helpers) */
         /* Timed frames without pass timestamps (fp_control) and with them,
            and their GPU busy ticks. */
         uint64_t ctl_frames, ctl_busy, inst_frames, inst_busy;
@@ -23672,6 +24055,38 @@ static void ds_log(void);
 
 static void fp_probe_list(const uint64_t *d, const uint32_t *frames, char *out, size_t size);
 
+/* fourth_core alternate, at each present: whether core 3 is open to the
+   game's helper threads in frame no. Off, on, on, off: a slow change of the
+   scene counts for both, and each pair of turns lies in one scene. */
+static void helper_turns(uint64_t no)
+{
+    const uint32_t turn = (uint32_t)(no / HELPER_TURN % 4u);
+    const bool on = turn == 1 || turn == 2;
+    o2n_gate_helpers_turn(on);
+    g_help_turn = no % HELPER_TURN < HELPER_SETTLE ? 0 : (uint8_t)(1 + on);
+}
+
+static void helper_turns_log(const char *what, const O2nHelperTurns *t)
+{
+    uint64_t us[2], work[2], late[2];
+    for (int i = 0; i < 2; i++) {
+        const uint64_t n = t->n[i] ? t->n[i] : 1;
+        us[i] = armTicksToNs(t->cpu[i]) / n / 1000u;
+        work[i] = armTicksToNs(t->cpu[i] > t->limit[i] ? t->cpu[i] - t->limit[i] : 0) / n / 1000u;
+        late[i] = t->late[i] * 1000u / n;
+    }
+    O2N_INFO("frame pacing:   %s, cores 0 to 2 | 0 to 3: %lu.%02lu | %lu.%02lu ms between "
+             "presents, %lu.%02lu | %lu.%02lu without the fps_limit sleep, %lu.%lu%% | "
+             "%lu.%lu%% of them %u ms or more (%lu | %lu frames)",
+             what, (unsigned long)(us[0] / 1000), (unsigned long)(us[0] / 10 % 100),
+             (unsigned long)(us[1] / 1000), (unsigned long)(us[1] / 10 % 100),
+             (unsigned long)(work[0] / 1000), (unsigned long)(work[0] / 10 % 100),
+             (unsigned long)(work[1] / 1000), (unsigned long)(work[1] / 10 % 100),
+             (unsigned long)(late[0] / 10), (unsigned long)(late[0] % 10),
+             (unsigned long)(late[1] / 10), (unsigned long)(late[1] % 10), HELPER_LONG_MS,
+             (unsigned long)t->n[0], (unsigned long)t->n[1]);
+}
+
 /* The render-target sets that took the most GPU time over the window's n
    frames (`read` of them timed), then the counts are cleared. Draws,
    binds, dispatches and barriers are counted at replay, the GPU time when
@@ -23734,17 +24149,19 @@ static void fp_pass_log(uint64_t n)
            thread reads: a GPU memory block over it maps it uncached for the
            CPU too (gpu_cached_pools), and those reads are slow. */
         uint32_t cm = 0, cm_block = 0;
-        for (uint32_t i = 0, ptop = nvn_pools_top(); i < ptop; i++) {
-            const NvnPoolHost *h = &g_nvn.pools[i];
+        NVN_EACH_MARKED (s, NVN_POOLS_CMDMEM) {
+            const NvnPoolHost *h = nvn_pool(s);
             if (!h->used || !__atomic_load_n(&h->cmdmem, __ATOMIC_RELAXED)) {
                 continue;
             }
             cm++;
             cm_block += (h->state == 1 && h->mb) || h->ranges;
         }
-        O2N_INFO("frame pacing: %u live pool(s) hold command memory, %u of them with a GPU memory "
-                 "block (%s for the CPU)",
-                 cm, cm_block, o2n_nvn_pool_cpu_cached(NVN_POOL_CPU_CACHED) ? "cached" : "uncached");
+        O2N_INFO("frame pacing: %u memory pools alive, at most %u at once; %u of them hold "
+                 "command memory, %u of those with a GPU memory block (%s for the CPU)",
+                 o2n_nvn_pools_alive(), __atomic_load_n(&g_nvn.pools.most, __ATOMIC_RELAXED), cm,
+                 cm_block,
+                 o2n_nvn_pool_cpu_cached(NVN_POOL_CPU_CACHED) ? "cached" : "uncached");
     }
     O2N_INFO_LONG("frame pacing: draws after compute work no barrier waited for %lu.%lu a frame (game "
              "barriers between: none %lu.%lu, cache invalidations only %lu.%lu, fragments or "
@@ -23792,6 +24209,28 @@ static void fp_pass_log(uint64_t n)
                  "they ran on %s (far_cores %s)",
                  threads, on ? "any core the game has" : "the core theirs folds onto",
                  g_o2n_far_mode == O2N_FAR_CORES_FREE ? "free" : "alternate");
+    }
+    if (g_o2n_gate.helpers3) {
+        uint32_t threads;
+        const bool on = o2n_gate_helpers_count(&threads);
+        if (g_o2n_gate.helpers_turns) {
+            static O2nHelperTurns run;
+            O2N_INFO("frame pacing: %u helper threads of the game, in turns of %u frames "
+                     "(fourth_core alternate)",
+                     threads, HELPER_TURN);
+            for (int i = 0; i < 2; i++) {
+                run.n[i] += g_fp.w.turns.n[i];
+                run.cpu[i] += g_fp.w.turns.cpu[i];
+                run.limit[i] += g_fp.w.turns.limit[i];
+                run.late[i] += g_fp.w.turns.late[i];
+            }
+            helper_turns_log("these frames", &g_fp.w.turns);
+            helper_turns_log("the run so far", &run);
+        } else {
+            O2N_INFO("frame pacing: %u helper threads of the game; they may use cores 0 to %d "
+                     "(fourth_core helpers)",
+                     threads, on ? 3 : 2);
+        }
     }
     if (g_o2n_lock_spin_mode != O2N_LOCK_SPIN_OFF) {
         /* Game threads add these up in the gate; the last reading stays here. */
@@ -24327,6 +24766,9 @@ static void fp_cpu_log(uint64_t n)
                      g_o2n_gate.core3 ? ", the graphics service thread and the threads the game "
                                         "pins to its core 3 (in the figures above; fourth_core "
                                         "on)"
+                     : g_o2n_gate.helpers3
+                         ? ", the graphics service thread and, while it is open to them, the "
+                           "game's helper threads (in the figures above)"
                      : use3 ? " and the graphics service thread (in the figures above; "
                               "fourth_core service)"
                             : "; no thread of the game's process runs there (fourth_core off)");
@@ -25185,12 +25627,14 @@ static void fp_window_log(void)
     if (g_bk_on) {
         O2N_INFO_LONG("frame pacing: gpu_block_reuse since the start: %lu GPU blocks kept, %lu "
                       "reused, %lu made new (%lu not kept for low memory, %lu attribute "
-                      "changes failed); gone: %lu for room, %lu unused for %u presents, %lu "
+                      "changes failed, %lu with memory another block holds); gone: %lu for "
+                      "room, %lu unused for %u presents, %lu "
                       "for low memory, %lu named by SVCs, %lu under a new block; now %u kept "
                       "(%lu KiB), at most %lu KiB",
                       (unsigned long)g_bk_st.kept, (unsigned long)g_bk_st.reused,
                       (unsigned long)g_bk_st.missed, (unsigned long)g_bk_st.low,
-                      (unsigned long)g_bk_st.attr_failed, (unsigned long)g_bk_st.gone_cap,
+                      (unsigned long)g_bk_st.attr_failed, (unsigned long)g_bk_st.shared,
+                      (unsigned long)g_bk_st.gone_cap,
                       (unsigned long)g_bk_st.gone_age, BK_AGE, (unsigned long)g_bk_st.gone_low,
                       (unsigned long)g_bk_st.gone_svc, (unsigned long)g_bk_st.gone_over, g_bk.n,
                       (unsigned long)(g_bk.bytes >> 10), (unsigned long)(g_bk_st.peak >> 10));
@@ -25199,21 +25643,25 @@ static void fp_window_log(void)
         mutexLock(&g_pf.lock);
     }
     O2N_INFO("frame pacing: shader prefetch since the start: %lu read ahead, %lu loads found "
-             "them read, %lu waited for the read (%lu ms in all), %lu read their own, %lu "
-             "dropped, %lu evicted unused, %lu reads failed, %lu left out for the runtime "
-             "heap's room",
-             (unsigned long)g_pf.asked, (unsigned long)g_pf.found, (unsigned long)g_pf.waited,
+             "them read (%lu not unpacked yet), %lu waited for the read (%lu ms in all), %lu "
+             "read their own, %lu dropped, %lu evicted unused, %lu reads failed, %lu left out "
+             "for the runtime heap's room; %u KiB kept now",
+             (unsigned long)g_pf.asked, (unsigned long)g_pf.found,
+             (unsigned long)g_pf.found_stored, (unsigned long)g_pf.waited,
              (unsigned long)(armTicksToNs(g_pf.wait_ticks) / 1000000ull),
-             (unsigned long)g_pf.own, (unsigned long)g_pf.dropped, (unsigned long)g_pf.evicted,
-             (unsigned long)g_pf.failed_reads, (unsigned long)g_pf.heap_skips);
+             (unsigned long)g_pf.own, (unsigned long)g_pf.dropped,
+             (unsigned long)g_pf.a.evicted, (unsigned long)g_pf.failed_reads,
+             (unsigned long)g_pf.heap_skips, g_pf.a.bytes >> 10);
     if (g_pf.reads) {
-        const uint64_t q_us = armTicksToNs(g_pf.queue_ticks) / g_pf.reads / 1000u;
+        const uint64_t q_ms = g_pf.queue_ms / g_pf.reads;
         const uint64_t r_us = armTicksToNs(g_pf.read_ticks) / g_pf.reads / 1000u;
-        O2N_INFO("frame pacing: shader prefetch reads since the start: %lu, each %lu.%03lu ms "
-                 "from the request to the read on average and %lu.%03lu ms reading",
-                 (unsigned long)g_pf.reads, (unsigned long)(q_us / 1000u),
-                 (unsigned long)(q_us % 1000u), (unsigned long)(r_us / 1000u),
-                 (unsigned long)(r_us % 1000u));
+        O2N_INFO("frame pacing: shader prefetch reads since the start: %lu, each %lu ms from the "
+                 "request to the read on average and %lu.%03lu ms reading; %lu had come along with "
+                 "another's, in %lu reads of several",
+                 (unsigned long)g_pf.reads, (unsigned long)q_ms, (unsigned long)(r_us / 1000u),
+                 (unsigned long)(r_us % 1000u),
+                 (unsigned long)__atomic_load_n(&g_along.given, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&g_along.runs, __ATOMIC_RELAXED));
     }
     O2N_INFO("frame pacing: shaders by the time from their registration to their first load: "
              "< 50 ms %lu, < 1 s %lu, < 10 s %lu, longer %lu, never registered %lu",
@@ -25539,6 +25987,14 @@ static void fp_read(uint64_t r)
     }
     g_fp.w.frames++;
     g_fp.w.cpu += cpu;
+    if (b->helpers && ms < FP_HITCH_MS) {
+        O2nHelperTurns *t = &g_fp.w.turns;
+        const int i = b->helpers - 1;
+        t->n[i]++;
+        t->cpu[i] += cpu;
+        t->limit[i] += d_limit;
+        t->late[i] += ms >= HELPER_LONG_MS;
+    }
     g_fp.w.l2_frames += b->l2;
     g_fp.w.bc_frames += b->bc;
     g_fp.w.gf_frames += b->gf;
@@ -25679,11 +26135,12 @@ static void fp_read(uint64_t r)
         uint32_t top = fp_top_op(d_nc, NULL, 0);
         uint64_t b10 = late ? 0 : fp_gpu_x10(busy);
         O2N_INFO("frame pacing: frame %lu took %lu ms: GPU busy %s%lu.%lu %s (%u submits timed); "
-                 "service thread %lu ms, most in %s (%lu ms), present %lu ms",
+                 "service thread %lu ms, most in %s (%lu ms, %lu calls), present %lu ms",
                  (unsigned long)r, (unsigned long)ms, late ? "unread " : "",
                  (unsigned long)(b10 / 10), (unsigned long)(b10 % 10), g_fp.tpm ? "ms" : "kticks",
                  timed, (unsigned long)(svc / 1000000ull), fp_op_name(top),
                  (unsigned long)((top < NC_OPS ? d_nc[top] : 0) / 1000000ull),
+                 (unsigned long)(top < NC_OPS ? b->nc_calls[top] - a->nc_calls[top] : 0),
                  (unsigned long)(d_nc[NC_PRESENT] / 1000000ull));
         O2N_INFO("frame pacing: frame %lu: game threads waited %lu ms in service calls (longest "
                  "%lu ms) and %lu ms for the GPU or the display; %lu GPU blocks mapped, %lu "
@@ -25826,6 +26283,7 @@ static void fp_present(uint32_t qslot)
     f->no = g_fp.frame;
     f->tick = armGetSystemTick();
     memcpy(f->nc_ns, g_nc_ns, sizeof(f->nc_ns));
+    memcpy(f->nc_calls, g_nc_calls, sizeof(f->nc_calls));
     f->wait[0] = __atomic_load_n(&g_nvn_wait_ticks[0], __ATOMIC_RELAXED);
     f->wait[1] = __atomic_load_n(&g_nvn_wait_ticks[1], __ATOMIC_RELAXED);
     f->wait_max = __atomic_exchange_n(&g_nvn_wait_max, 0, __ATOMIC_RELAXED);
@@ -25869,6 +26327,7 @@ static void fp_present(uint32_t qslot)
     f->cs = g_clear_skip;
     f->tb = g_target_barrier;
     f->alt = (uint8_t)g_alt_now;
+    f->helpers = g_help_turn;
     f->ld = g_ld_ticks;
     f->ld_read = g_ld_read_ticks;
     f->ld_n = g_ld_n;
@@ -25902,6 +26361,9 @@ static void fp_present(uint32_t qslot)
         const uint32_t all = g_alt_n + 1u;
         const uint32_t turn = (uint32_t)(g_fp.frame / O2N_PACK_ALT_FRAMES % (2u * all));
         g_alt_now = turn < all ? turn : 2u * all - 1u - turn;
+    }
+    if (g_o2n_gate.helpers_turns) {
+        helper_turns(g_fp.frame);
     }
     /* The next frame's work up to its first bind is not the last set's:
        its first submit's start (the game's GPU-start report, texture pool)
@@ -26155,8 +26617,8 @@ static void gpu_addr_describe(uint64_t addr, char *out, size_t outsz)
         }
     }
     /* Image mappings of the runtime's own over a pool's blocks. */
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         uint64_t off = 0;
         const char *xn;
         if (!h->used) {
@@ -26182,8 +26644,8 @@ static void gpu_addr_describe(uint64_t addr, char *out, size_t outsz)
             }
         }
     }
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         if (!h->used) {
             continue;
         }
@@ -26207,8 +26669,8 @@ static void gpu_addr_describe(uint64_t addr, char *out, size_t outsz)
     /* A Switch 2 maps a pool at its memory's own address on the GPU too
        (o2n/nvn_vmap.h): the game may have given a pointer as a GPU address
        where the runtime does not move it (nvn.c lists the commands that do). */
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         uint64_t off;
         if (h->used && !(h->flags & NVN_POOL_VIRTUAL) &&
             o2n_cpuaddr_in_pool(addr, 1, (uint64_t)(uintptr_t)h->cpu, h->size, &off) ==
@@ -26286,8 +26748,8 @@ static void gpu_addr_describe(uint64_t addr, char *out, size_t outsz)
             }
         }
     }
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         uint64_t d = 0;
         const char *xn;
         if (h->used && (xn = o2n_nvn_ximg_find(h->ximg, addr, &d, true)) != NULL && d < xd) {
@@ -26337,13 +26799,12 @@ static void gpu_addr_describe(uint64_t addr, char *out, size_t outsz)
 static const uint8_t *gpu_cpu_any(uint64_t gpu, uint64_t n)
 {
     const uint8_t *c = o2n_nvn_gpu_to_cpu(gpu, n);
-    int slot = c ? 0 : o2n_nvn_gpu_pool(gpu);
-    for (uint32_t s = slot > 0 ? (uint32_t)slot : 1, ptop = slot > 0 ? (uint32_t)slot : slot < 0 ? nvn_pools_top() : 0;
-         !c && s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
-        for (const NvnRange *e = h->used && h->cpu ? h->ranges : NULL; e && !c; e = e->next) {
+    const int slot = c ? 0 : o2n_nvn_gpu_pool(gpu);
+    NVN_EACH_POOL_AT (s, slot) {
+        const NvnPoolHost *h = nvn_pool(s);
+        for (const NvnRange *e = h->used && h->cpu ? h->ranges : NULL; e; e = e->next) {
             if (gpu >= e->gpu && gpu - e->gpu + n <= e->hi - e->lo) {
-                c = h->cpu + e->lo + (gpu - e->gpu);
+                return h->cpu + e->lo + (gpu - e->gpu);
             }
         }
     }
@@ -26451,6 +26912,40 @@ static void gpu_fault_names(uint32_t info, char *out, size_t outsz)
              c < sizeof(k_unit) / sizeof(k_unit[0]) ? k_unit[c] : "?", k_type[t]);
 }
 
+/* A page fault up to O2N_GS_BEFORE short of 4 GiB past the start of a storage
+   buffer that is bound: a shader indexed the buffer before its start
+   (o2n/gpushare.h), where no memory is mapped and the GPU faults on that: in
+   a plain lane or outside the lanes. The failed draw may have had others
+   bound; the closest one is named. */
+static void index_before_log(uint64_t addr)
+{
+    const uint64_t at = addr - O2N_GS_4G; /* the page the index meant */
+    uint64_t best = O2N_GS_BEFORE + 1, start = 0, size = 0;
+    uint32_t queue = 0, stage = 0, slot = 0;
+    for (uint32_t i = 0; addr >= O2N_GS_4G && i < NVN_MAX_QUEUES; i++) {
+        for (uint32_t st = 0; g_nvn.queues[i].q && st < NVN_STAGES; st++) {
+            for (uint32_t k = 0; k < 16u; k++) {
+                const uint64_t *b = g_nvn.queues[i].rs.ssbo[st][k];
+                if (b[0] > at && b[0] - at < best) {
+                    best = b[0] - at;
+                    start = b[0], size = b[1];
+                    queue = i + 1, stage = st, slot = k;
+                }
+            }
+        }
+    }
+    if (!start) {
+        return;
+    }
+    O2nSpan sp;
+    const bool in = o2n_spanset_find_span(&g_nvn_gpu_spans, start, &sp) == 1;
+    O2N_ERR("NVN:   that is 4 GiB - 0x%lx past the start of storage buffer %u of stage %u (queue "
+            "%u; 0x%lx, 0x%lx bytes, pool %u): a shader indexes it before its start, where no "
+            "memory is mapped",
+            (unsigned long)best, slot, stage, queue, (unsigned long)start, (unsigned long)size,
+            in ? sp.tag : 0);
+}
+
 /* Reads and decodes why the GPU channel of deko3d queue dq failed; who
    names the queue in the log. */
 static void gpu_channel_log(const char *who, DkQueue dq)
@@ -26493,6 +26988,7 @@ static void gpu_channel_log(const char *who, DkQueue dq)
             O2N_ERR("NVN:   %s", p);
             p = semi ? semi + 2 : p + strlen(p);
         }
+        index_before_log(addr);
         /* Page kind changes over the faulting page, and the depth targets
            bound lately (the recorder's window may start after them). */
         o2n_nvn_kind_log(addr);
@@ -26506,6 +27002,11 @@ static void gpu_channel_log(const char *who, DkQueue dq)
     } else if (R_SUCCEEDED(re) && e.type == 4) {
         O2N_ERR("NVN: %s: GPU timeout (a command or shader ran too long)", who);
     }
+}
+
+void o2n_nvn_channel_log(const char *who, DkQueue q)
+{
+    gpu_channel_log(who, q);
 }
 
 static void gpu_error_report(void)
@@ -27102,7 +27603,7 @@ bool o2n_nvn_post_step(void)
         standin_early(); /* a present that waits for its image runs later, not through the switch */
     }
     bool waits = c.op == NC_PRESENT && g_nvn_present_game &&
-                 (g_pp_head != g_pp_tail || !o2n_gfx_image_wait(0)) && pp_add(&c);
+                 (g_pp_head != g_pp_tail || !present_image_ready((uint32_t)c.a[1])) && pp_add(&c);
     if (waits) {
         present_reached((uint32_t)c.a[0], true);
     } else {
@@ -27146,7 +27647,8 @@ static bool tex_init_rekinds(const NvnCall *c)
         return false;
     }
     uint32_t ps = t->pool && t->pool->magic == NVN_POOL_MAGIC ? t->pool->slot : 0;
-    if (!ps || ps > NVN_MAX_POOLS || !g_nvn.pools[ps - 1].vp || t->off < 0) {
+    const NvnPoolHost *ph = nvn_pool(ps);
+    if (!ph || !ph->vp || t->off < 0) {
         return true;
     }
     DkImageLayout l, lc;
@@ -27603,7 +28105,7 @@ static uint32_t service_call(NvnCall *c)
     case NC_POOL_BLOCK:
         if (c->a[1] == 2) { /* nvnMemoryPoolInitialize: give back what was never written */
             uint32_t gs = (uint32_t)c->a[0];
-            if (gs && gs <= NVN_MAX_POOLS) {
+            if (nvn_pool(gs)) {
                 gb_give_pool(gs);
             }
             r = 0;
@@ -27613,7 +28115,7 @@ static uint32_t service_call(NvnCall *c)
         break;
     case NC_VMAP: {
         uint32_t vs = (uint32_t)c->a[0];
-        if (!vs || vs > NVN_MAX_POOLS) {
+        if (!nvn_pool(vs)) {
             r = k_fail;
             break;
         }
@@ -27815,6 +28317,24 @@ static uint32_t service_call(NvnCall *c)
         }
         break;
     }
+    case NC_POOL_TABLE: {
+        if (__atomic_load_n(&g_nvn.pools.blocks, __ATOMIC_ACQUIRE) != (uint32_t)c->a[0]) {
+            break; /* another thread's call made one meanwhile */
+        }
+        O2nSlotBlock *blk = c->a[0] < O2N_SLOTTAB_BLOCKS
+                                ? table_block(o2n_slottab_bytes(sizeof(NvnPoolHost)), "memory pool")
+                                : NULL;
+        if (!blk) {
+            r = k_fail;
+            break;
+        }
+        o2n_spin_lock(&g_nvn.lock);
+        (void)o2n_slottab_add(&g_nvn.pools, blk);
+        o2n_spin_unlock(&g_nvn.lock);
+        O2N_INFO("NVN: the table of memory pools now has room for %u",
+                 __atomic_load_n(&g_nvn.pools.blocks, __ATOMIC_RELAXED) * O2N_SLOTTAB_BLOCK);
+        break;
+    }
     case NC_PROG_FREE: {
         NvnProgHost *p = nvn_prog_host((uint32_t)c->a[0]);
         if (p) {
@@ -27830,7 +28350,10 @@ static uint32_t service_call(NvnCall *c)
             }
             p->state = 0;
             g_prog_gen++;
-            __atomic_store_n(&p->used, 0, __ATOMIC_RELEASE);
+            o2n_spin_lock(&g_nvn.lock);
+            p->used = 0;
+            o2n_slotmap_free(g_nvn.prog_map, (uint32_t)c->a[0] - 1);
+            o2n_spin_unlock(&g_nvn.lock);
         }
         break;
     }
@@ -27839,6 +28362,11 @@ static uint32_t service_call(NvnCall *c)
         break;
     case NC_CS_TEST:
         r = g_nvn.dev ? o2n_nvn_cstest(g_nvn.dev) : k_fail;
+        break;
+    case NC_INDEX_PROBE:
+        r = g_nvn.dev ? o2n_nvn_index_probe(g_nvn.dev, c->p[0], (uint32_t)c->a[0], c->out[0],
+                                            c->out[1], c->a[1])
+                      : k_fail;
         break;
     case NC_GPU_BENCH:
         if (g_nvn.dev) {
@@ -27860,7 +28388,7 @@ static uint32_t service_call(NvnCall *c)
         /* As NC_SHADER_SEEN, without the prefetch: the game has not set
            these shaders (yet). */
         const NvnPrekey *v = c->p[0];
-        NvnPoolHost *h = c->a[1] && c->a[1] <= NVN_MAX_POOLS ? &g_nvn.pools[c->a[1] - 1] : NULL;
+        NvnPoolHost *h = nvn_pool((uint32_t)c->a[1]);
         uint64_t before = h ? h->dropped : 0;
         for (uint64_t i = 0; v && i < c->a[0]; i++) {
             if (c1_keep(v[i].key, v[i].cpu, v[i].ncode, v[i].c1a)) {
@@ -27907,10 +28435,15 @@ static uint32_t service_call(NvnCall *c)
 #define ZERO_SAMPLE_STRIDE 61 /* chunks; not a power of two, so not always a window's first */
 #define ZERO_SAMPLE_PAGE 0x1000u
 
+uint32_t o2n_nvn_pools_alive(void)
+{
+    return __atomic_load_n(&g_nvn.pools.n, __ATOMIC_RELAXED);
+}
+
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
 {
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         if (h->used && h->cpu && h->size) {
             fn(ctx, (uint64_t)(uintptr_t)h->cpu, h->size);
         }
@@ -28034,8 +28567,8 @@ void o2n_nvn_gpu_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void
         fn(ctx, plo, phi - plo);
     }
     GpuSpanFwd f = {fn, ctx};
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         if (h->used && h->cpu && h->size) {
             (void)gpu_pool_parts(h, 0, UINT64_MAX, gpu_span_fwd, &f);
         }
@@ -28051,6 +28584,25 @@ static bool gpu_hit(void *ctx, uint64_t addr, uint64_t size)
     return true;
 }
 
+/* o2n_nvn_gpu_held for one pool that may lie over [addr, hi): whether the
+   answer is yes. */
+typedef struct {
+    uint64_t addr, hi;
+    bool *pool;
+} GpuHeld;
+
+static bool gpu_held_by(void *ctx, uint32_t slot)
+{
+    const GpuHeld *q = ctx;
+    const NvnPoolHost *h = nvn_pool(slot);
+    const uint64_t b = (uint64_t)(uintptr_t)h->cpu;
+    if (!h->used || !b || !h->size || q->addr >= b + h->size || b >= q->hi) {
+        return false;
+    }
+    *q->pool = true;
+    return !g_gpu_pools_on || gpu_pool_parts(h, q->addr, q->hi, gpu_hit, NULL);
+}
+
 bool o2n_nvn_gpu_held(uint64_t addr, uint64_t size, bool *pool)
 {
     uint64_t hi = addr + size;
@@ -28059,31 +28611,23 @@ bool o2n_nvn_gpu_held(uint64_t addr, uint64_t size, bool *pool)
         *pool = true;
         return true;
     }
-    if (!g_gpu_pools_on) {
-        for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-            const NvnPoolHost *h = &g_nvn.pools[s - 1];
-            uint64_t b = (uint64_t)(uintptr_t)h->cpu;
-            if (h->used && b && h->size && addr < b + h->size && b < hi) {
-                *pool = true;
-                return true;
-            }
-        }
-        return false;
-    }
     /* The block being made first: its window may not be in the pool yet. */
     uint64_t plo, phi;
-    if (gpu_pend_get(&plo, &phi) && addr < phi && plo < hi) {
+    if (g_gpu_pools_on && gpu_pend_get(&plo, &phi) && addr < phi && plo < hi) {
         *pool = true;
         return true;
     }
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
-        uint64_t b = (uint64_t)(uintptr_t)h->cpu;
-        if (!h->used || !b || !h->size || addr >= b + h->size || b >= hi) {
-            continue;
-        }
-        *pool = true;
-        if (gpu_pool_parts(h, addr, hi, gpu_hit, NULL)) {
+    /* Asked for every chunk RAM compression takes: the pools near it by their
+       memory, and the virtual ones, which are not in that index; all of them
+       where a paused thread holds its lock. */
+    GpuHeld q = {addr, hi, pool};
+    const int r =
+        o2n_memidx_overlaps(&g_nvn_pool_mem, nvn_pool_mem_node, addr, hi, gpu_held_by, &q);
+    if (r > 0) {
+        return true;
+    }
+    NVN_EACH_MARKED (s, r < 0 ? O2N_SLOTTAB_USED : NVN_POOLS_VIRTUAL) {
+        if (gpu_held_by(&q, s)) {
             return true;
         }
     }
@@ -28112,8 +28656,11 @@ static void census_print(const char *name, const NvnCensus *k)
     }
 }
 
-/* The memory status's pools in heap order (supervisor thread). */
-static uint32_t g_ms_ord[NVN_MAX_POOLS];
+/* The memory status's pools in heap order (supervisor thread), with room for
+   as many as there were. Without memory for more the rest counts as outside
+   the pools. */
+static uint32_t *g_ms_ord;
+static uint32_t g_ms_cap;
 
 /* Compression trial (diagnostics): the sampled chunks outside the pools
    LZ4-compressed in 64 KiB blocks as the RAM compression would store them
@@ -28150,9 +28697,36 @@ static void trial_chunk(uint64_t idx, const uint8_t *p, size_t n)
 
 static int ms_cmp(const void *x, const void *y)
 {
-    uint64_t a = (uint64_t)(uintptr_t)g_nvn.pools[*(const uint32_t *)x - 1].cpu;
-    uint64_t b = (uint64_t)(uintptr_t)g_nvn.pools[*(const uint32_t *)y - 1].cpu;
+    uint64_t a = (uint64_t)(uintptr_t)nvn_pool(*(const uint32_t *)x)->cpu;
+    uint64_t b = (uint64_t)(uintptr_t)nvn_pool(*(const uint32_t *)y)->cpu;
     return a < b ? -1 : a > b;
+}
+
+/* The pools whose memory begins in [lo, hi), in g_ms_ord by address; how many. */
+static uint32_t ms_order(uint64_t lo, uint64_t hi)
+{
+    const uint32_t alive = o2n_nvn_pools_alive();
+    if (alive > g_ms_cap) {
+        const uint32_t cap = alive + alive / 2u + 64u;
+        uint32_t *p = malloc(cap * sizeof(*p));
+        if (p) {
+            free(g_ms_ord);
+            g_ms_ord = p;
+            g_ms_cap = cap;
+        }
+    }
+    uint32_t n = 0;
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
+        const uint64_t a = (uint64_t)(uintptr_t)h->cpu;
+        if (h->used && a >= lo && a < hi && n < g_ms_cap) {
+            g_ms_ord[n++] = s;
+        }
+    }
+    if (n) {
+        qsort(g_ms_ord, n, sizeof(g_ms_ord[0]), ms_cmp);
+    }
+    return n;
 }
 
 static void trial_log(void)
@@ -28204,15 +28778,7 @@ static void own_census(bool final)
         return;
     }
     const uint64_t lo = g_o2n_gb.base, hi = lo + g_o2n_gb.size, n = O2N_LZ4_MAX_IN;
-    uint32_t nord = 0;
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
-        uint64_t a = (uint64_t)(uintptr_t)h->cpu;
-        if (h->used && a >= lo && a < hi) {
-            g_ms_ord[nord++] = s;
-        }
-    }
-    qsort(g_ms_ord, nord, sizeof(g_ms_ord[0]), ms_cmp);
+    const uint32_t nord = ms_order(lo, hi);
     uint64_t mapped = 0, seen = 0, pooled = 0, pages = 0, zero = 0;
     uint64_t step = (uint64_t)ZERO_SAMPLE_STRIDE * n;
     bool stopped = false;
@@ -28227,7 +28793,7 @@ static void own_census(bool final)
             mapped += end - a;
             for (uint64_t c = lo + (a - lo + step - 1) / step * step; c + n <= end; c += step) {
                 const NvnPoolHost *ph = NULL;
-                while (j < nord && (ph = &g_nvn.pools[g_ms_ord[j] - 1],
+                while (j < nord && (ph = nvn_pool(g_ms_ord[j]),
                                     (uint64_t)(uintptr_t)ph->cpu + ph->size <= c)) {
                     j++;
                 }
@@ -28296,11 +28862,53 @@ static bool ms_readable(uint64_t a, uint64_t n)
    under it, and the sample would almost never run. */
 #define MS_SAMPLE_FREE O2N_RPACE_LOW
 
+/* How near the game is to the GPU driver's limit: the handles there are
+   against the pool memory the GPU reaches, and the blocks that reach it. */
+static void handles_log(bool final)
+{
+    NvnHandles nh;
+    o2n_nvn_handles(&nh);
+    uint64_t covered = 0, blocks = 0, n = 0;
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
+        if (!h->used || (h->flags & NVN_POOL_VIRTUAL)) {
+            continue;
+        }
+        bool whole = __atomic_load_n(&h->mb, __ATOMIC_ACQUIRE) != NULL;
+        covered += whole ? h->size : h->win_bytes;
+        blocks += h->range_bytes + (whole ? h->size : 0);
+        n += h->nranges + whole;
+    }
+    char once[96];
+    if (nh.on) {
+        snprintf(once, sizeof(once), "on, %lu MiB shared, %u blocks could not share",
+                 (unsigned long)(nh.shared >> 20), nh.apart);
+    } else {
+        snprintf(once, sizeof(once), "%s", nh.off ? "off" : "not working here");
+    }
+    O2N_INFO_LONG("memory: GPU driver handles: %lu MiB in %u, at most %lu MiB so far (the driver takes "
+             "about 4090 MiB); the GPU reaches %lu MiB of the pools by %lu blocks of %lu MiB in "
+             "all, and %lu MiB in virtual pools; gpu_map_once %s; mapped once more 4 GiB up for "
+             "indexes before a storage buffer: %u pieces, %u made so far and %u not, %lu us in "
+             "all, %u windows mapped for them alone, %u times not for want of memory%s",
+             (unsigned long)(nh.bytes >> 20), nh.n, (unsigned long)(nh.peak >> 20),
+             (unsigned long)(covered >> 20), (unsigned long)n, (unsigned long)(blocks >> 20),
+             (unsigned long)(__atomic_load_n(&g_nvn_vp_bytes, __ATOMIC_RELAXED) >> 20), once,
+             nh.twice, nh.twice_made, nh.twice_not, (unsigned long)nh.twice_us,
+             __atomic_load_n(&g_sbuf_before, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_sbuf_short, __ATOMIC_RELAXED), final ? "; final" : "");
+    if (nh.refused_at) {
+        O2N_INFO("memory: the GPU driver first refused a block with %lu MiB of handles there",
+                 (unsigned long)(nh.refused_at >> 20));
+    }
+}
+
 /* Supervisor thread, at each status tick: reads the pool table and the census
    without the service thread (pool set-up and teardown are rare; a torn read
    only skews one line). */
 void o2n_nvn_mem_status(bool final)
 {
+    handles_log(final);
     const O2nCommit *c = &g_o2n_commit;
     uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
     if (!limit) {
@@ -28316,9 +28924,12 @@ void o2n_nvn_mem_status(bool final)
         uint32_t slot;
     } reg[MAXR];
     uint32_t nreg = 0;
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop && nreg < MAXR; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         uint64_t lo = (uint64_t)(uintptr_t)h->cpu;
+        if (nreg == MAXR) {
+            break;
+        }
         if (!h->used || !lo || h->size < (1u << 20) || !o2n_commit_inside(c, lo)) {
             continue;
         }
@@ -28332,15 +28943,7 @@ void o2n_nvn_mem_status(bool final)
        pools not listed above are not "outside the pools": counted with
        them, their render targets and buffers would make the outside look
        far more zero than the reclaim finds. */
-    uint32_t nord = 0;
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
-        uint64_t lo = (uint64_t)(uintptr_t)h->cpu;
-        if (h->used && lo && o2n_commit_inside(c, lo)) {
-            g_ms_ord[nord++] = s;
-        }
-    }
-    qsort(g_ms_ord, nord, sizeof(g_ms_ord[0]), ms_cmp);
+    const uint32_t nord = ms_order(c->base, c->base + limit);
     uint64_t out_pages = 0, out_zero = 0;
     /* The sample reads game memory on the supervisor. A read of a page that
        is not mapped (a chunk compressed or with pages given back, an IPC
@@ -28399,7 +29002,7 @@ void o2n_nvn_mem_status(bool final)
             r++;
         }
         const NvnPoolHost *ph = NULL;
-        while (j < nord && (ph = &g_nvn.pools[g_ms_ord[j] - 1],
+        while (j < nord && (ph = nvn_pool(g_ms_ord[j]),
                             (uint64_t)(uintptr_t)ph->cpu + ph->size <= a)) {
             j++;
         }
@@ -28433,7 +29036,7 @@ void o2n_nvn_mem_status(bool final)
     uint64_t pooled = 0;
     bool shared_census = false;
     for (uint32_t r = 0; r < nreg; r++) {
-        const NvnPoolHost *h = &g_nvn.pools[reg[r].slot - 1];
+        const NvnPoolHost *h = nvn_pool(reg[r].slot);
         /* Pools from slot NVN_CENSUS_POOLS on share census 0: printed once
            after the loop, not under each of their names. */
         const NvnCensus *k = reg[r].slot < NVN_CENSUS_POOLS ? &g_nvn_census[reg[r].slot] : NULL;
@@ -28488,8 +29091,8 @@ void o2n_nvn_mem_status(bool final)
     MadeBy made[MADEP];
     uint32_t nmade = 0;
     pooled = 0;
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         uint64_t lo = (uint64_t)(uintptr_t)h->cpu;
         if (h->used && lo && o2n_commit_inside(c, lo)) {
             uint64_t m = o2n_commit_mapped_bytes(c, lo, h->size);
@@ -28533,8 +29136,8 @@ void o2n_nvn_mem_status(bool final)
              npools, MIB(pooled), ncode, MIB(code_size), MIB(code_mapped), MIB(code_dropped));
     /* Virtual pools: how much of them their textures and buffers reach. A
        physical pool behind them is mapped where any of them is used. */
-    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+    NVN_EACH_POOL (s) {
+        const NvnPoolHost *h = nvn_pool(s);
         if (h->used && (h->flags & NVN_POOL_VIRTUAL) && (h->vwin[0] | h->vwin[1])) {
             O2N_INFO("memory: virtual pool %u (%lu MiB): %u of its first 128 windows of 2 MiB "
                      "used (%016lx %016lx), at most %lu KiB asked for at once",
@@ -28545,7 +29148,7 @@ void o2n_nvn_mem_status(bool final)
         }
     }
     for (uint32_t i = 0; i < ntop; i++) {
-        const NvnPoolHost *h = &g_nvn.pools[top[i].s - 1];
+        const NvnPoolHost *h = nvn_pool(top[i].s);
         char where[48];
         o2n_gate_describe(h->lr, where, sizeof(where));
         O2N_INFO("memory: most mapped %u: pool %u (%lu MiB, flags 0x%x, made from %s): %lu MiB "

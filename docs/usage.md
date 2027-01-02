@@ -302,7 +302,7 @@ start.
 
 | Page | What is there |
 |---|---|
-| **Graphics** | render resolution, upscaling, FPS limit, frame generation, texture size |
+| **Graphics** | render resolution, upscaling, sharpening, FPS limit, frame generation, texture size |
 | **Game** | the game's own options, its language, version and DLC |
 | **Performance** | console mode, clocks in handheld mode, memory |
 | **Extras** | start screen, status overlay, video recording |
@@ -324,13 +324,14 @@ The settings are saved per game in
 |---|---|---|
 | `render` | `1280x720` or a smaller 16:9 size | the size the game draws at |
 | `upscaling` | `none` or one of the game's methods | how a smaller picture is brought to 1280x720 |
+| `sharpening` | `0` to `100` | how strongly the upscaling method sharpens the picture, in percent (default `100`) |
 | `fps_limit` | `off`, `20` to `60` | the highest frame rate (default 30) |
 | `frame_generation` | `off`, `quality`, `performance` | make extra frames, for games that support it (default `quality` with the frame generation file, else `off`) |
 | `frame_generation_target` | `60`, `30`, `auto` | the frame rate frame generation shows (default `60`) |
 | `dynamic` | `off`, `on` | lower the resolution when the game cannot hold the limit |
 | `dynamic_floor` | a size below `render` | how far dynamic resolution may go |
 | `texture_size` | `full`, `2048`, `1024`, `512`, `256`, `128` | the largest texture size; smaller saves memory |
-| `fourth_core` | `off`, `service`, `on` | use the console's fourth core: `service` for Ounce2NX's graphics thread, `on` also for game threads that ask for it |
+| `fourth_core` | `off`, `service`, `helpers`, `on` | use the console's fourth core: `service` for Ounce2NX's graphics thread, `helpers` also for the game's background work while the core is free, `on` also for game threads that ask for it |
 | `ram_compression` | `off`, `on` | when memory runs short, pack away memory the game is not using |
 | `console_mode` | `handheld`, `docked`, `auto` | the mode the game is told (default `handheld`) |
 | `language` | `console` or a code such as `en-US` | the language the game is told (default `console`) |

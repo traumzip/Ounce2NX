@@ -29,6 +29,11 @@ typedef struct {
     uint32_t dynsym_off, dynsym_size;
 } O2nNsoHeader;
 
+/* Flag bit 6 (Switch system 20.0.0 on): the system maps the code so that it
+   can run but not be read. Nothing else in the file changes. The runtime maps
+   code readable, as it does for every module. */
+#define O2N_NSO_FLAG_EXEC_ONLY 0x40u
+
 /* Validates magic, flag bits and segment bounds against file_size. */
 int o2n_nso_parse(const uint8_t *hdr, size_t hdrlen, uint64_t file_size, O2nNsoHeader *out,
                   char *err, size_t errsz);
@@ -41,5 +46,11 @@ uint64_t o2n_nso_image_size(const O2nNsoHeader *h);
  * SHA-256 when the header asks for it. */
 int o2n_nso_load(const O2nNsoHeader *h, const uint8_t *file, size_t filelen, uint8_t *dst,
                  size_t dstcap, char *err, size_t errsz);
+
+/* One segment (0 text, 1 ro, 2 data) of its stored bytes, into dst + its
+ * memory offset, with the same checks. stored may already be that place in
+ * dst when the segment is not compressed: it is then only checked. */
+int o2n_nso_load_segment(const O2nNsoHeader *h, int i, const uint8_t *stored, size_t storedlen,
+                         uint8_t *dst, size_t dstcap, char *err, size_t errsz);
 
 void o2n_build_id_hex(const uint8_t module_id[32], char out[33]);

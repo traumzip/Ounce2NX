@@ -21,8 +21,9 @@ static const char *const k_trace[] = {"off", "first", "all"};
 static const char *const k_stop[] = {"selftest", "map", "run"};
 static const char *const k_level[] = {"error", "info", "debug", "trace"};
 static const char *const k_onoff[] = {"off", "on"};
-/* fourth_core, in both files: 0 off, 1 on, 2 service. */
-static const char *const k_fourth_core[] = {"off", "on", "service"};
+/* fourth_core: 0 off, 1 on, 2 service, 3 helpers; 4 alternate, which only a
+   game.ini has. */
+static const char *const k_fourth_core[] = {"off", "on", "service", "helpers", "alternate"};
 /* frame_generation, in both files, by O2nFrameGen. */
 static const char *const k_frame_gen[] = {"off", "quality", "performance"};
 /* console_mode, by O2nConsoleMode. */
@@ -79,6 +80,7 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->docked_output = 720;
     cfg->render_w = O2N_OUTPUT_WIDTH;
     cfg->render_h = O2N_OUTPUT_HEIGHT;
+    cfg->sharpening = 100;
     cfg->dynamic = true;
     cfg->floor_w = 640;
     cfg->floor_h = 360;
@@ -231,6 +233,10 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
             o2n_strlcpy(cfg->upscaling, name + g + 1, sizeof(cfg->upscaling));
             return;
         }
+    }
+    /* A game without upscalers of its own has the runtime's. */
+    if (!gi->upscale_group[0]) {
+        o2n_strlcpy(cfg->upscaling, o2n_up_name(O2N_UP_SGSR), sizeof(cfg->upscaling));
     }
 }
 
@@ -680,7 +686,7 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         } else if (strcmp(key, "ram_compression") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->ram_compression = i == 1;
             cfg->ram_compression_set = true;
-        } else if (strcmp(key, "fourth_core") == 0 && (i = lookup(val, k_fourth_core, 3)) >= 0) {
+        } else if (strcmp(key, "fourth_core") == 0 && (i = lookup(val, k_fourth_core, 4)) >= 0) {
             cfg->fourth_core = (uint32_t)i;
             cfg->fourth_core_set = true;
         } else if (strcmp(key, "frame_generation") == 0 &&
@@ -720,6 +726,8 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
                 memcpy(cfg->upscaling, val, n + 1);
                 cfg->upscaling_set = true;
             }
+        } else if (strcmp(key, "sharpening") == 0 && parse_u64(val, &u) && u <= 100) {
+            cfg->sharpening = (uint32_t)u;
         } else if (strcmp(key, "retry_stop") == 0) {
             if (strcmp(val, "off") == 0) {
                 cfg->retry_stop = 0;
@@ -865,6 +873,7 @@ static void config_lines(const O2nConfig *cfg, Lines *l)
     /* What the game's profile decides has a line only when it is set. */
     put(l, cfg->render_set, "render", "%ux%u", cfg->render_w, cfg->render_h);
     put(l, cfg->upscaling_set, "upscaling", "%s", cfg->upscaling[0] ? cfg->upscaling : "none");
+    put(l, cfg->sharpening != 100, "sharpening", "%u", cfg->sharpening);
     put(l, cfg->dynamic_set, "dynamic", "%s", k_onoff[cfg->dynamic ? 1 : 0]);
     put(l, cfg->floor_set, "dynamic_floor", "%ux%u", cfg->floor_w, cfg->floor_h);
     if (cfg->texture_size) {
@@ -875,7 +884,7 @@ static void config_lines(const O2nConfig *cfg, Lines *l)
     put(l, cfg->ram_compression_set, "ram_compression", "%s",
         k_onoff[cfg->ram_compression ? 1 : 0]);
     put(l, cfg->fourth_core_set, "fourth_core", "%s",
-        k_fourth_core[cfg->fourth_core < 3 ? cfg->fourth_core : 0]);
+        k_fourth_core[cfg->fourth_core < 4 ? cfg->fourth_core : 3]);
     put(l, cfg->frame_generation_set, "frame_generation", "%s",
         k_frame_gen[cfg->frame_generation < 3 ? cfg->frame_generation : 0]);
     put(l, cfg->frame_generation_target_set, "frame_generation_target", "%s",
@@ -1222,6 +1231,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->gs_fold = O2N_GS_FOLD_ON;
     gi->caller_prio_own = 1;
     gi->spin_sleep = 1;
+    gi->present_wait = O2N_PRESENT_WAIT_GAME;
     FILE *f = fopen(path, "r");
     if (!f) {
         return false;
@@ -1437,6 +1447,21 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->map_headroom_mib = (uint32_t)u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "romfs_sessions") == 0) {
+            static const char *const k_rs[] = {"1", "2"};
+            int i2 = lookup(val, k_rs, 2);
+            if (i2 >= 0) {
+                gi->romfs_lanes = i2 == 1;
+            } else if (!gi->romfs_lanes_bad_line) {
+                gi->romfs_lanes_bad_line = lineno;
+            }
+        } else if (strcmp(key, "romfs_read_ahead") == 0) {
+            const int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->romfs_ahead = i2 == 1;
+            } else if (!gi->romfs_ahead_bad_line) {
+                gi->romfs_ahead_bad_line = lineno;
             }
         } else if (strcmp(key, "romfs_hide") == 0) {
             if (gi->romfs_hide_count < O2N_ROMFS_HIDE_MAX && romfs_hide_valid(val)) {
@@ -1722,7 +1747,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->marks_bad_line = lineno;
             }
         } else if (strcmp(key, "fourth_core") == 0) {
-            int i2 = lookup(val, k_fourth_core, 3);
+            int i2 = lookup(val, k_fourth_core, 5);
             if (i2 >= 0) {
                 gi->fourth_core = (uint32_t)i2;
             } else if (!gi->fourth_core_bad_line) {
@@ -1818,11 +1843,28 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->zalias_probe_bad_line) {
                 gi->zalias_probe_bad_line = lineno;
             }
+        } else if (strcmp(key, "network_probe") == 0) {
+            static const char *const k_np[] = {"off", "on"};
+            int i2 = lookup(val, k_np, 2);
+            if (i2 >= 0) {
+                gi->network_probe = (uint32_t)i2;
+            } else if (!gi->network_probe_bad_line) {
+                gi->network_probe_bad_line = lineno;
+            }
+        } else if (strcmp(key, "negative_index_probe") == 0) {
+            static const char *const k_ip[] = {"off", "on"};
+            int i2 = lookup(val, k_ip, 2);
+            if (i2 >= 0) {
+                gi->negative_index_probe = (uint32_t)i2;
+            } else if (!gi->negative_index_probe_bad_line) {
+                gi->negative_index_probe_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_present_wait") == 0) {
             static const char *const k_pw[] = {"service", "game", "display", "alternate"};
             int i2 = lookup(val, k_pw, 4);
             if (i2 >= 0) {
                 gi->present_wait = (uint32_t)i2;
+                gi->present_wait_named = true;
             } else if (!gi->present_wait_bad_line) {
                 gi->present_wait_bad_line = lineno;
             }
@@ -1865,6 +1907,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->block_reuse = (uint32_t)i2;
             } else if (!gi->block_reuse_bad_line) {
                 gi->block_reuse_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_map_once") == 0) {
+            static const char *const k_mo[] = {"on", "off"};
+            int i2 = lookup(val, k_mo, 2);
+            if (i2 >= 0) {
+                gi->map_once_off = (uint32_t)i2;
+            } else if (!gi->map_once_bad_line) {
+                gi->map_once_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_serialize") == 0) {
             static const char *const k_ser[] = {"off", "lists", "calls", "queues", "kick", "own"};
@@ -2055,6 +2105,30 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->option_bad_line) {
                 gi->option_bad_line = lineno;
             }
+        } else if (strcmp(key, "upscale_sharpening") == 0) {
+            /* upscale_sharpening = <value> ..., once: members declared above. */
+            bool good = gi->upscale_group[0] && *val;
+            for (uint32_t k = 0; k < gi->option_count; k++) {
+                good &= !gi->option[k].sharpens;
+            }
+            for (const char *w = val; good && *w;) {
+                char name[2 * O2N_OPTION_NAME_MAX];
+                size_t n = word_len(w);
+                uint32_t k = 0;
+                if (n < O2N_OPTION_NAME_MAX) {
+                    o2n_snprintf(name, sizeof(name), "%s:%.*s", gi->upscale_group, (int)n, w);
+                    k = option_ref(gi, name, strlen(name));
+                }
+                good = k && !gi->option[k - 1].sharpens;
+                if (good) {
+                    gi->option[k - 1].sharpens = true;
+                }
+                w += n;
+                w += strspn(w, " \t");
+            }
+            if (!good && !gi->option_bad_line) {
+                gi->option_bad_line = lineno;
+            }
         } else if (strcmp(key, "temporary_storage") == 0) {
             if (parse_u64(val, &u) && u % 0x4000 == 0 && u <= (1ull << 32)) {
                 gi->temporary_storage = u;
@@ -2131,6 +2205,11 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     fclose(f);
     if (gi->present_gate_keep_n && !gi->has_present_gate && !gi->present_gate_keep_bad_line) {
         gi->present_gate_keep_bad_line = keep_line; /* keys for a gate that is not there */
+    }
+    if (gi->present_pacing && !gi->present_wait_named) {
+        /* The pacing goes by the service thread's waits. Decided here, not by
+           a line in the profile: a title can keep a game.ini that has none. */
+        gi->present_wait = O2N_PRESENT_WAIT_SERVICE;
     }
     return gi->title_id != 0;
 }
@@ -2263,6 +2342,13 @@ uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg)
         return O2N_UP_NONE;
     }
     return o2n_up_from_name(cfg->upscaling);
+}
+
+bool o2n_upscale_sharpens(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    int k = o2n_upscaling_member(gi, cfg);
+    return o2n_present_upscale(gi, cfg) != O2N_UP_NONE ||
+           o2n_scene_upscale(gi, cfg) != O2N_UP_NONE || (k >= 0 && gi->option[k].sharpens);
 }
 
 bool o2n_scene_fxaa(const O2nGameInfo *gi, const O2nConfig *cfg)

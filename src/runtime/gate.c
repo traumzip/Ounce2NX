@@ -25,6 +25,7 @@
 #include "o2n/farcore.h"
 #include "o2n/lockspin.h"
 #include "o2n/sched.h"
+#include "o2n/sesspool.h"
 #include "o2n/util.h"
 #include "o2n/yield.h"
 
@@ -34,6 +35,7 @@
 #define RC_OUT_OF_MEMORY 0xD001u   /* kernel OutOfMemory */
 #define RC_INVALID_CURRENT_MEMORY 0xD401u /* kernel InvalidCurrentMemory: range in use */
 #define RC_INVALID_MEMORY_REGION 0xDC01u  /* kernel InvalidMemoryRegion */
+#define RC_INVALID_HANDLE 0xE401u         /* kernel InvalidHandle */
 
 /* Physical memory kept back from the game's view (GetInfo UsedMemorySize).
  * The game sizes its heap as "free minus 1 MiB"; the launcher needs room for
@@ -152,6 +154,10 @@ static int32_t g_thread_prio[O2N_GATE_MAX_THREADS];
 /* 1 + the core it folds onto, for a thread the game pins to a core from 3 on
    (o2n/farcore.h); 0: any other. Written under g_far_lock. */
 static uint8_t g_far[O2N_GATE_MAX_THREADS];
+/* 1: a thread that may use all of the cores 0 to 2, so that core 3 can be
+   open to it too (o2n_helper_cores). Only with fourth_core helpers or
+   alternate. Written under g_far_lock. */
+static uint8_t g_any[O2N_GATE_MAX_THREADS];
 static void far_lock(void);
 static void far_unlock(void);
 
@@ -182,9 +188,11 @@ static void forget_thread(uint32_t handle)
     for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
         uint32_t h = handle;
         if (__atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle) {
-            if (__atomic_load_n(&g_far[i], __ATOMIC_RELAXED)) {
+            if (__atomic_load_n(&g_far[i], __ATOMIC_RELAXED) ||
+                __atomic_load_n(&g_any[i], __ATOMIC_RELAXED)) {
                 far_lock();
                 __atomic_store_n(&g_far[i], 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_any[i], 0, __ATOMIC_RELAXED);
                 far_unlock();
             }
             __atomic_store_n(&g_thread_id[i], 0, __ATOMIC_RELEASE);
@@ -245,6 +253,7 @@ void o2n_gate_reset(void)
     o2n_memset(g_thread_id, 0, sizeof(g_thread_id));
     o2n_memset(g_thread_prio, 0, sizeof(g_thread_prio));
     o2n_memset(g_far, 0, sizeof(g_far));
+    o2n_memset(g_any, 0, sizeof(g_any));
     inflight_reset();
     __atomic_store_n(&g_stop_claimed, 0, __ATOMIC_RELEASE);
 }
@@ -684,7 +693,16 @@ static int32_t fold_core(int32_t core, int32_t prio)
 /* Threads the game pins to its cores 3 and up (o2n/farcore.h). */
 uint32_t g_o2n_far_mode;
 static bool g_far_on;
+static bool g_help_on; /* core 3 is open to the helper threads */
 static uint32_t g_far_lock;
+
+/* mask, and core 3 for a helper thread. */
+static uint32_t helper_cores(uint32_t at, uint32_t mask, int32_t prio)
+{
+    const bool open = g_o2n_gate.helpers3 && __atomic_load_n(&g_help_on, __ATOMIC_RELAXED) &&
+                      __atomic_load_n(&g_thread_id[at], __ATOMIC_ACQUIRE) != g_o2n_gate.main_tid;
+    return o2n_helper_cores(open, mask, prio, g_o2n_gate.main_prio);
+}
 
 static O2nFarPlace far_place(uint32_t at)
 {
@@ -716,16 +734,20 @@ static void far_unlock(void)
     __atomic_store_n(&g_far_lock, 0, __ATOMIC_RELEASE);
 }
 
+/* Its ideal core stays (-3): a later call of the game's can name it. One
+   without an ideal core, or with one it is to keep off, has none (-1). */
+static Result set_cores_only(uint32_t handle, uint32_t mask)
+{
+    const Result rc = set_core_mask(handle, -3, mask);
+    return R_FAILED(rc) ? set_core_mask(handle, -1, mask) : rc;
+}
+
 /* Under the lock: a listed thread's cores and priority as they are to be. */
 static void far_apply(uint32_t at, uint32_t handle)
 {
-    const O2nFarPlace p = far_place(at);
-    /* Its ideal core stays (-3): a later call of the game's can name it. One
-       without an ideal core, or with one it is to keep off, has none (-1). */
-    Result rc = set_core_mask(handle, -3, p.mask);
-    if (R_FAILED(rc)) {
-        rc = set_core_mask(handle, -1, p.mask);
-    }
+    O2nFarPlace p = far_place(at);
+    p.mask = helper_cores(at, p.mask, p.prio);
+    Result rc = set_cores_only(handle, p.mask);
     if (R_SUCCEEDED(rc) && p.prio >= 0) {
         rc = svcSetThreadPriority(handle, (u32)p.prio);
     }
@@ -760,6 +782,40 @@ static void far_set(uint32_t handle, int32_t core)
         if (lower) {
             svcSetThreadPriority(handle, (u32)prio);
         }
+    }
+    far_unlock();
+}
+
+/* Under the lock: a thread that may use all of the cores 0 to 2, and core 3
+   while it is open to it. */
+static void any_apply(uint32_t at, uint32_t handle)
+{
+    const uint32_t mask =
+        helper_cores(at, APP_CORES, __atomic_load_n(&g_thread_prio[at], __ATOMIC_ACQUIRE));
+    const Result rc = set_cores_only(handle, mask);
+    static bool told;
+    if (R_FAILED(rc) && !__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
+        O2N_ERR("fourth_core: thread %lu keeps its cores (cores 0x%x refused: 0x%x)",
+                (unsigned long)g_thread_id[at], mask, rc);
+    }
+}
+
+/* The game has just given a thread several cores (any: all of the cores 0 to
+   2), or the runtime has. The kernel has them by then. */
+static void any_set(uint32_t handle, bool any)
+{
+    u64 tid = 0;
+    if (!g_o2n_gate.helpers3 || R_FAILED(svcGetThreadId(&tid, handle))) {
+        return;
+    }
+    const uint32_t at = thread_place(tid);
+    if (at == O2N_GATE_MAX_THREADS) {
+        return;
+    }
+    far_lock();
+    __atomic_store_n(&g_any[at], any, __ATOMIC_RELAXED);
+    if (any) {
+        any_apply(at, handle);
     }
     far_unlock();
 }
@@ -806,17 +862,58 @@ void o2n_gate_far_cores(uint32_t mode)
     __atomic_store_n(&g_far_on, mode == O2N_FAR_CORES_FREE, __ATOMIC_RELAXED);
 }
 
+/* Under the lock: every thread whose cores one of the switches decides. */
+static void all_apply(void)
+{
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        const uint32_t h = __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE);
+        if (!h || !__atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        if (g_far[i]) {
+            far_apply(i, h);
+        } else if (g_any[i]) {
+            any_apply(i, h);
+        }
+    }
+}
+
 void o2n_gate_far_flip(void)
 {
     far_lock();
     __atomic_store_n(&g_far_on, !g_far_on, __ATOMIC_RELAXED);
-    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
-        const uint32_t h = __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE);
-        if (h && g_far[i] && __atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE)) {
-            far_apply(i, h);
-        }
-    }
+    all_apply();
     far_unlock();
+}
+
+void o2n_gate_helpers(bool on)
+{
+    __atomic_store_n(&g_help_on, on, __ATOMIC_RELAXED);
+}
+
+void o2n_gate_helpers_turn(bool on)
+{
+    if (__atomic_load_n(&g_help_on, __ATOMIC_RELAXED) == on) {
+        return;
+    }
+    far_lock();
+    __atomic_store_n(&g_help_on, on, __ATOMIC_RELAXED);
+    all_apply();
+    far_unlock();
+}
+
+bool o2n_gate_helpers_count(uint32_t *threads)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        const uint32_t mask = __atomic_load_n(&g_far[i], __ATOMIC_RELAXED)   ? far_place(i).mask
+                              : __atomic_load_n(&g_any[i], __ATOMIC_RELAXED) ? APP_CORES
+                                                                             : 0;
+        n += __atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE) != g_o2n_gate.main_tid &&
+             o2n_helper_cores(true, mask, far_prio(i), g_o2n_gate.main_prio) != mask;
+    }
+    *threads = n;
+    return __atomic_load_n(&g_help_on, __ATOMIC_RELAXED);
 }
 
 bool o2n_gate_far_count(uint32_t *threads)
@@ -2022,6 +2119,77 @@ static void ipc_long_note(uint64_t ticks, uint32_t handle, uint32_t cmd)
     }
 }
 
+/* --- shared sessions (o2n/sesspool.h) -------------------------------------- */
+
+/* Real sessions a service refused. It is asked again each time requests wait
+   for one another, so only the first ones are logged. */
+static uint32_t g_sess_refused;
+#define SESS_REFUSED_LOG 8u
+
+static uint32_t sess_clone(const O2nSessGrow *g, uint32_t *out)
+{
+    uint32_t svc = 0x21;
+    if (__atomic_load_n(&g_sess_refused, __ATOMIC_RELAXED) < SESS_REFUSED_LOG) {
+        char name[O2N_IPC_NAME_MAX];
+        o2n_ipc_handle_name(g->handle, name, sizeof(name));
+        /* Before the request: a module without memory for one more session
+           takes the console down with it. */
+        O2N_INFO("ipc %s: making real session %u of the %u the game holds (%u in use)", name,
+                 g->real + 1, g->held, g->in_use);
+    }
+    return o2n_ipc_clone_request(runtime_send, &svc, g->from, (void *)(uintptr_t)tls_base(),
+                                 0x100, out);
+}
+
+static void sess_close(uint32_t handle)
+{
+    svcCloseHandle(handle);
+}
+
+static void sess_wait(uint32_t *word, uint32_t seen)
+{
+    svcWaitForAddress(word, ArbitrationType_WaitIfEqual, (s32)seen, -1);
+}
+
+static void sess_wake(uint32_t *word)
+{
+    svcSignalToAddress(word, SignalType_Signal, 0, -1);
+}
+
+void o2n_gate_share_sessions(void)
+{
+    static const O2nSessOps ops = {sess_clone, sess_close, sess_wait, sess_wake};
+    o2n_sesspool_set_ops(&ops);
+}
+
+/* The real session for a request on handle, *u for its end. */
+static uint32_t sess_take(uint32_t handle, O2nSessUse *u)
+{
+    uint32_t to = o2n_sesspool_take(handle, u);
+    if (u->refused &&
+        __atomic_fetch_add(&g_sess_refused, 1, __ATOMIC_RELAXED) < SESS_REFUSED_LOG) {
+        char name[O2N_IPC_NAME_MAX];
+        o2n_ipc_handle_name(handle, name, sizeof(name));
+        O2N_ERR("ipc %s: no other real session (0x%x): requests wait for one another when all "
+                "are in use",
+                name, u->refused);
+    }
+    return to;
+}
+
+/* SVC 0x21 or 0x22 with its handle in r[at], on a real session no other
+   request is using. */
+static void sess_send(uint64_t *r, uint32_t svc, const O2nIpcCall *c)
+{
+    O2nSessUse u = {-1, -1, 0};
+    if (!c->parsed || c->req.type != 2) { /* a close is for the session itself */
+        r[svc == 0x22 ? 2 : 0] = sess_take(c->handle, &u);
+    }
+    o2n_svc_invoke(r, svc);
+    const uint32_t rc = (uint32_t)r[0];
+    o2n_sesspool_put(&u, rc != O2N_IPC_KERNEL_SESSION_CLOSED && rc != RC_INVALID_HANDLE);
+}
+
 static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, size_t cap,
                          uint64_t site, uint64_t game_fp)
 {
@@ -2060,11 +2228,41 @@ static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, 
         ipc_long_note(dt, handle, c.req.cmd);
     } else {
         uint64_t t0 = armGetSystemTick();
-        o2n_svc_invoke(r, svc);
+        sess_send(r, svc, &c);
         ipc_long_note(armGetSystemTick() - t0, handle, c.req.cmd);
     }
     o2n_ipc_end(&c, (uint32_t)r[0], msg, cap, g_o2n_gate.ipc_trace);
     retry_check(&c, site, game_fp);
+}
+
+/* CloseHandle. */
+static void close_handle(uint64_t *r)
+{
+    const uint32_t handle = (uint32_t)r[0];
+    /* One of several game references to a shared session (ipc.c, fs_clone and
+       session_clone): only the last one closes it. */
+    if (o2n_ipc_release_alias(handle)) {
+        r[0] = 0;
+        return;
+    }
+    o2n_sesspool_event_closed(handle);
+    o2n_ipc_forget(handle);
+    forget_thread(handle);
+    o2n_svc_invoke(r, 0x16);
+}
+
+uint32_t o2n_gate_probe_send(uint32_t handle)
+{
+    uint64_t r[8] = {handle};
+    send_request(r, 0x21, handle, (void *)(uintptr_t)tls_base(), 0x100, 0, 0);
+    return (uint32_t)r[0];
+}
+
+uint32_t o2n_gate_probe_close(uint32_t handle)
+{
+    uint64_t r[8] = {handle};
+    close_handle(r);
+    return (uint32_t)r[0];
 }
 
 static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in);
@@ -2361,6 +2559,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                 how = R_SUCCEEDED(set_core_mask((Handle)r[1], -3, APP_CORES))
                           ? " (any core)"
                           : " (any core refused)";
+                any_set((uint32_t)r[1], true);
             }
         }
         O2N_INFO("game thread: entry %s prio %d core %d%s -> 0x%x handle 0x%x id %lu", entry,
@@ -2403,6 +2602,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         if (g_o2n_far_mode != O2N_FAR_CORES_PINNED && (uint32_t)r[0] == 0) {
             far_answer(n, (uint32_t)in[n == 0x0C ? 1 : 2], r);
         }
+        if (n == 0x0E && g_o2n_gate.helpers3 && (uint32_t)r[0] == 0) {
+            r[2] &= APP_CORES; /* the game is not told of core 3 (GetInfo 0) */
+        }
         break;
     case 0x0D: { /* SetThreadPriority */
         /* Noted before the call: a thread that puts its own priority back at
@@ -2414,7 +2616,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
             at = thread_place(tid);
         }
         const bool far = at < O2N_GATE_MAX_THREADS &&
-                         __atomic_load_n(&g_far[at], __ATOMIC_RELAXED) != 0;
+                         (__atomic_load_n(&g_far[at], __ATOMIC_RELAXED) != 0 ||
+                          __atomic_load_n(&g_any[at], __ATOMIC_RELAXED) != 0);
         if (far) {
             far_lock();
         }
@@ -2429,6 +2632,9 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         if (far) {
             if (g_far[at]) {
                 far_apply(at, (uint32_t)in[0]); /* its cores go by its priority too */
+            } else if (g_any[at] && (was >= g_o2n_gate.main_prio) !=
+                                        ((int32_t)in[1] >= g_o2n_gate.main_prio)) {
+                any_apply(at, (uint32_t)in[0]);
             }
             far_unlock();
         }
@@ -2458,6 +2664,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                 vcore_set((uint32_t)in[0], in[2]);
                 far_set((uint32_t)in[0],
                         in[2] && !(in[2] & (in[2] - 1)) ? __builtin_ctzll(in[2]) : -1);
+                /* -2: the process's default core alone, whatever the mask. */
+                any_set((uint32_t)in[0], sent_mask == APP_CORES && sent_core != -2);
             }
             u64 tid = 0;
             svcGetThreadId(&tid, (Handle)in[0]);
@@ -2478,19 +2686,15 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         int32_t v = vcore_get();
         if (v >= 0) {
             r[0] = (uint32_t)v;
+        } else if (g_o2n_gate.helpers3 && (uint32_t)r[0] == 3) {
+            /* A helper thread there: the game is told of the cores 0 to 2
+               only, and may have that many places for what it keeps by core. */
+            r[0] = (uint32_t)fold_core(3, -1);
         }
         break;
     }
     case 0x16: /* CloseHandle */
-        /* One of several game references to a shared fsp-srv session
-           (ipc.c, fs_clone): only the last one closes it. */
-        if (o2n_ipc_release_alias((uint32_t)r[0])) {
-            r[0] = 0;
-            break;
-        }
-        o2n_ipc_forget((uint32_t)r[0]);
-        forget_thread((uint32_t)r[0]);
-        o2n_svc_invoke(r, 0x16);
+        close_handle(r);
         break;
     case 0x1A: /* ArbitrateLock(owner, addr, tag) */
         if (__atomic_load_n(&g_o2n_lock_spin_on, __ATOMIC_RELAXED) && lock_spin(r)) {
@@ -2545,7 +2749,14 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         if (g_o2n_gate.lazy) {
             lazy_ipc(0x23, (const void *)(uintptr_t)r[1], (size_t)r[2], true);
         }
+        O2nSessUse u;
+        r[3] = sess_take((uint32_t)r[3], &u);
         o2n_svc_invoke(r, 0x23);
+        if ((uint32_t)r[0] == 0) {
+            o2n_sesspool_put_at_event(&u, (uint32_t)r[1]);
+        } else {
+            o2n_sesspool_put(&u, true);
+        }
         O2N_INFO("ipc %s: async request -> 0x%x (response not traced)", name, (uint32_t)r[0]);
         break;
     }

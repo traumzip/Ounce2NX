@@ -2,8 +2,8 @@
  * Present upscalers (o2n/upscale.h), NVN service thread.
  *
  * For a game without an upscaler of its own, the present scales a window
- * texture smaller than its target with "Bilinear + sharpening" or FSR 1
- * instead of the 2D engine's bilinear blit (upscaling setting). The passes
+ * texture smaller than its target with "Bilinear + sharpening", SGSR 1 or
+ * FSR 1 instead of the 2D engine's bilinear blit (upscaling setting). The passes
  * run on a graphics queue of their own, so nothing the game's queue has
  * bound changes (NVN state persists across command buffers, and the
  * replay relies on it): the game's queue signals a fence after its frame,
@@ -14,7 +14,7 @@
  * The source is sampled through a plain view of the texture's format
  * (nvn_window_raw_format), as the copy reads it: the passes get the bytes
  * the game wrote, which the console's display shows unconverted, and work
- * on those encoded values, as FSR 1 expects.
+ * on those encoded values, as FSR 1 and SGSR 1 expect.
  *
  * The DLSS stand-in (nvn.c nvnCommandBufferEvaluateDlss, scene_upscale)
  * runs them too, from the game's input colour to its output colour
@@ -50,6 +50,8 @@
 #include "uprcas_fsh_dksh.h"
 #include "uprcastm_fsh_dksh.h"
 #include "upscale_vsh_dksh.h"
+#include "upsgsr_fsh_dksh.h"
+#include "upsgsrtm_fsh_dksh.h"
 #include "upsharp_fsh_dksh.h"
 #include "upsharptm_fsh_dksh.h"
 
@@ -108,11 +110,13 @@ _Static_assert(UP_T_EREAD + O2N_UP_EDGE_DST * O2N_UP_EDGE_DST * 4u <= 0x3000u, "
 enum {
     SH_VS,
     SH_SHARP,
+    SH_SGSR,
     SH_EASU,
     SH_RCAS,
     SH_EASA,
     SH_FXAA,
     SH_SHARP_TM,
+    SH_SGSR_TM,
     SH_EASU_TM,
     SH_RCAS_TM,
     SH_EASA_TM,
@@ -355,17 +359,21 @@ static void up_record(uint32_t s, uint32_t tex_w, uint32_t tex_h, O2nUpRect crop
     up_begin(s);
     O2nUpUniforms u;
     if (g_up.mode != O2N_UP_FSR1) {
-        /* O2N_UP_NONE (with FXAA): the same pass without
+        /* O2N_UP_NONE (with FXAA): the sharpening pass without
            sharpening, which leaves its centre tap, bilinear. */
-        float k = g_up.mode == O2N_UP_SHARP ? O2N_UP_SHARP_STRENGTH : 0.0f;
+        float k = g_up.mode == O2N_UP_SHARP  ? O2N_UP_SHARP_STRENGTH * g_o2n_gfx.sharpening
+                  : g_up.mode == O2N_UP_SGSR ? g_o2n_gfx.sharpening
+                                             : 0.0f;
+        uint32_t fs = g_up.mode == O2N_UP_SGSR ? SH_SGSR : SH_SHARP;
         o2n_up_uniforms(&u, crop, tex_w, tex_h, dst, target_h, g_up.flip_frag, k);
-        up_pass(s, 0, up_fs(SH_SHARP), 0, ~0u, target, target_h, dst, &u);
+        up_pass(s, 0, up_fs(fs), 0, ~0u, target, target_h, dst, &u);
         return;
     }
     O2nUpRect m = {0, 0, dst.w, dst.h};
     up_easu(s, tex_w, tex_h, crop, mid, mid_h, m, ana, ana_w, ana_h);
     dkCmdBufBarrier(g_up.cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
-    o2n_up_uniforms(&u, m, mid_w, mid_h, dst, target_h, g_up.flip_frag, O2N_UP_FSR1_STRENGTH);
+    o2n_up_uniforms(&u, m, mid_w, mid_h, dst, target_h, g_up.flip_frag,
+                    O2N_UP_FSR1_STRENGTH * g_o2n_gfx.sharpening);
     up_pass(s, 1, up_fs(SH_RCAS), 1, ~0u, target, target_h, dst, &u);
 }
 
@@ -702,11 +710,13 @@ static bool up_setup(uint32_t mode, bool fxaa)
     } k_mods[SH_COUNT] = {
         {upscale_vsh_dksh, upscale_vsh_dksh_size},
         {upsharp_fsh_dksh, upsharp_fsh_dksh_size},
+        {upsgsr_fsh_dksh, upsgsr_fsh_dksh_size},
         {upeasu_fsh_dksh, upeasu_fsh_dksh_size},
         {uprcas_fsh_dksh, uprcas_fsh_dksh_size},
         {upeasa_fsh_dksh, upeasa_fsh_dksh_size},
         {upfxaa_fsh_dksh, upfxaa_fsh_dksh_size},
         {upsharptm_fsh_dksh, upsharptm_fsh_dksh_size},
+        {upsgsrtm_fsh_dksh, upsgsrtm_fsh_dksh_size},
         {upeasutm_fsh_dksh, upeasutm_fsh_dksh_size},
         {uprcastm_fsh_dksh, uprcastm_fsh_dksh_size},
         {upeasatm_fsh_dksh, upeasatm_fsh_dksh_size},

@@ -52,6 +52,7 @@ typedef struct {
        scene_upscale): runs in place of the game's stretch of its scene to
        the picture (nvn_dk.c scene_stretch). 0: the game's own stretch. */
     uint32_t scene_upscale;
+    float sharpening; /* sharpening setting: the upscalers' strength, 0 to 1 (full) */
     /* scene_fxaa: the runtime's FXAA on the scene before its upscale, in
        the DLSS stand-in (nvn_dk.c dlss_upscale) and in place of the game's
        stretch (nvn_dk.c scene_stretch). */
@@ -226,10 +227,10 @@ void o2n_nvn_mem_status(bool final);
 /* For a memory reclaim: fn(ctx, addr, size) for the CPU memory of every NVN
    memory pool. Any thread; reads the pool table without the service (pool
    set-up and teardown are rare, and a reclaim checks every page with the
-   kernel). No locks, no faults: it runs while the game's threads are paused.
-   fn is called at most O2N_NVN_MAX_POOLS times. */
-#define O2N_NVN_MAX_POOLS 8192 /* NVN memory pools alive at once */
+   kernel). No locks, no faults: it runs while the game's threads are paused. */
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
+/* NVN memory pools alive now (any thread). A game may hold any number. */
+uint32_t o2n_nvn_pools_alive(void);
 /* For RAM compression (o2n/zram.h), with o2n_nvn_gpu_pools_on: fn(ctx,
    addr, size) for the CPU memory of NVN pools the GPU may read: the 2 MiB
    windows of a pool that have a GPU memory block, every pool whose memory
@@ -375,7 +376,7 @@ uint32_t o2n_nvn_map_first_forced(void);
 /* GPU maps of new memory so far that waited 20 ms or more (and their waits
    in all, ms), and those refused for want of room. */
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
-/* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
+/* shader_prefetch_mib (o2n/config.h): 0 keeps 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
 
 /* gpu_ordered_dither (o2n/config.h, O2N_DITHER_*). Boot, before the game. */
@@ -417,6 +418,12 @@ void o2n_nvn_set_frame_wait(uint32_t mode);
 /* gpu_block_reuse (o2n/blockkeep.h): the GPU blocks of finalized pools are
    kept for a pool made again over the same memory. Boot. */
 void o2n_nvn_set_block_reuse(bool on);
+/* gpu_map_once (o2n/gpushare.h): GPU blocks over the same game memory share
+   its driver handles, once the boot self-test found that working. Before
+   the self-test. */
+void o2n_nvn_set_map_once(bool on);
+/* negative_index_probe (nvn_indexprobe.c), in the self-test. Before it. */
+void o2n_nvn_set_index_probe(bool on);
 /* An O2nGfxFn for o2n_gfx_run, ctx a uint64_t[2] {address, size}: the kept
    blocks over that memory go (the gate, before an SVC that names it). */
 uint32_t o2n_nvn_kept_drop(void *ctx);
@@ -427,13 +434,14 @@ void o2n_nvn_kept_flush_ask(void);
    (also without diagnostics) and draws through a hardware pass-through
    geometry shader too (nvn_bench.c). Boot. */
 void o2n_nvn_set_passthrough_test(bool on);
-/* gpu_present_wait (O2N_PRESENT_WAIT_*, o2n/config.h; default service).
+/* gpu_present_wait (O2N_PRESENT_WAIT_*; its default: o2n/config.h).
    game: a present without a free swapchain image waits while later work runs
    (nvn_dk.c pending presents), and the game waits for its window texture
-   instead (nvn.c nvnWindowAcquireTexture). display: it waits there until the
-   GPU has finished the frame of its last present and the display has let go
-   of the image that goes into. alternate: the two in turn, a frame pacing
-   summary each. Boot. */
+   (nvn.c nvnWindowAcquireTexture). service: the present waits for its image
+   on the service thread, with the work queued after it. display: as game, and
+   the game waits until the GPU has finished the frame of its last present and
+   the display has let go of the image that goes into. alternate: the two in
+   turn, a frame pacing summary each. Boot. */
 void o2n_nvn_set_present_wait(uint32_t mode);
 /* frame_generation (O2nFrameGen, o2n/config.h): frames made between the
    game's own (nvn_fg.c), for presents of interval 2 to 4. Needs

@@ -46,7 +46,9 @@ Commands:
         dump).nsp beside the title, for the first run of a game whose
         modules the console saves; with the game's files (--packed, or
         module_dump_packed = on; unset: as packed) it holds no shader pack
-        (the pack needs the modules)
+        (the pack needs the modules). --update: <name> Update.nsp beside the
+        title with the game's files built last: the runtime, the settings app,
+        game.ini, and the shader pack when it is another one than the title's
 
 Profile keys:
   name             home-screen name (required)
@@ -80,6 +82,7 @@ Profile keys:
                    and the runtime makes the storage when the game opens it
 """
 
+import base64
 import contextlib
 import hashlib
 import io
@@ -730,17 +733,19 @@ def packed_changes(old, new):
 # --- An update of a packed title ------------------------------------------
 #
 # A second title (kind Patch) that the console puts over the installed one:
-# the runtime, and those files of the title's RomFS that are small and change
-# without the game's files. The rest stays the installed title's, so an update
-# belongs to one build of it. <name>.nsp.base (hacbrewpack --savelayout,
-# written with each packed title) holds what the update has to know of it; the
-# title's NSP and earlier updates are not needed.
+# the runtime, and those files of the title's RomFS that change without the
+# game's files: the shader pack too, when it is another one than the title's.
+# The rest stays the installed title's, so an update belongs to one build of
+# it. <name>.nsp.base (hacbrewpack --savelayout, written with each packed
+# title) holds what the update has to know of it; the title's NSP and earlier
+# updates are not needed.
 BASE_EXT = ".base"
 BASE_MAGIC = b"O2NBASE1"
-# The parts (packed_record) that only a full title can change. Of the shader
-# files, the fix pack and the two tables go into an update, the packs do not.
+# The parts (packed_record) that only a full title can change: the movies and
+# menu pictures are in the packed game data.
 FULL_PARTS = ("version", "code", "romfs", "dlc", "movies")
-SMALL_SHADER_FILES = 3  # the last ones of the record's "shaders"
+# The last ones of the record's "shaders": the fix pack and the two tables.
+SMALL_SHADER_FILES = 3
 
 
 def read_base(path):
@@ -768,32 +773,58 @@ def read_base(path):
     return head[0x10:0x20].hex(), files
 
 
-def fix_only_keys(sd, prof):
-    """The shaders only the fix pack has, as hex: with placeholders in the
-    game data, an update's fix pack must have them too."""
+def pack_changed(old, new):
+    """Whether the shader pack itself, not only its fix pack or its tables, is
+    another one in the packed record new than in old."""
+    a, b = (r.get("shaders") or [] for r in (old, new))
+    return bool(b) and a[:-SMALL_SHADER_FILES] != b[:-SMALL_SHADER_FILES]
+
+
+def shader_keys(sd, prof):
+    """The shaders in the profile's shader pack and its fix pack."""
     pack = os.path.expanduser(prof.get("shader_pack") or "")
     fix = os.path.join(os.path.dirname(pack), sd.PACK_FIX_NAME)
-    if not pack or not os.path.isfile(fix) or not sd.placeholders_on(prof):
-        return []
     have = set()
-    for p in sd.pack_parts(pack):
+    for p in sd.pack_parts(pack) + ([fix] if os.path.isfile(fix) else []):
         have |= sd.pack_keys(p)
-    return ["%016x" % k for k in sorted(sd.pack_keys(fix) - have)]
+    return have
+
+
+def keys_text(keys):
+    """Shader keys as they stand in <name>.nsp.json."""
+    return base64.b64encode(struct.pack("<%dQ" % len(keys), *sorted(keys))).decode()
+
+
+def text_keys(text):
+    data = base64.b64decode(text)
+    return set(struct.unpack("<%dQ" % (len(data) // 8), data))
+
+
+def shaders_lost(profile, base, now):
+    """Whether the shader pack lacks a shader that the title's game data has a
+    placeholder for (shader_placeholders): with an update's pack the game would
+    miss it."""
+    info = base[0]
+    if now["shaders"] in (None, info["packed"].get("shaders")) or \
+            "placeholders" not in (info["packed"].get("movies") or []):
+        return False
+    sd = sdftp_mod()
+    prof = sd.read_profile(profile)
+    have = shader_keys(sd, prof)
+    if "shader_keys" in info:
+        return bool(text_keys(info["shader_keys"]) - have)
+    # A title from before these were recorded.
+    if pack_changed(info["packed"], now):
+        return not sd.placeholders_fit(prof, have, info["built"])
+    return bool({int(k, 16) for k in info.get("fix_only") or []} - have)
 
 
 def update_blockers(old, new):
     """The names (PACKED_PARTS) of the changes since the title was built
     (packed_record then and now) that need a full title."""
-    out = []
-    for key, name in PACKED_PARTS:
-        a, b = old.get(key), new.get(key)
-        if key == "shaders" and a and b:
-            a, b = a[:-SMALL_SHADER_FILES], b[:-SMALL_SHADER_FILES]
-        elif key not in FULL_PARTS and key != "shaders":
-            continue
-        if b is not None and a != b and (a or b):
-            out.append(name)
-    return out
+    return [name for key, name in PACKED_PARTS if key in FULL_PARTS and
+            new.get(key) is not None and old.get(key) != new.get(key) and
+            (old.get(key) or new.get(key))]
 
 
 def update_problem(profile, base, now):
@@ -802,11 +833,15 @@ def update_problem(profile, base, now):
     why = update_blockers(base[0]["packed"], now)
     if why:
         return "%s changed" % ", ".join(why)
-    if now["shaders"] and base[0].get("fix_only"):
-        sd = sdftp_mod()
-        if set(base[0]["fix_only"]) - set(fix_only_keys(sd, sd.read_profile(profile))):
-            return "the shader fix pack lost shaders the title needs"
-    return ""
+    return "the shader pack lost shaders the title needs" if shaders_lost(profile, base, now) else ""
+
+
+def pack_missing(base, before, now):
+    """Whether the update to make needs the shader pack, which is not here now:
+    the update before (its <name>.nsp.json, or None) brought another one than
+    the title's, or another fix pack."""
+    return now["shaders"] is None and bool(before) and before.get("id") == base[0]["id"] and \
+        (before.get("packed") or {}).get("shaders") != base[0]["packed"].get("shaders")
 
 
 def title_info(dest):
@@ -821,12 +856,13 @@ def title_info(dest):
 
 def update_base(dest):
     """(the full title's record, its files) when an update can be made of the
-    title at dest, else None. The NSP itself may be gone."""
+    title at dest, else None. The NSP itself may be gone. "built": when the
+    record was written."""
     info, base = title_info(dest), read_base(dest + BASE_EXT)
     if not info or not base or not isinstance(info.get("packed"), dict) or \
             not info.get("build") or info.get("id") != base[0]:
         return None
-    return info, base[1]
+    return dict(info, built=os.path.getmtime(dest + ".json")), base[1]
 
 
 def update_version():
@@ -835,19 +871,24 @@ def update_version():
     return t // 86400 << 16 | t % 86400 // 2
 
 
-def stage_update(profile, sd_prof, root, info, files, network, shaders):
-    """Lays out an update's RomFS in root, for a title with this record and
-    these files: the new files, and an empty one for each that stays.
-    shaders: whether the shader pack's folder can be read; without it the
-    title's fix pack and tables stay."""
+def stage_update(profile, sd_prof, root, info, files, network, record):
+    """Lays out an update's RomFS in root, for a title with this record (info)
+    and these files: the new files, and an empty one for each that stays.
+    record: what the title holds then (packed_record). The shader pack goes in
+    when it is not the title's, its fix pack and tables when one of them is
+    not."""
     sd = sdftp_mod()
     folder = sd_prof["folder"]
     game = "%s/%s" % (PACKED_DIR, PACKED_GAME)
-    small = [sd.PACK_FIX_NAME, sd.SBUF_NAME, sd.GSFOLD_NAME] if shaders else []
+    whole = pack_changed(info["packed"], record)
+    shaders = [sd.PACK_FIX_NAME, sd.SBUF_NAME, sd.GSFOLD_NAME] \
+        if record.get("shaders") != info["packed"].get("shaders") else []
+    if whole:
+        shaders += [sd.PACK_NAME] + [sd.PACK_PART_FMT % n for n in range(1, sd.PACK_PARTS)]
     listed = "%s/%s" % (game, o2n_card.FILES_NAME)
     new = {listed, "%s/game.ini" % game, "%s/%s" % (PACKED_DIR, PACKED_NAME),
            "%s/%s" % (PACKED_DIR, PACKED_NRO), "%s/%s" % (PACKED_DIR, PACKED_NETWORK)}
-    new |= {"%s/%s" % (game, n) for n in small}
+    new |= {"%s/%s" % (game, n) for n in shaders}
     for path in files:
         if path not in new:
             p = os.path.join(root, *path.split("/"))
@@ -858,13 +899,15 @@ def stage_update(profile, sd_prof, root, info, files, network, shaders):
     with contextlib.redirect_stdout(io.StringIO()):
         ini = sd.ini_text(profile)[1]
     card.put_bytes(ini, card.game + "/game.ini")
-    if shaders:
+    if whole:
+        sd.push_pack(card, sd_prof)
+    elif shaders:
         for push in (sd.push_sbuf, sd.push_gsfold, sd.push_fix):
             push(card, sd_prof, False)
     # The list of the game's top files: as it was, but for these.
     rows = o2n_card.parse_files(info.get("files", "").encode("utf-8"))
     if rows is not None:
-        for n in small:
+        for n in shaders:
             rows.pop(n, None)
             p = card.at("%s/%s" % (card.game, n))
             if os.path.isfile(p):
@@ -1283,8 +1326,12 @@ def cmd_pack(args, progress=None):
         why = update_problem(args[0], base, now)
         if why:
             die("%s: build the full title" % why)
+        before = title_info(o2n_profile.update_path(REPO, prof["name"], prof["folder"]))
+        if pack_missing(base, before, now):
+            die("the shader pack of the update before is not there (shader_pack in %s)" %
+                prof["local_ini"])
+        sdftp_mod().check_swap_targets(args[0])
         # What it holds once the update is on it.
-        shaders = bool(now["shaders"])
         record = dict(old, **{k: v for k, v in now.items() if v is not None})
     elif packed:
         sd_prof = sdftp_mod().read_profile(args[0])
@@ -1321,7 +1368,7 @@ def cmd_pack(args, progress=None):
     try:
         pack_title(args[0], prof, tid, nso, (npdmtool, nacptool, hac), keys, dest, work, big,
                    record, without_shaders, progress, dump, network,
-                   (full + BASE_EXT,) + base + (shaders,) if update else None)
+                   (full + BASE_EXT,) + base if update else None)
     finally:
         if packed:
             # The staged tree holds links into the dump: removed, never followed.
@@ -1364,8 +1411,7 @@ def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, wi
     the runtime alone. dump: the module dump title, with its mark. network:
     frame generation's network for a packed title, or "". update: for an
     update, the layout file, the record and the files of the title it is for
-    (update_base), and whether the shader pack is there; record: what the
-    title holds then."""
+    (update_base); record: what the title holds then."""
     npdmtool, nacptool, hac = tools
     with open(os.path.join(REPO, "config", "game.npdm.json")) as f:
         npdm = json.load(f)
@@ -1401,7 +1447,7 @@ def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, wi
     if update:
         stage = os.path.join(big, "romfs")
         stage_update(profile, sdftp_mod().read_profile(profile), stage, update[1], update[2],
-                     network, update[3])
+                     network, record)
         romfs = ["--romfsdir", stage, "--onepass", "--updatebase", update[0],
                  "--titleversion", str(version)]
     elif record is not None:
@@ -1500,7 +1546,10 @@ def pack_title(profile, prof, tid, nso, tools, keys, dest, work, big, record, wi
         base = read_base(layout) if layout else None
         if base:
             sd = sdftp_mod()
-            info["id"], info["fix_only"] = base[0], fix_only_keys(sd, sd.read_profile(profile))
+            sd_prof = sd.read_profile(profile)
+            info["id"] = base[0]
+            if sd.placeholders_on(sd_prof):
+                info["shader_keys"] = keys_text(shader_keys(sd, sd_prof))
             info["files"] = text_in(stage, PACKED_GAME, o2n_card.FILES_NAME)
             info["build"] = text_in(stage, PACKED_BUILD).strip()
             os.replace(layout, dest + BASE_EXT)

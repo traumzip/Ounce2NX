@@ -114,7 +114,8 @@ static bool title_file(const char *p, O2nRomfsHandle *h, uint64_t *size)
     *h = (O2nRomfsHandle){.session = g_title.s.session,
                           .object = g_title.s.object_id,
                           .storage = 1,
-                          .base = off};
+                          .base = off,
+                          .near_end = off + *size};
     return true;
 }
 
@@ -653,6 +654,7 @@ static bool pack_open(FsFileSystem *sd, const char *pack, const O2nRomfsPackInde
         }
         g_part_handles[k].session = f->s.session;
         g_part_handles[k].object = f->s.object_id;
+        g_part_handles[k].near_end = ix->sizes[k];
         g_part_sizes[k] = ix->sizes[k];
     }
     for (uint32_t i = 0; i < w->n; i++) {
@@ -783,7 +785,8 @@ static bool swap_open(const char *path, Swap *s)
         ok = R_SUCCEEDED(fsFsOpenFile(sd, path + strlen(dev), FsOpenMode_Read, &g_swap_file)) &&
              R_SUCCEEDED(fsFileGetSize(&g_swap_file, &size));
         g_swap_part = (O2nRomfsHandle){.session = g_swap_file.s.session,
-                                       .object = g_swap_file.s.object_id};
+                                       .object = g_swap_file.s.object_id,
+                                       .near_end = (uint64_t)size};
     }
     g_swap_size = (uint64_t)size;
     const O2nRomfsHandle *h = title ? &s->title : &g_swap_part;
@@ -864,8 +867,8 @@ static void swap_handles(const Swap *s)
             h->base += s->e[k].data;
         } else {
             *h = (O2nRomfsHandle){.session = g_swap_part.session, .object = g_swap_part.object,
-                                  .nparts = 1, .parts = &g_swap_part, .part_sizes = &g_swap_size,
-                                  .base = s->e[k].data};
+                                  .nparts = 1, .apart = 1, .parts = &g_swap_part,
+                                  .part_sizes = &g_swap_size, .base = s->e[k].data};
         }
     }
 }

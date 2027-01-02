@@ -225,7 +225,7 @@ static void nv12_to_rgba(const uint8_t *nv12, int w, int h, uint8_t *dst, int ow
         for (; x < ow; x++) {
             int cx = (x >> 1) * 2;
             if (cx + 1 >= w) {
-                cx = w - 2;
+                cx = (w - 2) & ~1; /* an odd width: the last whole pair */
             }
             int32_t l = (py[x] - y0) * ky, u = puv[cx] - 128, v = puv[cx + 1] - 128;
             o[4 * x + ri] = clamp8((l + rv * v + 4096) >> 13);

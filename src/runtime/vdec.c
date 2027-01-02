@@ -558,7 +558,9 @@ static uint32_t hk_unreg(void *t, uint32_t i)
     if (d) {
         O2nVdDropped drop = {.n = 0};
         rc = o2n_vd_unregister(&d->c, i, &drop);
-        vd_apply(d, NULL, &drop, O2N_VD_EV_KEEP, true);
+        /* What waits for its picture waits no longer. */
+        const O2nVdFilled gone = {.idx = {i}, .n = rc == 0};
+        vd_apply(d, &gone, &drop, O2N_VD_EV_KEEP, true);
     }
     o2n_spin_unlock(&g_vd.lk);
     vd_wake_worker();

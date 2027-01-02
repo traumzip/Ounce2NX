@@ -367,6 +367,33 @@ def placeholders_on(prof):
     return on == "on" and bool(pack) and os.path.isfile(pack)
 
 
+def romfs_dest(prof):
+    """Where the game's RomFS goes on the card."""
+    return "%s/games/%s/%s/romfs" % (
+        ROOT, prof["folder"], "updates/%d" % prof["version"] if prof["version"] else "base")
+
+
+def placeholders_file(dest):
+    """Where the placeholders for the RomFS that goes to dest are made."""
+    return os.path.join(pack_place(dest) + "-changes", "placeholders")
+
+
+def placeholders_fit(prof, keys, built):
+    """Whether the game data of a title built at `built` (seconds) has its
+    placeholders for exactly these shaders, by what its build left in the work
+    folder. False when that is gone or a later build's."""
+    romfs_pack_mod()
+    import o2n_placeholders
+    out = placeholders_file(romfs_dest(prof))
+    try:
+        if os.path.getmtime(out + ".json") > built:
+            return False
+    except OSError:
+        return False
+    return o2n_placeholders.read_record(out).get("keys") == o2n_placeholders.keys_hash(
+        "%016x" % k for k in keys)
+
+
 def placeholders(prof, src, dest):
     """The placeholders for the RomFS folder src that goes to dest
     (tools/host/o2n_placeholders.py), made in the work folder when they are
@@ -379,7 +406,7 @@ def placeholders(prof, src, dest):
     fix = os.path.join(os.path.dirname(os.path.abspath(packs[0])), PACK_FIX_NAME)
     if os.path.isfile(fix):
         packs.append(fix)
-    out = os.path.join(pack_place(dest) + "-changes", "placeholders")
+    out = placeholders_file(dest)
     try:
         made = o2n_placeholders.make(src, out, packs, log=lambda m: print(m, flush=True),
                                      pictures=converted_packs(prof).get("pictures"))
@@ -478,14 +505,14 @@ def push_romfs(card, prof, full, pack=False):
     src = os.path.join(os.path.dirname(os.path.normpath(local_path(prof, "exefs"))), "romfs")
     if not os.path.isdir(src):
         die("no romfs folder next to the profile's exefs (%s)" % src)
-    sub = "updates/%d/romfs" % prof["version"] if prof["version"] else "base/romfs"
+    dest = romfs_dest(prof)
     packs = converted_packs(prof)
     converted = bool(packs)
     game = "%s/games/%s" % (ROOT, prof["folder"])
-    own = placeholders(prof, src, "%s/%s" % (game, sub))
+    own = placeholders(prof, src, dest)
     if own:
         packs["placeholders"] = own
-    push_romfs_tree(card, src, "%s/%s" % (game, sub), full, pack, packs=packs)
+    push_romfs_tree(card, src, dest, full, pack, packs=packs)
     # Converted files beside the game data are for data without them.
     for name in (MOVIES_NAME, PICTURES_NAME) if converted else ():
         if card.exists("%s/%s" % (game, name)):
@@ -1241,9 +1268,14 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_copy_check", ("off", "on")),
                ("gpu_frame_wait", ("off", "count", "on")),
                ("gpu_block_reuse", ("off", "on")),
+               ("gpu_map_once", ("on", "off")),
                ("gpu_passthrough_test", ("off", "on")),
                ("zalias_probe", ("off", "on")),
-               ("gpu_present_wait", ("service", "game", "display", "alternate")))
+               ("network_probe", ("off", "on")),
+               ("negative_index_probe", ("off", "on")),
+               ("gpu_present_wait", ("service", "game", "display", "alternate")),
+               ("romfs_sessions", ("1", "2")),
+               ("romfs_read_ahead", ("off", "on")))
 
 
 def read_choice(path, key, choices):
@@ -1695,11 +1727,12 @@ OPTION_NOTE_MAX = 96  # O2N_OPTION_NOTE_MAX
 
 def read_option_extras(path, opts):
     """The profile's 'upscale = <group> [<value>]' line (or None), its
+    'upscale_sharpening = <value> ...' line (or None), its
     'note = <option> <text>' lines and which of 'scene_upscale = on' (or
     'window': "window_copy" too) and 'upscale_always = on' it has
     (include/o2n/config.h), checked as the runtime checks them: options and
     groups declared above, once each."""
-    upscale, notes, ons = None, [], []
+    upscale, sharpening, notes, ons = None, None, [], []
     declared = []
     window = False
     for at, line in profile_lines(path):
@@ -1728,6 +1761,14 @@ def read_option_extras(path, opts):
                     "option group declared above, and with a value its member "
                     "<group>:<value> (used when upscaling is none)" % at)
             upscale = v
+        elif k == "upscale_sharpening":
+            words = v.split()
+            group = upscale.split()[0] if upscale else ""
+            if sharpening is not None or not words or len(set(words)) < len(words) or \
+                    any("%s:%s" % (group, w) not in declared for w in words):
+                die("%s: upscale_sharpening must be one line, below upscale, with the "
+                    "values of its group's members that sharpen" % at)
+            sharpening = v
         elif k == "scene_upscale":
             if v not in ("on", "window") or k in ons:
                 die("%s: scene_upscale must be one 'scene_upscale = on' or "
@@ -1740,7 +1781,7 @@ def read_option_extras(path, opts):
             ons.append(k)
     if window:
         ons.append("window_copy")
-    return upscale, notes, ons
+    return upscale, sharpening, notes, ons
 
 
 def read_shader_swaps(path, opts):
@@ -2103,10 +2144,14 @@ def ini_text(profile, exefs=None, dump=True):
         info += "".join("option = %s\n" % v for v in options)
         print("game.ini: option(s) %s" % ", ".join(
             "%s (%s)" % tuple(v.split()[:2]) for v in options))
-        upscale, notes, ons = read_option_extras(profile, options)
+        upscale, sharpening, notes, ons = read_option_extras(profile, options)
         if upscale:
             info += ("# The option group that picks how the game upscales its scene.\n"
                      "upscale = %s\n" % upscale)
+        if sharpening:
+            info += ("# The upscalers that sharpen as strongly as the Sharpening row says.\n"
+                     "upscale_sharpening = %s\n" % sharpening)
+            print("game.ini: upscale_sharpening = %s" % sharpening)
         if "scene_upscale" in ons:
             sv = "window" if "window_copy" in ons else "on"
             info += ("# The runtime's upscalers replace the game's stretch of its scene.\n"
@@ -2396,8 +2441,8 @@ def ini_text(profile, exefs=None, dump=True):
                 "Menu pictures from pictures.pack" if key == "picture_pack" else "A diagnostic",
                 key, v)
             print("game.ini: %s = %s" % (key, v))
-    fc = read_choice(profile, "fourth_core", ("off", "on", "service"))
-    if fc in ("on", "service"):
+    fc = read_choice(profile, "fourth_core", ("off", "on", "service", "helpers", "alternate"))
+    if fc:
         info += ("# What of the game's process runs on the console's core 3\n"
                  "# (docs/profile.md).\nfourth_core = %s\n" % fc)
         print("game.ini: fourth_core = %s" % fc)
@@ -2556,10 +2601,15 @@ def small_pack(prof, srcs):
 
 
 def check_swap_targets(profile):
-    """Every shader_swap replacement must be in the packs the console gets
-    from the profile's shader_pack folder (its parts and shaders.fix.pack),
-    or its option silently runs the game's own shader. Stops otherwise;
-    without the pack on this machine there is nothing to check."""
+    """The packs the console gets from the profile's shader_pack folder (its
+    parts and shaders.fix.pack) must hold the replacement of each of their
+    shaders a shader_swap line names, or its option silently runs the game's
+    own shader. Stops otherwise. A line whose replaced shader is in none of
+    them asks for nothing: a profile names the shaders of all versions of
+    its game, and a pack holds one version's, without the replacements that
+    have nothing to replace (o2n_shbuild.py build_swaps). Those in the
+    profile's runtime_shaders come with the runtime. Without the pack on this
+    machine there is nothing to check."""
     prof = read_profile(profile)
     options, _ = read_patches(profile)
     swaps = [SWAP_RE.fullmatch(v) for v in read_shader_swaps(profile, options)]
@@ -2574,7 +2624,9 @@ def check_swap_targets(profile):
     for f in files:
         have |= pack_keys(f)
     missing = ["%s (%s)" % (m.group(3).lower(), "@" + m.group(1) if m.group(1) else "always")
-               for m in swaps if int(m.group(3), 16) not in have]
+               for m in swaps
+               if int(m.group(2), 16) in have and int(m.group(3), 16) not in have
+               and not o2n_profile.runtime_shader(profile, m.group(3))]
     if missing:
         die("shader_swap replacement(s) %s are in neither the shader pack nor %s in %s; "
             "build the pack with tools/shaders/o2n_shbuild.py --profile %s (docs/usage.md)" %
@@ -3225,8 +3277,8 @@ def cmd_pull_modules(card, args):
 # The keys o2n_config_load reads (src/common/config.c); options are
 # "option = <name> on|off" lines.
 SETTINGS_KEYS = ("log_level", "svc_trace", "ipc_trace", "boot_stop", "retry_stop", "overlay",
-                 "start_screen", "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
-                 "texture_size", "ram_compression", "fourth_core", "frame_generation",
+                 "start_screen", "video_capture", "render", "upscaling", "sharpening", "dynamic",
+                 "dynamic_floor", "texture_size", "ram_compression", "fourth_core", "frame_generation",
                  "frame_generation_target", "console_mode",
                  "performance_profile", "language", "docked_output", "fps_limit", "diagnostics",
                  "draw_timing", "draw_dump_sticks")

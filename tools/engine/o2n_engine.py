@@ -44,8 +44,9 @@ Commands:
                               beside it, for the first run of a game that
                               loads modules before they are fetched. update:
                               <name> Update.nsp beside the title with the
-                              game's files, a small one with the runtime and
-                              what else changed, for the title built last
+                              game's files, one with the runtime and what
+                              else changed, the shader pack too, for the title
+                              built last
                               (state's "update" of the title step: "can",
                               and "path" and "size" of the one there). The
                               module dump NSP again (with
@@ -288,7 +289,7 @@ import tempfile
 import threading
 import time
 
-PROTOCOL = "1.29"
+PROTOCOL = "1.30"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
 SCRIPTS = os.path.join(OWN_REPO, "scripts")
@@ -1537,7 +1538,8 @@ def update_offer(info, folder):
     title was built fits an update of it; path and size: the update that is
     there, "" and 0 without one; alone: the next install sends it alone, and
     could send the full title too. And what changed that needs a full title,
-    as a sentence, or ""."""
+    as a sentence, or "". Neither while the shader pack of the update before
+    is not here (nsp_state says it waits for it)."""
     pg = script("pack_game", "pack-game.py")
     base = pg.update_base(nsp_path(info)) if info["packed"] else None
     can, full = False, ""
@@ -1545,15 +1547,17 @@ def update_offer(info, folder):
         d = profile_dir(info["folder"])
         now = pg.packed_record(d, repo=REPO, strict=False, network=fg_held(info))
         if now is not None and pg.update_problem(d, base, now):
-            # Else the fix pack, whose shaders the title needs.
-            names = pg.update_blockers(base[0]["packed"], now) or ["the shader fix pack"]
+            # Else the shader pack, which lost shaders the title needs.
+            names = pg.update_blockers(base[0]["packed"], now) or ["the shader pack"]
             # Another version of the game brings all the other changes.
             full = changes_text([n for n in names if n == "the game's version"] or names)
         elif pictures_outdated(info):
             full = changes_text(["the menu pictures"])
         # Without its NSP and with nothing changed, the title itself is due.
-        can = now is not None and not full and (
-            os.path.isfile(nsp_path(info)) or title_change(info, base[0], nsp_path(info)) != "")
+        can = now is not None and not full and \
+            not pg.pack_missing(base, update_record(info), now) and (
+                os.path.isfile(nsp_path(info)) or
+                title_change(info, base[0], nsp_path(info)) != "")
     path = update_path(info) if update_record(info) else ""
     return {"can": can, "path": path, "size": os.path.getsize(path) if path else 0,
             "alone": bool(path) and titles_to_send(info, folder) == [path] and
@@ -1602,6 +1606,17 @@ def size_text(n):
     return "%.1f GiB" % (n / (1 << 30)) if n >= 1 << 30 else "%d MB" % max(1, n // 1000000)
 
 
+def new_shaders(info, record):
+    """["the shader pack"] when a title with the game's files, of this record,
+    holds another one than is here, else []."""
+    held = (record or {}).get("packed")
+    if not info["packed"] or not isinstance(held, dict):
+        return []
+    pg = script("pack_game", "pack-game.py")
+    now = pg.packed_record(profile_dir(info["folder"]), repo=REPO, strict=False)
+    return ["the shader pack"] if now and pg.pack_changed(held, now) else []
+
+
 def packed_changed(info, held):
     """What a title with the game's files holds that is not as it would be
     built now, as a sentence, or ""."""
@@ -1615,7 +1630,7 @@ def packed_changed(info, held):
         return "Built without the shader pack"
     names = pg.packed_changes(held, now)
     shaders = "the shader pack"
-    if shaders in names and shaders not in pg.update_blockers(held, now):
+    if shaders in names and not pg.pack_changed(held, now):
         names[names.index(shaders)] = "the shader fix pack"
     return changes_text(names) if names else ""
 
@@ -1648,7 +1663,7 @@ def title_change(info, record, nsp):
         else:
             stale = os.path.isfile(nsp) and os.path.getmtime(nso) > os.path.getmtime(nsp)
         if stale:
-            return "Ounce2NX has changed"
+            return changes_text(["Ounce2NX"] + new_shaders(info, record))
     icon = info["local"].get("icon", "")
     if record is not None:
         want = title_version(pack_game, info["folder"])
@@ -1665,7 +1680,7 @@ def title_change(info, record, nsp):
     return "Built with the game files" if held is not None else ""
 
 
-def nsp_state(info, dump_ok, update=False, full=""):
+def nsp_state(info, dump_ok, update=False, full="", old_shaders=False):
     """(done, detail, waits) of the title step. It is built again when
     something changed since (title_change). An update of it (update_record)
     counts as the title. waits: the steps a title with the game's files needs
@@ -1673,7 +1688,8 @@ def nsp_state(info, dump_ok, update=False, full=""):
     again); not said when an update can be made (update).
     detail says what changed, and with update_offer's answer (update, full)
     whether an update is enough for it: not for a title without its .base
-    file, whatever changed."""
+    file, whatever changed. old_shaders: the shader pack is to be built again
+    (pack_state); detail then names that first, as both hold the pack."""
     up = update_record(info)
     nsp = update_path(info) if up else nsp_path(info)
     # An update can be made without the title's NSP, by its record.
@@ -1694,8 +1710,10 @@ def nsp_state(info, dump_ok, update=False, full=""):
         size = os.path.getsize(nsp)
         if size >= FAT32_FILE_MAX:
             detail += ("\n%s, install it from this computer" % size_text(size))
+    elif old_shaders and (update or not waits):
+        detail = (full or again) + "\nBuild the shader pack first"
     elif update and change:
-        detail = change + ". Fits a small update"
+        detail = change + ". Fits an update"
     elif (full or (change and info["packed"])) and not waits:
         detail = (full or change) + ". Needs a full build"
     else:
@@ -1871,7 +1889,9 @@ def cmd_state(args):
     # with the game's files carries the shader pack); its place never
     # changes.
     offer, full = update_offer(info, args[0])
-    nsp_ok, nsp_detail, nsp_waits = nsp_state(info, dump_ok, offer["can"], full)
+    pack = os.path.expanduser(info["local"].get("shader_pack") or "")
+    old_shaders = info["packed"] and not ok and bool(pack) and os.path.isfile(pack)
+    nsp_ok, nsp_detail, nsp_waits = nsp_state(info, dump_ok, offer["can"], full, old_shaders)
     step("nsp", "Title", nsp_ok, nsp_detail,
          needs=("keys", "runtime", "hacbrewpack", "switch_tools"))
     # The steps it waits for: a title with the game's files carries the
@@ -1879,6 +1899,7 @@ def cmd_state(args):
     steps[-1]["waits"] = nsp_waits
     steps[-1]["packed"] = info["packed"]
     steps[-1]["update"] = offer
+    steps[-1]["old_shaders"] = old_shaders
     nxt = next((s["id"] for s in steps if s["status"] != "done"), None)
     movies = movies_state(info, args[0])
     movies["unfinished"] = movies_unfinished(args[0], info)

@@ -36,4 +36,14 @@ static inline O2nFarPlace o2n_far_place(bool free, int32_t fold, int32_t prio, u
     return (O2nFarPlace){cores | 1u << fold, prio == main_prio ? prio + 1 : prio};
 }
 
+/* The helper threads of a game (fourth_core helpers; docs/profile.md, CPU
+   cores): those that may use all of the cores 0 to 2 and do not run above the
+   main thread. Such a thread may use core 3 too, beside the system's
+   services: they run above it there, and the kernel moves it to whichever
+   core goes idle. mask: the cores it may use without that. */
+static inline uint32_t o2n_helper_cores(bool open, uint32_t mask, int32_t prio, int main_prio)
+{
+    return open && mask == 0x7u && prio >= main_prio ? mask | 0x8u : mask;
+}
+
 #endif

@@ -42,6 +42,15 @@ typedef enum {
    released again before it returns. */
 O2nStartChoice o2n_title_start_screen(const char *game, bool settings);
 
+/* The same on a thread of its own, while the caller boots the game. False
+   when there is no thread for it: show it with o2n_title_start_screen. */
+bool o2n_title_screen_begin(const char *game, bool settings);
+/* Whether + or - was pressed there or the title is being closed. */
+bool o2n_title_screen_left(void);
+/* Waits until that screen is over; what the player chose (O2N_START_GAME
+   without one). */
+O2nStartChoice o2n_title_screen_end(void);
+
 /* The module dump title's start screen, in place of the one above:
    O2N_DUMP_INTRO (o2n/dumpscreen.h) and the game's name, with no
    settings. */

@@ -9,11 +9,14 @@
  *   none   the 2D engine's bilinear stretch (as without this file)
  *   sharp  "Bilinear + sharpening": bilinear taps, then RCAS (FidelityFX
  *          FSR 1's sharpening) on them, in one pass
+ *   sgsr   "SGSR 1": Snapdragon Game Super Resolution 1, a bilinear tap
+ *          and, at edges, the twelve texels around it, in one pass
  *   fsr1   "FSR 1": EASU (FSR 1's edge-adaptive upscale) into an image of
  *          the output size, then RCAS from it
  *
  * The shaders are src/runtime/shaders/up*.glsl (written from AMD's public
- * FSR 1 algorithm, MIT); the GPU side is src/runtime/nvn_upscale.c. This
+ * FSR 1 algorithm, MIT, and Qualcomm's SGSR 1, BSD-3-Clause); the GPU side
+ * is src/runtime/nvn_upscale.c. This
  * file is the pure part: the names, the shaders' constants for a pair of
  * rectangles, and the start-up self-check's pattern and verdict.
  * Host-tested.
@@ -25,12 +28,14 @@
 enum {
     O2N_UP_NONE = 0,
     O2N_UP_SHARP = 1,
-    O2N_UP_FSR1 = 2,
-    O2N_UP_COUNT = 3,
+    O2N_UP_SGSR = 2,
+    O2N_UP_FSR1 = 3,
+    O2N_UP_COUNT = 4,
 };
 
-/* The settings value ("sharp", "fsr1"; "" for none) and the label the
-   settings app shows ("None", "Bilinear + sharpening", "FSR 1"). */
+/* The settings value ("sharp", "sgsr", "fsr1"; "" for none) and the label
+   the settings app shows ("None", "Bilinear + sharpening", "SGSR 1",
+   "FSR 1"). */
 const char *o2n_up_name(uint32_t mode);
 const char *o2n_up_label(uint32_t mode);
 /* The passes of the scene upscale for log lines: mode's label, or with the
@@ -43,7 +48,8 @@ uint32_t o2n_up_from_name(const char *name);
 
 /* RCAS strength: exp2(-stops) on AMD's scale (0 stops is the strongest,
    each stop halves it). Bilinear + sharpening: 0 stops; FSR 1: 0.2 stops,
-   AMD's usual setting. */
+   AMD's usual setting. Both are the full strength, 100% of the sharpening
+   setting. */
 #define O2N_UP_SHARP_STRENGTH 1.0f
 #define O2N_UP_FSR1_STRENGTH 0.87055056f
 
@@ -62,7 +68,8 @@ typedef struct {
     /* Bilinear taps: the texel centres of the crop's edges (x0, y0, x1, y1);
        a tap clamped there reads nothing outside the crop. */
     float lim[4];
-    /* 1 / texture width, 1 / texture height, RCAS strength, 0. */
+    /* 1 / texture width, 1 / texture height, the strength: RCAS's, or the
+       sharpening setting for SGSR 1; 0. */
     float misc[4];
     /* Texel fetches: the crop's first and last texel (x0, y0, x1, y1). */
     int32_t box[4];

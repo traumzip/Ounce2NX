@@ -1565,19 +1565,16 @@ static uint32_t relief_look(const uint32_t *h, uint32_t n, s64 pause_ns)
     }
     if (holds) {
         o2n_pause_lock(); /* not while a memory reclaim has the game paused */
+        o2n_pause_begin();
         for (uint32_t i = 0; i < holds; i++) {
-            if (R_FAILED(svcSetThreadActivity(held[i], ThreadActivity_Paused))) {
-                held[i] = 0;
-            } else {
-                paused++;
-            }
+            paused += R_SUCCEEDED(o2n_pause_add(held[i]));
         }
-        svcSleepThread(pause_ns);
-        for (uint32_t i = 0; i < holds; i++) {
-            if (held[i]) {
-                svcSetThreadActivity(held[i], ThreadActivity_Runnable);
-            }
+        if (o2n_pause_hold()) {
+            svcSleepThread(pause_ns);
+        } else {
+            paused = 0; /* given up: they run (o2n_pause_watch) */
         }
+        o2n_pause_end();
         o2n_pause_unlock();
         /* The threads that ran in the pause are not the ones that keep a
            core: the next look counts from here. */
@@ -1677,31 +1674,33 @@ static void sv_ids(const uint64_t *k, uint32_t n, char *out, size_t size)
 static uint32_t sv_pause(const uint64_t *k, uint32_t n, const uint64_t *c, uint32_t nc, s64 ns,
                          uint64_t *gain, uint64_t *pc)
 {
-    uint32_t held[O2N_STARVE_MAX], m = 0;
+    uint32_t m = 0;
     u64 before[O2N_STARVE_MAX];
     o2n_pause_lock(); /* not while a memory reclaim has the game paused */
     for (uint32_t i = 0; i < nc; i++) {
         before[i] = relief_cpu((uint32_t)c[i]);
     }
+    o2n_pause_begin();
     for (uint32_t i = 0; i < n; i++) {
         if (pc) {
             pc[i] = 0;
         }
-        if (R_FAILED(svcSetThreadActivity((Handle)k[i], ThreadActivity_Paused))) {
+        if (R_FAILED(o2n_pause_add((uint32_t)k[i]))) {
             continue;
         }
-        held[m++] = (uint32_t)k[i];
+        m++;
         ThreadContext ctx;
         if (pc && R_SUCCEEDED(svcGetThreadContext3(&ctx, (Handle)k[i]))) {
             pc[i] = ctx.pc.x;
         }
     }
+    if (!o2n_pause_hold()) {
+        m = 0; /* given up: they run (o2n_pause_watch) */
+    }
     if (m) {
         svcSleepThread(ns);
     }
-    for (uint32_t i = 0; i < m; i++) {
-        svcSetThreadActivity(held[i], ThreadActivity_Runnable);
-    }
+    o2n_pause_end();
     o2n_pause_unlock();
     for (uint32_t i = 0; i < nc; i++) {
         const u64 after = relief_cpu((uint32_t)c[i]);

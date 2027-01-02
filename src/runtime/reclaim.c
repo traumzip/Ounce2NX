@@ -22,6 +22,7 @@
 #include "o2n/reclaim.h"
 #include "o2n/heapalias.h"
 #include "o2n/oompass.h"
+#include "o2n/pauseset.h"
 #include "o2n/rpace.h"
 #include "o2n/zlap.h"
 #include "o2n/zram.h"
@@ -108,6 +109,14 @@ typedef struct {
 
 static Run g_runs[RECLAIM_MAX_RUNS];
 static uint32_t g_nruns;
+/* A background pass this old ends between two pauses: a pass that gives back
+   a little every RECLAIM_LIGHT_GAP_NS can take half a minute, and the rest of
+   the supervisor's round (the checks, the log on the SD card) waits for it.
+   The next one goes on with the runs it left, from g_runs[g_rest] on (0: it
+   left none), at once and without a new look; each run is checked again
+   before it is given back, however old. */
+#define RECLAIM_BG_PASS_NS (2000ull * 1000000ull)
+static uint32_t g_rest;
 static uint64_t g_run_bytes;
 static uint64_t *g_skip;    /* one bit per chunk: in a pool or named by an SVC in flight */
 static size_t g_skip_words;
@@ -175,6 +184,192 @@ void o2n_pause_lock(void)
 void o2n_pause_unlock(void)
 {
     __atomic_store_n(&g_pause_lock, 0, __ATOMIC_RELEASE);
+}
+
+static O2nPauseSet g_pause_set;
+
+static uint32_t set_pause(uint32_t handle)
+{
+    return svcSetThreadActivity(handle, ThreadActivity_Paused);
+}
+
+static void set_resume(uint32_t handle)
+{
+    svcSetThreadActivity(handle, ThreadActivity_Runnable);
+}
+
+static void set_nap(void)
+{
+    svcSleepThread(100000);
+}
+
+static const O2nPauseOps k_pause_ops = {set_pause, set_resume, set_nap};
+
+_Static_assert(O2N_PAUSESET_MAX >= O2N_GATE_MAX_THREADS, "a pause set holds every game thread");
+
+void o2n_pause_begin(void)
+{
+    o2n_pauseset_begin(&g_pause_set, armGetSystemTick());
+}
+
+uint32_t o2n_pause_add(uint32_t handle)
+{
+    return o2n_pauseset_add(&g_pause_set, &k_pause_ops, handle);
+}
+
+bool o2n_pause_hold(void)
+{
+    return o2n_pauseset_hold(&g_pause_set);
+}
+
+void o2n_pause_end(void)
+{
+    o2n_pauseset_end(&g_pause_set, &k_pause_ops);
+}
+
+#define PAUSE_CUT_LINES 8u
+
+void o2n_pause_watch(void)
+{
+    static uint32_t told;
+    uint32_t stuck = 0;
+    if (!o2n_pauseset_watch(&g_pause_set, &k_pause_ops, armGetSystemTick(),
+                            armNsToTicks(O2N_PAUSE_LIMIT_NS), &stuck) ||
+        told >= PAUSE_CUT_LINES) {
+        return;
+    }
+    told++;
+    u64 tid = 0, mask = 0;
+    s32 prio = -1, ideal = -1;
+    if (stuck) {
+        svcGetThreadId(&tid, stuck);
+        svcGetThreadPriority(&prio, stuck);
+        svcGetThreadCoreMask(&ideal, &mask, stuck);
+    }
+    O2N_INFO("memory reclaim: the game's threads were not all paused after %u ms: they run again, "
+             "and the pause is tried another time (it waited for thread %lu, priority %d, cores "
+             "0x%lx, in a critical section; %lu so far)%s",
+             (unsigned)(O2N_PAUSE_LIMIT_NS / 1000000ull), (unsigned long)tid, prio,
+             (unsigned long)mask,
+             (unsigned long)__atomic_load_n(&g_pause_set.cuts, __ATOMIC_RELAXED),
+             told == PAUSE_CUT_LINES ? "; no more of these lines" : "");
+}
+
+/* The self-test's threads: one counts, one waits in a critical section for
+   the count to go on, one watches the set. All of them end by themselves. */
+#define PAUSE_TEST_MAX_NS 1000000000ull
+static struct {
+    uint32_t stop, count, armed, inside, mark, left; /* left: 1 the count went on, 2 time over */
+    uint32_t cut, pinned;
+} g_pt;
+
+static void pause_test_count(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&g_pt.stop, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&g_pt.count, 1, __ATOMIC_RELEASE);
+        svcSleepThread(100000);
+    }
+}
+
+static void pause_test_section(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&g_pt.armed, __ATOMIC_ACQUIRE)) {
+        svcSleepThread(100000);
+    }
+    /* What nn::os::LockBusyMutex and its unlock do: the kernel pins a thread
+       with a count above 0 when an interrupt would take it off its core, and
+       sets the flag after it. */
+    volatile uint16_t *section = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
+    section[0] = 1;
+    __atomic_store_n(&g_pt.inside, 1, __ATOMIC_RELEASE);
+    const u64 t0 = armGetSystemTick();
+    uint32_t left = 0;
+    while (!left) {
+        if (__atomic_load_n(&g_pt.count, __ATOMIC_ACQUIRE) != g_pt.mark) {
+            left = 1;
+        } else if (armTicksToNs(armGetSystemTick() - t0) >= PAUSE_TEST_MAX_NS) {
+            left = 2;
+        }
+    }
+    __atomic_store_n(&g_pt.pinned, section[1], __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pt.left, left, __ATOMIC_RELEASE);
+    section[0] = 0;
+    if (section[1]) {
+        svcSynchronizePreemptionState();
+    }
+}
+
+static void pause_test_watch(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&g_pt.stop, __ATOMIC_ACQUIRE)) {
+        uint32_t stuck = 0;
+        if (o2n_pauseset_watch(&g_pause_set, &k_pause_ops, armGetSystemTick(),
+                               armNsToTicks(O2N_PAUSE_LIMIT_NS), &stuck)) {
+            __atomic_store_n(&g_pt.cut, 1, __ATOMIC_RELEASE);
+        }
+        svcSleepThread(2000000);
+    }
+}
+
+void o2n_pause_self_test(void)
+{
+    static void (*const k_main[3])(void *) = {pause_test_count, pause_test_section,
+                                              pause_test_watch};
+    Thread th[3];
+    u64 may = 0;
+    if (R_FAILED(svcGetInfo(&may, InfoType_IsSvcPermitted, INVALID_HANDLE, 0x36)) || !may) {
+        O2N_INFO("self-test: a pause of a thread in a critical section: not tried (the title may "
+                 "not leave one)");
+        return;
+    }
+    s32 prio = 0x2C;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    memset(&g_pt, 0, sizeof(g_pt));
+    uint32_t made = 0;
+    static const int k_core[3] = {1, 2, 0};
+    while (made < 3 && R_SUCCEEDED(threadCreate(&th[made], k_main[made], NULL, NULL, 0x4000, prio,
+                                                k_core[made]))) {
+        threadStart(&th[made++]);
+    }
+    if (made == 3) {
+        svcSleepThread(1000000);
+        o2n_pause_lock();
+        const u64 t0 = armGetSystemTick();
+        o2n_pause_begin();
+        const uint32_t rc1 = o2n_pause_add(th[0].handle);
+        g_pt.mark = __atomic_load_n(&g_pt.count, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_pt.armed, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < 100 && !__atomic_load_n(&g_pt.inside, __ATOMIC_ACQUIRE); i++) {
+            svcSleepThread(100000);
+        }
+        const uint32_t rc2 = o2n_pause_add(th[1].handle);
+        const bool whole = o2n_pause_hold();
+        const unsigned long ms =
+            (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull);
+        o2n_pause_end();
+        o2n_pause_unlock();
+        const uint32_t left = __atomic_load_n(&g_pt.left, __ATOMIC_ACQUIRE);
+        if (!whole && !rc1 && rc2 == O2N_PAUSESET_CUT && g_pt.cut && left == 1) {
+            O2N_INFO("self-test: a pause of a thread in a critical section, which waited for one "
+                     "paused before it: given up after %lu ms, both run again (pinned %u)",
+                     ms, g_pt.pinned);
+        } else {
+            O2N_ERR("self-test: a pause of a thread in a critical section, which waited for one "
+                    "paused before it: %s after %lu ms (0x%x, 0x%x, watch %u, left %u, pinned %u)",
+                    whole ? "complete" : "not complete", ms, rc1, rc2, g_pt.cut, left,
+                    g_pt.pinned);
+        }
+    }
+    __atomic_store_n(&g_pt.armed, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pt.stop, 1, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < made; i++) {
+        threadWaitForExit(&th[i]);
+        threadClose(&th[i]);
+    }
+    g_pause_set.cuts = 0;
 }
 
 static uint64_t free_bytes(void)
@@ -314,13 +509,18 @@ static bool scan_chunk(void *ctx, uint64_t addr)
    only, which says what giving them back would gain. */
 #define OWN_CHUNK O2N_GB_CHUNK
 #define OWN_PAGE 0x1000ull
-#define OWN_MAX_SPANS (O2N_NVN_MAX_POOLS + O2N_BK_MAX) /* pools and kept GPU blocks */
 
 /* Runs given back at once are at most this long (the pass reads a run again
    while the game is paused). */
 #define OWN_RUN_MAX (16 * OWN_CHUNK)
 
-static Run g_spans[OWN_MAX_SPANS];
+/* The memory of the NVN pools and the kept GPU blocks. A scan makes more room
+   when the game has more pools (own_room); a pass does not, since a paused
+   thread may be in malloc. */
+#define OWN_SPANS (1024u + O2N_BK_MAX) /* room at first */
+static Run g_spans_first[OWN_SPANS];
+static Run *g_spans = g_spans_first;
+static uint32_t g_spans_cap = OWN_SPANS;
 static uint32_t g_nspans;
 static bool g_spans_full;
 static bool g_own_on; /* own-memory reclaims, after their self-test */
@@ -351,7 +551,7 @@ static void own_range(void)
 static void add_span(void *ctx, uint64_t addr, uint64_t size)
 {
     (void)ctx;
-    if (g_nspans < OWN_MAX_SPANS) {
+    if (g_nspans < g_spans_cap) {
         g_spans[g_nspans].addr = addr;
         g_spans[g_nspans].size = size;
         g_nspans++;
@@ -366,7 +566,26 @@ static int span_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* The pools' spans, sorted and merged. False if there are too many. */
+/* Room for the pools there are now and half as many more, which the game may
+   make until the pass. Without memory for it own_spans says so. */
+static void own_room(void)
+{
+    const uint32_t want = o2n_nvn_pools_alive() + O2N_BK_MAX;
+    if (want <= g_spans_cap) {
+        return;
+    }
+    const uint32_t cap = want + want / 2u;
+    Run *p = malloc(cap * sizeof(*p));
+    if (p) {
+        if (g_spans != g_spans_first) {
+            free(g_spans);
+        }
+        g_spans = p;
+        g_spans_cap = cap;
+    }
+}
+
+/* The pools' spans, sorted and merged. False if there is no room for them. */
 static bool own_spans(void)
 {
     g_nspans = 0;
@@ -503,6 +722,7 @@ static void own_scan(void)
     if (!g_own_hi) {
         return;
     }
+    own_room();
     if (!own_spans()) {
         g_own.too_many_pools = true;
         return;
@@ -568,15 +788,20 @@ static void prescan(uint64_t want, bool background)
     own_scan();
 }
 
-/* A pass without a look for zero pages: no runs, and the pools as they are
-   now for RAM compression's candidates. */
+/* The pools as they are now, for RAM compression's candidates. */
+static void skip_pools(void)
+{
+    memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
+    o2n_nvn_pool_spans(skip_range, NULL);
+}
+
+/* A pass without a look for zero pages: no runs. */
 static void prescan_none(void)
 {
     g_nruns = 0;
     g_run_bytes = 0;
     memset(&g_scan, 0, sizeof(g_scan));
-    memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
-    o2n_nvn_pool_spans(skip_range, NULL);
+    skip_pools();
 }
 
 static void log_scan(void)
@@ -590,8 +815,9 @@ static void log_scan(void)
              (unsigned long)(g_run_bytes >> 20), g_nruns, RECLAIM_MIN_PAGES,
              (unsigned long)(g_scan.want >> 20));
     if (g_own.too_many_pools) {
-        O2N_INFO("memory reclaim: the game's own memory was not read (more than %u NVN pools)",
-                 OWN_MAX_SPANS);
+        O2N_INFO("memory reclaim: the game's own memory was not read (no memory for a list of the "
+                 "%u NVN pools)",
+                 o2n_nvn_pools_alive());
     } else if (g_own.read || g_own.pooled || g_own.out) {
         O2N_INFO_LONG("memory reclaim: the game's own memory (MapPhysicalMemory): the last scan read "
                  "%lu MiB outside the NVN pools (%lu MiB in pools passed over, %lu MiB given "
@@ -767,7 +993,6 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
                   int *more)
 {
     uint32_t handles[O2N_GATE_MAX_THREADS];
-    bool paused[O2N_GATE_MAX_THREADS];
     uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
     bool ok = true;
     u64 self = 0;
@@ -777,17 +1002,19 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     o2n_pause_lock();
     g_o2n_reclaim_step = "pausing the game's threads";
     u64 t0 = armGetSystemTick();
+    o2n_pause_begin();
     for (uint32_t i = 0; i < n; i++) {
         u64 tid = 0;
-        paused[i] = false;
         if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
             g_stat.last_rc = 0xffffffff; /* a game thread cannot pause the game */
             ok = false;
             continue;
         }
-        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
-        paused[i] = R_SUCCEEDED(rc);
-        if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
+        Result rc = o2n_pause_add(handles[i]);
+        if (rc == O2N_PAUSESET_CUT) {
+            break; /* the set was given up: hold below says so */
+        }
+        if (R_SUCCEEDED(rc) || rc == KERNELRESULT(InvalidHandle)) {
             continue; /* a closed handle: the thread exited */
         }
         /* A thread that has exited (its handle is signalled) cannot be
@@ -808,13 +1035,20 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
        meanwhile is paused here. A game may make a thread it never starts,
        and the pass must not stop at it. */
     for (uint32_t k = 0; ok && k < nlater; k++) {
-        uint32_t i = later[k];
-        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
-        paused[i] = R_SUCCEEDED(rc);
-        if (!paused[i] && rc != KERNELRESULT(InvalidState) && rc != KERNELRESULT(InvalidHandle)) {
+        Result rc = o2n_pause_add(handles[later[k]]);
+        if (rc == O2N_PAUSESET_CUT) {
+            break;
+        }
+        if (R_FAILED(rc) && rc != KERNELRESULT(InvalidState) && rc != KERNELRESULT(InvalidHandle)) {
             g_stat.last_rc = rc;
             ok = false;
         }
+    }
+    /* A thread in a critical section that waits for one paused above it: the
+       watchdog let them all run again (o2n_pause_watch). The pass stops. */
+    if (!o2n_pause_hold()) {
+        g_stat.last_rc = O2N_PAUSESET_CUT;
+        ok = false;
     }
     bool own_ok = false;
     g_o2n_reclaim_step = "giving back, the game paused";
@@ -917,11 +1151,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
         }
     }
     g_o2n_reclaim_step = "resuming the game's threads";
-    for (uint32_t i = 0; i < n; i++) {
-        if (paused[i]) {
-            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
-        }
-    }
+    o2n_pause_end();
     uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
     o2n_pause_unlock();
     g_o2n_reclaim_step = "between pauses";
@@ -934,8 +1164,27 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
 
 /* 1 while a background pass has the supervisor at RECLAIM_SCAN_PRIORITY, 2
    once the run watchdog gave it its own priority back (boot.c) because it
-   got no CPU there: later passes keep its priority. */
+   got no CPU there. It keeps that priority for RECLAIM_RAISED_NS: a stage
+   load can leave it no CPU, but above the game's threads each look for zero
+   pages takes a core from the game. */
 volatile uint32_t g_o2n_reclaim_low;
+#define RECLAIM_RAISED_NS (10ull * 1000000000ull)
+
+/* Between two passes, on the supervisor. */
+static void low_again(u64 now)
+{
+    static u64 since;
+    uint32_t raised = 2;
+    if (__atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) != raised) {
+        since = 0;
+    } else if (!since) {
+        since = now;
+    } else if (armTicksToNs(now - since) >= RECLAIM_RAISED_NS) {
+        since = 0;
+        __atomic_compare_exchange_n(&g_o2n_reclaim_low, &raised, 0, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+    }
+}
 
 static void lower(O2nLowPrio *l, volatile uint32_t *flag, u32 prio, s32 core)
 {
@@ -1329,6 +1578,9 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return 0;
     }
+    /* Any other pass looks for new runs, in place of those left. */
+    const uint32_t rest = background ? __atomic_load_n(&g_rest, __ATOMIC_RELAXED) : 0;
+    __atomic_store_n(&g_rest, 0, __ATOMIC_RELAXED);
     const uint64_t refused0 = g_stat.refused, blind0 = o2n_zram_blind();
     const uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
     g_stat.last_rc = 0;
@@ -1348,10 +1600,12 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
     const u64 p_first = armGetSystemTick();
     const uint64_t got_first = got;
     g_o2n_reclaim_step = "scanning";
-    const bool look = !enough &&
+    const bool look = !enough && !rest &&
                       (!background || !g_scan_at ||
                        o2n_rpace_scan(&g_pace, armTicksToNs(p_first - g_scan_at), g_scan_gave));
-    if (!look) {
+    if (rest) {
+        skip_pools();
+    } else if (!look) {
         prescan_none();
         g_stat.bg_unscanned += background;
     } else if (background) {
@@ -1368,7 +1622,7 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
                         : background ? RECLAIM_BG_PAUSE_NS
                                      : RECLAIM_PAUSE_NS;
     uint64_t gap_ns = light ? RECLAIM_LIGHT_GAP_NS : background ? RECLAIM_BG_GAP_NS : RECLAIM_GAP_NS;
-    if (light) {
+    if (light && !rest) {
         g_stat.light_passes++;
     }
     if (!background) {
@@ -1378,7 +1632,7 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
             __atomic_add_fetch(&g_stat.waited_passes, 1, __ATOMIC_RELAXED);
         }
     }
-    uint32_t next = 0;
+    uint32_t next = rest;
     bool stopped = false;
     int more = 0;
     while (next < g_nruns && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
@@ -1396,11 +1650,17 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
             break;
         }
         svcSleepThread(gap_ns); /* let the game run between pauses */
+        if (background && next < g_nruns && got < want &&
+            armTicksToNs(armGetSystemTick() - p0) >= RECLAIM_BG_PASS_NS) {
+            __atomic_store_n(&g_rest, next, __ATOMIC_RELAXED);
+            stopped = true;
+            break;
+        }
     }
     const u64 p_zero = armGetSystemTick();
     const uint64_t got_zero = got;
-    if (background && look) {
-        g_scan_gave = got_zero - got_first;
+    if (background && (look || rest)) {
+        g_scan_gave = (rest ? g_scan_gave : 0) + got_zero - got_first;
     }
     /* Then the data finalized pools left (o2n/giveback.h O2nGbKeep): only
        when memory must be found (a thread waiting, a failed map, the
@@ -1454,7 +1714,7 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, O2
     if (got) {
         o2n_commit_oom_freed(&g_o2n_commit); /* RAM compression's part (its squeezes signal too) */
     }
-    g_stat.passes++;
+    g_stat.passes += !rest;
     g_stat.bytes += got;
     g_stat.last_bytes = got;
     *end = g_stat.refused != refused0 || g_stat.last_rc || o2n_zram_blind() != blind0 ? PASS_CUT
@@ -1545,8 +1805,13 @@ static bool tick(void)
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
     if (!g_ready || (left >= RECLAIM_BELOW && !oom)) {
-        if (g_ready && g_o2n_commit.enabled && o2n_heap_alias_on()) {
-            o2n_zram_tidy(); /* no pass runs: room for the reserve's copies */
+        __atomic_store_n(&g_rest, 0, __ATOMIC_RELAXED);
+        /* Room for the reserve's copies, unless another thread's pass runs:
+           both change the reserve. */
+        if (g_ready && g_o2n_commit.enabled && o2n_heap_alias_on() &&
+            !__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+            o2n_zram_tidy();
+            __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
         }
         if (oom) {
             oom_answer(0, true);
@@ -1561,11 +1826,12 @@ static bool tick(void)
        times a second that finds nothing would stutter. While a restore hold
        runs, no chunk leaves probation: they do not count then. */
     g_pace = o2n_rpace(left, o2n_zram_may_give(false) ? o2n_zram_probing() : 0, g_last_got);
-    uint64_t every = g_pace.every_ns;
+    uint64_t every = __atomic_load_n(&g_rest, __ATOMIC_RELAXED) ? 0 : g_pace.every_ns;
     if (!oom && g_last_pass && armTicksToNs(now - g_last_pass) < every) {
         return false;
     }
     g_last_pass = now;
+    low_again(now);
     if (oom) {
         g_stat.oom_passes++;
     }
@@ -1589,6 +1855,13 @@ static bool tick(void)
                         oom ? "of the supervisor for a failed map" : "of the supervisor", &end);
     if (no_pauses) {
         o2n_low_leave(&aside);
+    }
+    /* A pass that ended early: its parts count, and are logged, as one. */
+    static uint64_t parts;
+    const bool part = !oom && __atomic_load_n(&g_rest, __ATOMIC_RELAXED) != 0;
+    if (!oom) {
+        got += parts;
+        parts = part ? got : 0;
     }
     g_last_got = got;
     if (oom && end != PASS_NOT_RUN) {
@@ -1619,6 +1892,9 @@ static bool tick(void)
         __atomic_store_n(&g_o2n_commit.oom_want, 0, __ATOMIC_RELEASE);
         oom_answer(got, end == PASS_WHOLE || !g_o2n_commit.enabled);
     }
+    if (part) {
+        return false;
+    }
     if (got < (1ull << 20) && (g_stat.passes & (g_stat.passes - 1))) {
         return oom; /* little to say: logged at passes 1, 2, 4, 8, ... */
     }
@@ -1631,8 +1907,13 @@ static bool tick(void)
              (unsigned long)g_stat.refused, (unsigned long)(g_stat.pause_ns_max / 1000));
     log_scan();
     if (g_stat.last_rc) {
-        O2N_INFO("memory reclaim: a game thread could not be paused (0x%x); that pass stopped",
-                 g_stat.last_rc);
+        if (g_stat.last_rc == O2N_PAUSESET_CUT) {
+            O2N_INFO("memory reclaim: the game's threads could not all be paused in time; that "
+                     "pass stopped");
+        } else {
+            O2N_INFO("memory reclaim: a game thread could not be paused (0x%x); that pass stopped",
+                     g_stat.last_rc);
+        }
         g_stat.last_rc = 0;
     }
     return oom;

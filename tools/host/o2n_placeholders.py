@@ -415,6 +415,11 @@ def pack_keys(packs):
     return out
 
 
+def keys_hash(keys):
+    """One value for a set of shaders, in an output's record."""
+    return hashlib.sha256("".join(sorted(keys)).encode()).hexdigest()
+
+
 def add_samples(samples, d, entries):
     """Pieces for find_table, up to SAMPLES of each length & 31."""
     for a, b, flags in entries:
@@ -559,7 +564,7 @@ def make(src, out, packs, log=print, pictures=None):
     files = archives(src)
     if not files:
         return False
-    keys = hashlib.sha256("".join(sorted(pack_keys(packs))).encode()).hexdigest()
+    keys = keys_hash(pack_keys(packs))
     want = {"format": FORMAT, "source": os.path.abspath(src), "keys": keys, "archives": files,
             "pictures": date_of(pictures)}
     rec = read_record(out)

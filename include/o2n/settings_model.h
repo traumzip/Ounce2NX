@@ -77,6 +77,16 @@ void o2n_upscale_set(const O2nGameInfo *gi, O2nConfig *cfg, uint32_t choice);
 void o2n_upscale_value(const O2nGameInfo *gi, uint32_t choice, char *out, size_t outsz);
 void o2n_upscale_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz);
 bool o2n_upscale_inactive(const O2nGameInfo *gi, const O2nConfig *cfg);
+/* Sharpening: the upscaler's strength, choice 0 is 0% and the last one 100%.
+   A row for a game with an upscaler that sharpens (o2n_upscale_sharpens);
+   inactive while the chosen one does not, or has nothing to do. */
+bool o2n_sharpening_row(const O2nGameInfo *gi);
+uint32_t o2n_sharpening_choices(void);
+uint32_t o2n_sharpening_choice(const O2nConfig *cfg);
+void o2n_sharpening_set(O2nConfig *cfg, uint32_t choice);
+void o2n_sharpening_value(uint32_t choice, char *out, size_t outsz);
+void o2n_sharpening_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz);
+bool o2n_sharpening_inactive(const O2nGameInfo *gi, const O2nConfig *cfg);
 /* Dynamic resolution: inactive when on without an fps limit or without a
    floor below the render resolution. */
 void o2n_dynamic_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz);
@@ -137,7 +147,7 @@ O2nFgPack o2n_fg_pack_state(const uint8_t *head, size_t len, uint64_t size, cons
    Quality and Performance in that order. Inactive without a game.ini or
    without a usable network pack (pack, o2n_fg_pack_state): the boot then
    keeps it off. On, it brings gpu_present_wait = game for its run where
-   game.ini does not name it. */
+   the wait is service. */
 bool o2n_framegen_row(const O2nGameInfo *gi);
 void o2n_framegen_note(const O2nGameInfo *gi, const O2nConfig *cfg, O2nFgPack pack, char *out,
                        size_t outsz);

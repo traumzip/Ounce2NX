@@ -26,6 +26,20 @@
  * that writes depth exactly as uam builds one. */
 bool o2n_dksh_drop_depth(uint8_t *ctl, uint32_t ctl_size, uint8_t *code, uint32_t code_size);
 
+/* Takes the colour outputs out of the module of a pixel shader (word 18 of
+ * the shader program header, 4 bits for each colour target), for a shader
+ * that writes no colour (o2n/nvn_abi.h o2n_nvn2_no_colour). uam gave such a
+ * shader all of target 0, unless the build told it not to
+ * (tools/shaders/o2n_shbuild.py no_colour), and the GPU wrote there what the
+ * registers held. Nothing else in the module depends on it.
+ *
+ * Arguments as above. Returns false, with nothing changed, unless the module
+ * holds one pixel shader that has colour outputs and no depth output: uam
+ * gives one that writes depth none by itself, and the GPU looks for the
+ * depth in the register after the colours. */
+bool o2n_dksh_drop_colour(const uint8_t *ctl, uint32_t ctl_size, uint8_t *code,
+                          uint32_t code_size);
+
 /* Sets the 0x0d8 parameter of a module that holds one pixel shader: the
  * GPU's SET_SUBTILING_PERF_KNOB_A, which deko3d writes with each bind of a
  * pixel shader (from byte 0: the share of the register file, of the pixel

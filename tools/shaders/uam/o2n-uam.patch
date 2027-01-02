@@ -161,7 +161,7 @@ index a7adec0..f7f4a33 100644
     info->bin.code = prog->code;
     info->bin.codeSize = prog->binSize;
 diff --git a/mesa-imported/codegen/nv50_ir.h b/mesa-imported/codegen/nv50_ir.h
-index 337aedc..582d260 100644
+index 337aedc..787d200 100644
 --- a/mesa-imported/codegen/nv50_ir.h
 +++ b/mesa-imported/codegen/nv50_ir.h
 @@ -633,8 +633,46 @@ public:
@@ -225,7 +225,15 @@ index 337aedc..582d260 100644
     typedef std::list<ValueDef *>::iterator DefIterator;
     typedef std::list<ValueDef *>::const_iterator DefCIterator;
  
-@@ -1331,6 +1369,9 @@ public:
+@@ -871,6 +909,7 @@ public:
+    bool isCommutationLegal(const Instruction *) const; // must be adjacent !
+    bool isActionEqual(const Instruction *) const;
+    bool isResultEqual(const Instruction *) const;
++   bool readsChangingMemory() const;
+ 
+    // check whether the defs interfere with srcs and defs of another instruction
+    bool canCommuteDefDef(const Instruction *) const;
+@@ -1331,6 +1370,9 @@ public:
  
     const struct nv50_ir_prog_info *driver; // for driver configuration
  
@@ -1248,6 +1256,21 @@ index fc85e78..ba0f500 100644
        void cut();
  
        inline EdgeIterator outgoing(bool reverse = false) const;
+diff --git a/mesa-imported/codegen/nv50_ir_inlines.h b/mesa-imported/codegen/nv50_ir_inlines.h
+index 4cb53ab..0350185 100644
+--- a/mesa-imported/codegen/nv50_ir_inlines.h
++++ b/mesa-imported/codegen/nv50_ir_inlines.h
+@@ -197,6 +197,10 @@ unsigned int ValueDef::getSize() const
+ void ValueDef::setSSA(LValue *lval)
+ {
+    origin = value->asLValue();
++   // Ounce2NX change: value's list still has this until RenamePass is done.
++   // Each took a search through the definitions of a variable, thousands for
++   // some, to take one out.
++   value = NULL;
+    set(lval);
+ }
+ 
 diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 index a3ff9a6..b655e50 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
@@ -1277,10 +1300,10 @@ index a3ff9a6..b655e50 100644
  
     if (su->op == OP_SUREDP) {
 diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
-index f12f68f..1c0e519 100644
+index f12f68f..f1ab883 100644
 --- a/mesa-imported/codegen/nv50_ir_peephole.cpp
 +++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
-@@ -22,8 +22,13 @@
+@@ -22,8 +22,14 @@
  
  #include "codegen/nv50_ir.h"
  #include "codegen/nv50_ir_target.h"
@@ -1289,12 +1312,13 @@ index f12f68f..1c0e519 100644
  
 +#include <algorithm>
 +#include <unordered_map>
++#include <unordered_set>
 +#include <vector>
 +
  extern "C" {
  #include "util/u_math.h"
  }
-@@ -241,6 +246,9 @@ LoadPropagation::checkSwapSrc01(Instruction *insn)
+@@ -241,6 +247,9 @@ LoadPropagation::checkSwapSrc01(Instruction *insn)
     if (insn->op == OP_SLCT)
        insn->asCmp()->setCond = inverseCondCode(insn->asCmp()->setCond);
     else
@@ -1304,7 +1328,7 @@ index f12f68f..1c0e519 100644
     if (insn->op == OP_SUB) {
        insn->src(0).mod = insn->src(0).mod ^ Modifier(NV50_IR_MOD_NEG);
        insn->src(1).mod = insn->src(1).mod ^ Modifier(NV50_IR_MOD_NEG);
-@@ -396,10 +404,246 @@ ConstantFolding::foldAll(Program *prog)
+@@ -396,10 +405,246 @@ ConstantFolding::foldAll(Program *prog)
        foldCount = 0;
        if (!run(prog))
           return false;
@@ -1552,7 +1576,7 @@ index f12f68f..1c0e519 100644
  bool
  ConstantFolding::visit(BasicBlock *bb)
  {
-@@ -410,6 +654,11 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -410,6 +655,11 @@ ConstantFolding::visit(BasicBlock *bb)
        if (i->op == OP_MOV || i->op == OP_CALL)
           continue;
  
@@ -1564,7 +1588,7 @@ index f12f68f..1c0e519 100644
        ImmediateValue src0, src1, src2;
  
        if (i->srcExists(2) &&
-@@ -436,6 +685,58 @@ ConstantFolding::visit(BasicBlock *bb)
+@@ -436,6 +686,58 @@ ConstantFolding::visit(BasicBlock *bb)
     return true;
  }
  
@@ -1623,7 +1647,7 @@ index f12f68f..1c0e519 100644
  CmpInstruction *
  ConstantFolding::findOriginForTestWithZero(Value *value)
  {
-@@ -979,21 +1280,27 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
+@@ -979,21 +1281,27 @@ ConstantFolding::createMul(DataType ty, Value *def, Value *a, int64_t b, Value *
     }
  
     //a * (2^shl + 1) -> a << shl + a
@@ -1654,7 +1678,7 @@ index f12f68f..1c0e519 100644
           insn->src(2).mod = Modifier(NV50_IR_MOD_NEG);
  
        if (c)
-@@ -1097,7 +1404,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1097,7 +1405,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = 0;
           i->setSrc(1, NULL);
        } else
@@ -1668,7 +1692,7 @@ index f12f68f..1c0e519 100644
           if (imm0.isNegative())
              i->src(t).mod = i->src(t).mod ^ Modifier(NV50_IR_MOD_NEG);
           i->op = OP_ADD;
-@@ -1131,8 +1443,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1131,8 +1444,12 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
           if (i->op != OP_CVT)
              i->src(0).mod = 0;
        } else
@@ -1682,7 +1706,7 @@ index f12f68f..1c0e519 100644
           if (imm0.isNegative())
              i->src(t).mod = i->src(t).mod ^ Modifier(NV50_IR_MOD_NEG);
           if (s == 0) {
-@@ -1315,9 +1631,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1315,9 +1632,44 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
         */
        CmpInstruction *si = findOriginForTestWithZero(i->getSrc(t));
        CondCode cc, ccZ;
@@ -1727,7 +1751,7 @@ index f12f68f..1c0e519 100644
        ccZ = (CondCode)((unsigned int)i->asCmp()->setCond & ~CC_U);
        // We do everything assuming var (cmp) 0, reverse the condition if 0 is
        // first.
-@@ -1337,8 +1688,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1337,8 +1689,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
        switch (ccZ) {
        case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
        case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true
@@ -1743,7 +1767,7 @@ index f12f68f..1c0e519 100644
        case CC_GT: break; // bool > 0 -- bool
        case CC_NE: break; // bool != 0 -- bool
        default:
-@@ -1374,6 +1730,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
+@@ -1374,6 +1731,22 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
              i->src(0).mod = i->src(t).mod;
           }
           i->setSrc(1, NULL);
@@ -1766,7 +1790,7 @@ index f12f68f..1c0e519 100644
        } else if (src->asCmp()) {
           CmpInstruction *cmp = src->asCmp();
           if (!cmp || cmp->op == OP_SLCT || cmp->getDef(0)->refCount() > 1)
-@@ -1761,6 +2133,9 @@ private:
+@@ -1761,6 +2134,9 @@ private:
     bool handleADD(Instruction *);
     bool tryADDToMADOrSAD(Instruction *, operation toOp);
     void handleMINMAX(Instruction *);
@@ -1776,7 +1800,7 @@ index f12f68f..1c0e519 100644
     void handleRCP(Instruction *);
     void handleSLCT(Instruction *);
     void handleLOGOP(Instruction *);
-@@ -1933,6 +2308,170 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
+@@ -1933,6 +2309,170 @@ AlgebraicOpt::handleMINMAX(Instruction *minmax)
     }
  }
  
@@ -1947,7 +1971,7 @@ index f12f68f..1c0e519 100644
  // rcp(rcp(a)) = a
  // rcp(sqrt(a)) = rsq(a)
  void
-@@ -2337,7 +2876,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2337,7 +2877,9 @@ AlgebraicOpt::visit(BasicBlock *bb)
           break;
        case OP_MIN:
        case OP_MAX:
@@ -1958,7 +1982,7 @@ index f12f68f..1c0e519 100644
           break;
        case OP_SLCT:
           handleSLCT(i);
-@@ -2348,6 +2889,8 @@ AlgebraicOpt::visit(BasicBlock *bb)
+@@ -2348,6 +2890,8 @@ AlgebraicOpt::visit(BasicBlock *bb)
           handleLOGOP(i);
           break;
        case OP_CVT:
@@ -1967,7 +1991,7 @@ index f12f68f..1c0e519 100644
           handleCVT_NEG(i);
           handleCVT_CVT(i);
           if (prog->getTarget()->isOpSupported(OP_EXTBF, TYPE_U32))
-@@ -2721,6 +3264,47 @@ MemoryOpt::reset()
+@@ -2721,6 +3265,47 @@ MemoryOpt::reset()
     }
  }
  
@@ -2015,7 +2039,7 @@ index f12f68f..1c0e519 100644
  bool
  MemoryOpt::combineLd(Record *rec, Instruction *ld)
  {
-@@ -2731,7 +3315,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2731,7 +3316,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     int size = sizeRc + sizeLd;
     int d, j;
  
@@ -2034,7 +2058,7 @@ index f12f68f..1c0e519 100644
         isAccessSupported(ld->getSrc(0)->reg.file, typeOfSize(size)))
        return false;
     // no unaligned loads
-@@ -2741,6 +3335,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+@@ -2741,6 +3336,17 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
     // for compute indirect loads are not guaranteed to be aligned
     if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
        return false;
@@ -2052,7 +2076,7 @@ index f12f68f..1c0e519 100644
  
     assert(sizeRc + sizeLd <= 16 && offRc != offLd);
  
-@@ -3606,7 +4211,7 @@ PostRaLoadPropagation::visit(Instruction *i)
+@@ -3606,7 +4212,7 @@ PostRaLoadPropagation::visit(Instruction *i)
  
  // =============================================================================
  
@@ -2061,7 +2085,7 @@ index f12f68f..1c0e519 100644
  class LocalCSE : public Pass
  {
  private:
-@@ -3614,7 +4219,10 @@ private:
+@@ -3614,7 +4220,12 @@ private:
  
     inline bool tryReplace(Instruction **, Instruction *);
  
@@ -2070,10 +2094,12 @@ index f12f68f..1c0e519 100644
 +   // what they do and read. Each was compared with all of its kind.
 +   static uint64_t key(const Instruction *);
 +   std::unordered_map<uint64_t, std::vector<Instruction *> > seen;
++   // The keys of the others.
++   std::unordered_set<uint64_t> known;
  };
  
  class GlobalCSE : public Pass
-@@ -3623,58 +4231,223 @@ private:
+@@ -3623,58 +4234,223 @@ private:
     virtual bool visit(BasicBlock *);
  };
  
@@ -2337,12 +2363,42 @@ index f12f68f..1c0e519 100644
  
     // NOTE: location of discard only affects tex with liveOnly and quadops
     if (!this->defExists(0) && this->op != OP_DISCARD)
-@@ -3780,6 +4553,38 @@ LocalCSE::tryReplace(Instruction **ptr, Instruction *i)
+@@ -3705,19 +4481,26 @@ Instruction::isResultEqual(const Instruction *that) const
+    if (that->srcExists(s))
+       return false;
+ 
++   return !readsChangingMemory();
++}
++
++// Ounce2NX change: this was the end of isResultEqual.
++bool
++Instruction::readsChangingMemory() const
++{
+    if (op == OP_LOAD || op == OP_VFETCH || op == OP_ATOM) {
+       switch (src(0).getFile()) {
+       case FILE_MEMORY_CONST:
+       case FILE_SHADER_INPUT:
+-         return true;
++         return false;
+       case FILE_SHADER_OUTPUT:
+-         return bb->getProgram()->getType() == Program::TYPE_TESSELLATION_EVAL;
++         return bb->getProgram()->getType() != Program::TYPE_TESSELLATION_EVAL;
+       default:
+-         return false;
++         return true;
+       }
+    }
+ 
+-   return true;
++   return false;
+ }
+ 
+ // pull through common expressions from different in-blocks
+@@ -3780,6 +4563,39 @@ LocalCSE::tryReplace(Instruction **ptr, Instruction *i)
     return true;
  }
  
-+// The same for two instructions with equal results (isResultEqual), none of
-+// whose sources is a register value.
++// The same for two instructions with equal results (isResultEqual).
 +uint64_t
 +LocalCSE::key(const Instruction *i)
 +{
@@ -2357,7 +2413,9 @@ index f12f68f..1c0e519 100644
 +   add(i->subOp);
 +   for (int s = 0; i->srcExists(s); ++s) {
 +      const Value *v = i->getSrc(s);
-+      if (v->asImm()) {
++      if (v->reg.file <= LAST_REGISTER_FILE) {
++         add(v->id);
++      } else if (v->asImm()) {
 +         add(v->reg.data.u64);
 +      } else {
 +         add(v->reg.file);
@@ -2376,7 +2434,15 @@ index f12f68f..1c0e519 100644
  bool
  LocalCSE::visit(BasicBlock *bb)
  {
-@@ -3801,16 +4606,17 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3787,6 +4603,7 @@ LocalCSE::visit(BasicBlock *bb)
+ 
+    do {
+       Instruction *ir, *next;
++      bool phiGone = false;
+ 
+       replaced = 0;
+ 
+@@ -3801,16 +4618,29 @@ LocalCSE::visit(BasicBlock *bb)
  
           next = ir->next;
  
@@ -2384,22 +2450,33 @@ index f12f68f..1c0e519 100644
 -            ops[ir->op].insert(ir);
 -            continue;
 -         }
--
++         if (ir->readsChangingMemory())
++            continue; // equal to none
+ 
           for (s = 0; ir->srcExists(s); ++s)
              if (ir->getSrc(s)->asLValue())
                 if (!src || ir->getSrc(s)->refCount() < src->refCount())
                    src = ir->getSrc(s);
  
++         // Only an instruction with the same key can take the place of ir, so
++         // most need no look at the uses of src, thousands for some values.
++         // A PHI's sources may still change after its turn, when a later one
++         // of the block goes: the rest of them always look then.
++         const uint64_t k = key(ir);
++         const bool phi = ir->op == OP_PHI;
++         const bool first = src && known.insert(k).second && !(phi && phiGone);
 +         if (ir->fixed) {
 +            if (!src)
-+               seen[key(ir)].push_back(ir);
++               seen[k].push_back(ir);
 +            continue;
 +         }
 +
++         if (first)
++            continue;
           if (src) {
              for (Value::UseIterator it = src->uses.begin();
                   it != src->uses.end(); ++it) {
-@@ -3820,21 +4626,17 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3820,21 +4650,20 @@ LocalCSE::visit(BasicBlock *bb)
                       break;
              }
           } else {
@@ -2409,9 +2486,9 @@ index f12f68f..1c0e519 100644
 -               if (tryReplace(&ir, ik))
 -                  break;
 -            }
-+            std::vector<Instruction *> &alike = seen[key(ir)];
-+            for (size_t k = 0; ir && k < alike.size(); ++k)
-+               tryReplace(&ir, alike[k]);
++            std::vector<Instruction *> &alike = seen[k];
++            for (size_t n = 0; ir && n < alike.size(); ++n)
++               tryReplace(&ir, alike[n]);
 +            if (ir)
 +               alike.push_back(ir);
           }
@@ -2419,16 +2496,19 @@ index f12f68f..1c0e519 100644
 -         if (ir)
 -            ops[ir->op].insert(ir);
 -         else
-+         if (!ir)
++         if (!ir) {
              ++replaced;
++            phiGone |= phi;
++         }
        }
 -      for (unsigned int i = 0; i <= OP_LAST; ++i)
 -         ops[i].clear();
 +      seen.clear();
++      known.clear();
  
     } while (replaced);
  
-@@ -3843,6 +4645,573 @@ LocalCSE::visit(BasicBlock *bb)
+@@ -3843,6 +4672,573 @@ LocalCSE::visit(BasicBlock *bb)
  
  // =============================================================================
  
@@ -3002,7 +3082,7 @@ index f12f68f..1c0e519 100644
  // Remove computations of unused values.
  class DeadCodeElim : public Pass
  {
-@@ -4007,13 +5376,77 @@ private:
+@@ -4007,13 +5403,77 @@ private:
     virtual bool visit(BasicBlock *);
  };
  
@@ -3080,7 +3160,7 @@ index f12f68f..1c0e519 100644
        it = it->prev;
     } while (it != a);
     return true;
-@@ -4028,6 +5461,11 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4028,6 +5488,11 @@ PostRADualIssue::visit(BasicBlock *bb)
     for (i = bb->getEntry(); i; i = next) {
        next = i->next;
  
@@ -3092,7 +3172,7 @@ index f12f68f..1c0e519 100644
        if (!next || next->fixed || next->join || next->asFlow() || target->canDualIssue(i, next))
           continue;
  
-@@ -4036,7 +5474,10 @@ PostRADualIssue::visit(BasicBlock *bb)
+@@ -4036,7 +5501,10 @@ PostRADualIssue::visit(BasicBlock *bb)
           if (!check || check->fixed || check->join || check->asFlow())
              break;
  
@@ -3104,7 +3184,7 @@ index f12f68f..1c0e519 100644
              while (check->prev != i)
                 bb->permuteAdjacent(check->prev, check);
              next = check;
-@@ -4063,18 +5504,24 @@ Program::optimizeSSA(int level)
+@@ -4063,18 +5531,24 @@ Program::optimizeSSA(int level)
  {
     RUN_PASS(1, DeadCodeElim, buryAll);
     RUN_PASS(1, CopyPropagation, run);
@@ -3129,7 +3209,7 @@ index f12f68f..1c0e519 100644
     RUN_PASS(0, DeadCodeElim, buryAll);
  
     return true;
-@@ -4085,6 +5532,7 @@ Program::optimizePostRA(int level)
+@@ -4085,6 +5559,7 @@ Program::optimizePostRA(int level)
  {
     RUN_PASS(2, FlatteningPass, run);
     RUN_PASS(2, PostRaLoadPropagation, run);
@@ -3150,7 +3230,7 @@ index 5dcbf3c..3715423 100644
     "FACE",
     "POINT_SIZE",
 diff --git a/mesa-imported/codegen/nv50_ir_ra.cpp b/mesa-imported/codegen/nv50_ir_ra.cpp
-index 6df2664..5bd54b8 100644
+index 6df2664..6e3647d 100644
 --- a/mesa-imported/codegen/nv50_ir_ra.cpp
 +++ b/mesa-imported/codegen/nv50_ir_ra.cpp
 @@ -20,8 +20,10 @@
@@ -3164,7 +3244,16 @@ index 6df2664..5bd54b8 100644
  
  #include <algorithm>
  #include <stack>
-@@ -118,12 +120,41 @@ RegisterSet::reset(DataFile f, bool resetMax)
+@@ -60,6 +62,8 @@ public:
+    void occupy(DataFile f, int32_t reg, unsigned int size);
+    void occupy(const Value *);
+    void occupyMask(DataFile f, int32_t reg, uint8_t mask);
++   void occupyWord(DataFile f, int32_t reg, uint32_t taken);
++   bool hasAll(DataFile f, int32_t reg, uint8_t mask) const;
+    bool isOccupied(DataFile f, int32_t reg, unsigned int size) const;
+    bool testOccupy(const Value *);
+    bool testOccupy(DataFile f, int32_t reg, unsigned int size);
+@@ -118,12 +122,41 @@ RegisterSet::reset(DataFile f, bool resetMax)
        fill[f] = -1;
  }
  
@@ -3206,17 +3295,44 @@ index 6df2664..5bd54b8 100644
        unit[rf] = targ->getFileUnit(f);
        fill[rf] = -1;
        assert(last[rf] < MAX_REGISTER_FILE_SIZE);
-@@ -277,6 +308,9 @@ private:
+@@ -181,12 +214,26 @@ RegisterSet::occupy(const Value *v)
+    occupy(v->reg.file, idToUnits(v), v->reg.size >> unit[v->reg.file]);
+ }
+ 
++bool
++RegisterSet::hasAll(DataFile f, int32_t reg, uint8_t mask) const
++{
++   return bits[f].hasMask(reg & ~31, static_cast<uint32_t>(mask) << (reg % 32));
++}
++
+ void
+ RegisterSet::occupyMask(DataFile f, int32_t reg, uint8_t mask)
+ {
+    bits[f].setMask(reg & ~31, static_cast<uint32_t>(mask) << (reg % 32));
+ }
+ 
++// Marks the registers of a word, as occupy() does for each.
++void
++RegisterSet::occupyWord(DataFile f, int32_t reg, uint32_t taken)
++{
++   bits[f].setMask(reg, taken);
++   fill[f] = MAX2(fill[f], reg + (int32_t)util_last_bit(taken) - 1);
++}
++
+ void
+ RegisterSet::occupy(DataFile f, int32_t reg, unsigned int size)
+ {
+@@ -277,6 +324,9 @@ private:
        void handleScalarTexGM107(TexInstruction *);
  
        std::list<Instruction *> constrList;
 +      // Ounce2NX change: the merges condenseSrcs may give another
-+      // instruction (see there)
-+      std::list<Instruction *> shareMerges;
++      // instruction (see there), by the mergeSourceKey of what they merge
++      std::unordered_map<uint64_t, std::vector<Instruction *> > shareMerges;
  
        const Target *targ;
     };
-@@ -305,6 +339,9 @@ public:
+@@ -305,6 +355,9 @@ public:
     Symbol *assignSlot(const Interval&, const unsigned int size);
     Value *offsetSlot(Value *, const LValue *);
     inline int32_t getStackSize() const { return stackSize; }
@@ -3226,7 +3342,16 @@ index 6df2664..5bd54b8 100644
  
  private:
     Function *func;
-@@ -666,9 +703,11 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
+@@ -346,7 +399,7 @@ RegAlloc::BuildIntervalsPass::addLiveRange(Value *val,
+             val->id, begin, insn->serial, end);
+ 
+    if (begin != end) // empty ranges are only added as hazards for fixed regs
+-      val->livei.extend(begin, end);
++      val->livei.add(begin, end);
+ }
+ 
+ bool
+@@ -666,16 +719,18 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
  
     // remaining live-outs are live until end
     if (bb->getExit()) {
@@ -3241,7 +3366,24 @@ index 6df2664..5bd54b8 100644
     }
  
     for (Instruction *i = bb->getExit(); i && i->op != OP_PHI; i = i->prev) {
-@@ -713,6 +752,10 @@ public:
+       for (int d = 0; i->defExists(d); ++d) {
+          bb->liveSet.clr(i->getDef(d)->id);
+          if (i->getDef(d)->reg.data.id >= 0) // add hazard for fixed regs
+-            i->getDef(d)->livei.extend(i->serial, i->serial);
++            i->getDef(d)->livei.add(i->serial, i->serial);
+       }
+ 
+       for (int s = 0; i->srcExists(s); ++s) {
+@@ -692,7 +747,7 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
+       for (std::deque<ValueDef>::iterator it = func->ins.begin();
+            it != func->ins.end(); ++it) {
+          if (it->get()->reg.data.id >= 0) // add hazard for fixed regs
+-            it->get()->livei.extend(0, 1);
++            it->get()->livei.add(0, 1);
+       }
+    }
+ 
+@@ -713,6 +768,10 @@ public:
  
     bool allocateRegisters(ArrayList& insns);
  
@@ -3252,7 +3394,7 @@ index 6df2664..5bd54b8 100644
     void printNodeInfo() const;
  
  private:
-@@ -723,7 +766,6 @@ private:
+@@ -723,7 +782,6 @@ private:
  
        void init(const RegisterSet&, LValue *);
  
@@ -3260,7 +3402,7 @@ index 6df2664..5bd54b8 100644
        void addRegPreference(RIG_Node *);
  
        inline LValue *getValue() const
-@@ -737,11 +779,6 @@ private:
+@@ -737,11 +795,6 @@ private:
           return ((1 << colors) - 1) << (reg & 7);
        }
  
@@ -3272,7 +3414,7 @@ index 6df2664..5bd54b8 100644
     public:
        uint32_t degree;
        uint16_t degreeLimit; // if deg < degLimit, node is trivially colourable
-@@ -770,19 +807,55 @@ private:
+@@ -770,19 +823,61 @@ private:
     void buildRIG(ArrayList&);
     bool coalesce(ArrayList&);
     bool doCoalesce(ArrayList&, unsigned int mask);
@@ -3323,14 +3465,20 @@ index 6df2664..5bd54b8 100644
 +   };
 +   std::vector<Slim> slim;
 +   void assignReg(RIG_Node *, int32_t reg);
-+   std::vector<int32_t> regOf; // nodes[i].reg while registers are given out
++   // What nodes[i] marks for its neighbours while registers are given out: the
++   // place in occupyByNeighbours' table, or one of the two below.
++   enum { TABLE_COLORS = 8, HAS_NONE = TABLE_COLORS * 256, NOT_IN_TABLE };
++   std::vector<uint16_t> held;
++   std::vector<uint32_t> outside; // the neighbours that are NOT_IN_TABLE
++   int tableColors; // the most registers a node in the table has
 +
 +   void occupyByNeighbours(const RIG_Node *);
++   void occupyByNeighbour(const RIG_Node *, uint32_t);
 +   void checkCompounds(const RIG_Node *, const RIG_Node *);
  
     inline void insertOrderedTail(std::list<RIG_Node *>&, RIG_Node *);
     void checkList(std::list<RIG_Node *>&);
-@@ -801,6 +874,11 @@ private:
+@@ -801,6 +896,11 @@ private:
     Function *func;
     Program *prog;
  
@@ -3342,7 +3490,7 @@ index 6df2664..5bd54b8 100644
     struct RelDegree {
        uint8_t data[17][17];
  
-@@ -846,10 +924,8 @@ GCRA::printNodeInfo() const
+@@ -846,10 +946,8 @@ GCRA::printNodeInfo() const
             nodes[i].weight,
             nodes[i].degree, nodes[i].degreeLimit);
  
@@ -3355,7 +3503,7 @@ index 6df2664..5bd54b8 100644
        INFO("\n");
     }
  }
-@@ -1146,15 +1222,6 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
+@@ -1146,15 +1244,6 @@ GCRA::doCoalesce(ArrayList& insns, unsigned int mask)
     return true;
  }
  
@@ -3371,7 +3519,7 @@ index 6df2664..5bd54b8 100644
  void
  GCRA::RIG_Node::addRegPreference(RIG_Node *node)
  {
-@@ -1163,12 +1230,56 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
+@@ -1163,12 +1252,56 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
  
  GCRA::GCRA(Function *fn, SpillCodeInserter& spill) :
     func(fn),
@@ -3428,7 +3576,7 @@ index 6df2664..5bd54b8 100644
  GCRA::~GCRA()
  {
     if (nodes)
-@@ -1209,7 +1320,9 @@ GCRA::insertOrderedTail(std::list<RIG_Node *>& list, RIG_Node *node)
+@@ -1209,7 +1342,9 @@ GCRA::insertOrderedTail(std::list<RIG_Node *>& list, RIG_Node *node)
  void
  GCRA::buildRIG(ArrayList& insns)
  {
@@ -3439,7 +3587,7 @@ index 6df2664..5bd54b8 100644
  
     for (std::deque<ValueDef>::iterator it = func->ins.begin();
          it != func->ins.end(); ++it)
-@@ -1223,29 +1336,72 @@ GCRA::buildRIG(ArrayList& insns)
+@@ -1223,29 +1358,72 @@ GCRA::buildRIG(ArrayList& insns)
     }
     checkList(values);
  
@@ -3529,7 +3677,7 @@ index 6df2664..5bd54b8 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        RIG_Node *const n = &nodes[i];
        if (!nodes[i].colors || nodes[i].livei.isEmpty())
-@@ -1257,7 +1413,23 @@ GCRA::calculateSpillWeights()
+@@ -1257,7 +1435,23 @@ GCRA::calculateSpillWeights()
        }
        LValue *val = nodes[i].getValue();
  
@@ -3554,7 +3702,7 @@ index 6df2664..5bd54b8 100644
           int rc = 0;
           for (Value::DefIterator it = val->defs.begin();
                it != val->defs.end();
-@@ -1281,46 +1453,45 @@ GCRA::calculateSpillWeights()
+@@ -1281,46 +1475,45 @@ GCRA::calculateSpillWeights()
        printNodeInfo();
  }
  
@@ -3625,7 +3773,7 @@ index 6df2664..5bd54b8 100644
     for (;;) {
        if (!DLLIST_EMPTY(&lo[0])) {
           do {
-@@ -1333,12 +1504,12 @@ GCRA::simplify()
+@@ -1333,12 +1526,12 @@ GCRA::simplify()
        if (!DLLIST_EMPTY(&hi)) {
           RIG_Node *best = hi.next;
           unsigned bestMaxReg = best->maxReg;
@@ -3640,7 +3788,7 @@ index 6df2664..5bd54b8 100644
              if (score < bestScore || it->maxReg > bestMaxReg) {
                 best = it;
                 bestScore = score;
-@@ -1346,8 +1517,30 @@ GCRA::simplify()
+@@ -1346,8 +1539,30 @@ GCRA::simplify()
              }
           }
           if (isinf(bestScore)) {
@@ -3673,35 +3821,80 @@ index 6df2664..5bd54b8 100644
           }
           simplifyNode(best);
        } else {
-@@ -1356,19 +1549,39 @@ GCRA::simplify()
+@@ -1356,31 +1571,97 @@ GCRA::simplify()
     }
  }
  
-+// Marks the registers of the node's neighbours.
++// Marks the registers of the node's neighbours. A value may have thousands, so
++// they are first marked in a table, one line for each number of registers a
++// value can have: no look at one waits for the one before or has a branch.
  void
 -GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
 +GCRA::occupyByNeighbours(const RIG_Node *node)
  {
 -   const RIG_Node *intf = RIG_Node::get(ei);
 +   const uint32_t n = node - nodes;
-+   for (size_t k = neighboursAt[n]; k < neighboursAt[n + 1]; ++k) {
-+      const uint32_t b = neighbours[k];
-+      if (regOf[b] < 0)
-+         continue;
-+      if (slim[n].compound | slim[b].compound)
-+         checkCompounds(node, &nodes[b]);
-+      else
-+         regs.occupy(node->f, regOf[b], slim[b].colors);
-+   }
-+}
++   const uint32_t *const list = neighbours.data() + neighboursAt[n];
++   const size_t count = neighboursAt[n + 1] - neighboursAt[n];
  
 -   if (intf->reg < 0)
--      return;
++   if (slim[n].compound || count < 64) {
++      for (size_t k = 0; k < count; ++k)
++         if (held[list[k]] != HAS_NONE)
++            occupyByNeighbour(node, list[k]);
+       return;
++   }
++
++   uint8_t table[HAS_NONE + 2];
++   memset(table, 0, tableColors * 256);
++   if (outside.size() < count)
++      outside.resize(count);
++   uint32_t *const others = outside.data();
++   size_t m = 0;
++   for (size_t k = 0; k < count; ++k) {
++      const uint32_t b = list[k];
++      const uint16_t at = held[b];
++      table[at] = 1;
++      others[m] = b;
++      m += at == NOT_IN_TABLE;
++   }
++   for (int w = 0; w < 256; w += 32) {
++      uint32_t taken = 0;
++      for (int c = 0; c < tableColors; ++c) {
++         uint32_t firsts = 0;
++         for (int r = 0; r < 32; ++r)
++            firsts |= (uint32_t)table[c * 256 + w + r] << r;
++         for (int i = 0; firsts && i <= c; ++i)
++            taken |= firsts << i;
++      }
++      if (taken)
++         regs.occupyWord(node->f, w, taken);
++   }
++   for (size_t k = 0; k < m; ++k)
++      occupyByNeighbour(node, others[k]);
++}
++
++void
++GCRA::occupyByNeighbour(const RIG_Node *node, uint32_t b)
++{
++   if (slim[node - nodes].compound | slim[b].compound)
++      checkCompounds(node, &nodes[b]);
++   else
++      regs.occupy(node->f, nodes[b].reg, slim[b].colors);
++}
++
 +void
 +GCRA::assignReg(RIG_Node *node, int32_t reg)
 +{
 +   node->reg = reg;
-+   regOf[node - nodes] = reg;
++   const uint32_t n = node - nodes;
++   if (reg < 0)
++      held[n] = HAS_NONE;
++   else if (slim[n].compound || !slim[n].colors ||
++            slim[n].colors > TABLE_COLORS || reg > 255)
++      held[n] = NOT_IN_TABLE;
++   else
++      held[n] = (slim[n].colors - 1) * 256 + reg;
 +}
 +
 +// Two neighbours, one or both of which are made of several values.
@@ -3714,12 +3907,52 @@ index 6df2664..5bd54b8 100644
     const uint8_t intfMask = ((1 << intf->colors) - 1) << (intf->reg & 7);
  
 -   if (vA->compound | vB->compound) {
++   // Ounce2NX change: nothing to find out where another neighbour has all of
++   // these registers already.
++   if (regs.hasAll(node->f, intf->reg & ~7,
++                   intfMask | (vB->compound ? vB->compMask : 0)))
++      return;
++
 +   {
        // NOTE: this only works for >aligned< register tuples !
        for (Value::DefCIterator D = vA->defs.begin(); D != vA->defs.end(); ++D) {
        for (Value::DefCIterator d = vB->defs.begin(); d != vB->defs.end(); ++d) {
-@@ -1400,19 +1613,251 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
-             regs.occupyMask(node->f, intf->reg & ~7, mask);
+          const LValue *vD = (*D)->get()->asLValue();
+          const LValue *vd = (*d)->get()->asLValue();
+ 
+-         if (!vD->livei.overlaps(vd->livei)) {
+-            INFO_DBG(prog->dbgFlags, REG_ALLOC, "(%%%i) X (%%%i): no overlap\n",
+-                     vD->id, vd->id);
+-            continue;
+-         }
+-
+          uint8_t mask = vD->compound ? vD->compMask : ~0;
+          if (vd->compound) {
+             assert(vB->compound);
+@@ -1388,6 +1669,16 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
+          } else {
+             mask &= intfMask;
+          }
++         // Ounce2NX change: the registers first. Where all of them are taken
++         // already, whether the two values overlap changes nothing.
++         if (regs.hasAll(node->f, intf->reg & ~7, mask))
++            continue;
++
++         if (!vD->livei.overlaps(vd->livei)) {
++            INFO_DBG(prog->dbgFlags, REG_ALLOC, "(%%%i) X (%%%i): no overlap\n",
++                     vD->id, vd->id);
++            continue;
++         }
+ 
+          INFO_DBG(prog->dbgFlags, REG_ALLOC,
+                   "(%%%i)%02x X (%%%i)%02x & %02x: $r%i.%02x\n",
+@@ -1396,23 +1687,258 @@ GCRA::checkInterference(const RIG_Node *node, Graph::EdgeIterator& ei)
+                   vd->id,
+                   vd->compound ? vd->compMask : intfMask,
+                   vB->compMask, intf->reg & ~7, mask);
+-         if (mask)
+-            regs.occupyMask(node->f, intf->reg & ~7, mask);
++         regs.occupyMask(node->f, intf->reg & ~7, mask);
        }
        }
 -   } else {
@@ -3968,14 +4201,18 @@ index 6df2664..5bd54b8 100644
  {
     INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nSELECT phase\n");
  
-+   regOf.resize(nodeCount);
-+   for (unsigned int n = 0; n < nodeCount; ++n)
-+      regOf[n] = nodes[n].reg;
++   held.resize(nodeCount);
++   tableColors = 1;
++   for (unsigned int n = 0; n < nodeCount; ++n) {
++      assignReg(&nodes[n], nodes[n].reg);
++      if (slim[n].colors <= TABLE_COLORS)
++         tableColors = MAX2(tableColors, (int)slim[n].colors);
++   }
 +
     while (!stack.empty()) {
        RIG_Node *node = &nodes[stack.top()];
        stack.pop();
-@@ -1422,10 +1867,7 @@ GCRA::selectRegisters()
+@@ -1422,10 +1948,7 @@ GCRA::selectRegisters()
        INFO_DBG(prog->dbgFlags, REG_ALLOC, "\nNODE[%%%i, %u colors]\n",
                 node->getValue()->id, node->colors);
  
@@ -3987,7 +4224,7 @@ index 6df2664..5bd54b8 100644
  
        if (!node->prefRegs.empty()) {
           for (std::list<RIG_Node *>::const_iterator it = node->prefRegs.begin();
-@@ -1433,7 +1875,7 @@ GCRA::selectRegisters()
+@@ -1433,7 +1956,7 @@ GCRA::selectRegisters()
                ++it) {
              if ((*it)->reg >= 0 &&
                  regs.testOccupy(node->f, (*it)->reg, node->colors)) {
@@ -3996,7 +4233,7 @@ index 6df2664..5bd54b8 100644
                 break;
              }
           }
-@@ -1443,9 +1885,12 @@ GCRA::selectRegisters()
+@@ -1443,9 +1966,12 @@ GCRA::selectRegisters()
        LValue *lval = node->getValue();
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
           regs.print(node->f);
@@ -4010,7 +4247,7 @@ index 6df2664..5bd54b8 100644
           lval->compMask = node->getCompMask();
        } else {
           INFO_DBG(prog->dbgFlags, REG_ALLOC, "must spill: %%%i (size %u)\n",
-@@ -1458,6 +1903,8 @@ GCRA::selectRegisters()
+@@ -1458,6 +1984,8 @@ GCRA::selectRegisters()
     }
     if (!mustSpill.empty())
        return false;
@@ -4019,7 +4256,7 @@ index 6df2664..5bd54b8 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        LValue *lval = nodes[i].getValue();
        if (nodes[i].reg >= 0 && nodes[i].colors > 0)
-@@ -1479,6 +1926,9 @@ GCRA::allocateRegisters(ArrayList& insns)
+@@ -1479,6 +2007,9 @@ GCRA::allocateRegisters(ArrayList& insns)
     nodes = new RIG_Node[nodeCount];
     if (!nodes)
        return false;
@@ -4029,7 +4266,7 @@ index 6df2664..5bd54b8 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        LValue *lval = reinterpret_cast<LValue *>(func->allLValues.get(i));
        if (lval) {
-@@ -1534,6 +1984,25 @@ GCRA::allocateRegisters(ArrayList& insns)
+@@ -1534,6 +2065,25 @@ GCRA::allocateRegisters(ArrayList& insns)
        goto out;
  
     ret = selectRegisters();
@@ -4055,7 +4292,7 @@ index 6df2664..5bd54b8 100644
     if (!ret) {
        INFO_DBG(prog->dbgFlags, REG_ALLOC,
                 "selectRegisters failed, inserting spill code ...\n");
-@@ -1567,13 +2036,25 @@ GCRA::cleanup(const bool success)
+@@ -1567,13 +2117,25 @@ GCRA::cleanup(const bool success)
        if (lval->join == lval)
           continue;
  
@@ -4086,7 +4323,7 @@ index 6df2664..5bd54b8 100644
        }
     }
  
-@@ -1584,6 +2065,7 @@ GCRA::cleanup(const bool success)
+@@ -1584,6 +2146,7 @@ GCRA::cleanup(const bool success)
  
     delete[] nodes;
     nodes = NULL;
@@ -4094,7 +4331,7 @@ index 6df2664..5bd54b8 100644
     hi.next = hi.prev = &hi;
     lo[0].next = lo[0].prev = &lo[0];
     lo[1].next = lo[1].prev = &lo[1];
-@@ -1593,6 +2075,38 @@ Symbol *
+@@ -1593,6 +2156,38 @@ Symbol *
  SpillCodeInserter::assignSlot(const Interval &livei, const unsigned int size)
  {
     SpillSlot slot;
@@ -4133,7 +4370,7 @@ index 6df2664..5bd54b8 100644
     int32_t offsetBase = stackSize;
     int32_t offset;
     std::list<SpillSlot>::iterator pos = slots.end(), it = slots.begin();
-@@ -1757,6 +2271,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
+@@ -1757,6 +2352,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
  bool
  SpillCodeInserter::run(const std::list<ValuePair>& lst)
  {
@@ -4151,7 +4388,7 @@ index 6df2664..5bd54b8 100644
     for (std::list<ValuePair>::const_iterator it = lst.begin(); it != lst.end();
          ++it) {
        LValue *lval = it->first->asLValue();
-@@ -1815,8 +2340,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
+@@ -1815,8 +2421,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
        }
  
        for (unordered_set<Instruction *>::const_iterator it = to_del.begin();
@@ -4184,7 +4421,7 @@ index 6df2664..5bd54b8 100644
     }
  
     // TODO: We're not trying to reuse old slots in a potential next iteration.
-@@ -1854,6 +2401,12 @@ RegAlloc::execFunc()
+@@ -1854,6 +2482,12 @@ RegAlloc::execFunc()
  
     unsigned int i, retries;
     bool ret;
@@ -4197,7 +4434,7 @@ index 6df2664..5bd54b8 100644
  
     if (!func->ins.empty()) {
        // Insert a nop at the entry so inputs only used by the first instruction
-@@ -1875,7 +2428,10 @@ RegAlloc::execFunc()
+@@ -1875,7 +2509,10 @@ RegAlloc::execFunc()
        goto out;
  
     // TODO: need to fix up spill slot usage ranges to support > 1 retry
@@ -4209,7 +4446,13 @@ index 6df2664..5bd54b8 100644
        if (retries && (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC))
           INFO("Retry: %i\n", retries);
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
-@@ -1901,6 +2457,10 @@ RegAlloc::execFunc()
+@@ -1898,9 +2535,16 @@ RegAlloc::execFunc()
+       ret = buildIntervals.run(func);
+       if (!ret)
+          break;
++      for (int v = 0; v < func->allLValues.getSize(); ++v)
++         if (LValue *lval = reinterpret_cast<LValue *>(func->allLValues.get(v)))
++            lval->livei.settle();
        ret = gcra.allocateRegisters(insns);
        if (ret)
           break; // success
@@ -4220,7 +4463,7 @@ index 6df2664..5bd54b8 100644
     }
     INFO_DBG(prog->dbgFlags, REG_ALLOC, "RegAlloc done: %i\n", ret);
  
-@@ -1962,6 +2522,7 @@ bool
+@@ -1962,6 +2606,7 @@ bool
  RegAlloc::InsertConstraintsPass::exec(Function *ir)
  {
     constrList.clear();
@@ -4228,7 +4471,7 @@ index 6df2664..5bd54b8 100644
  
     bool ret = run(ir, true, true);
     if (ret)
-@@ -2105,6 +2666,26 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
+@@ -2105,6 +2750,40 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
     constrList.push_back(split);
  }
  
@@ -4252,10 +4495,24 @@ index 6df2664..5bd54b8 100644
 +      ix->reg.data.u64 == iy->reg.data.u64;
 +}
 +
++// The same for two values that are sameMergeSource.
++static uint64_t
++mergeSourceKey(const Value *x)
++{
++   if (x->defs.size() == 1) {
++      const Instruction *dx = x->getInsn();
++      const ImmediateValue *ix = dx && dx->op == OP_MOV && !dx->getPredicate() ?
++         dx->getSrc(0)->asImm() : NULL;
++      if (ix)
++         return ix->reg.data.u64 * 2;
++   }
++   return (uint64_t)(uint32_t)x->id * 2 + 1;
++}
++
  void
  RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
                                                const int a, const int b)
-@@ -2116,6 +2697,39 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2116,6 +2795,43 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
        size += insn->getSrc(s)->reg.size;
     if (!size)
        return;
@@ -4273,9 +4530,13 @@ index 6df2664..5bd54b8 100644
 +   // reads at the same coordinates). A texgrad's gradients are its source 1,
 +   // and its result one definition.
 +   const bool share = !insn->defExists(a);
-+   for (std::list<Instruction *>::iterator it = shareMerges.begin();
-+        share && it != shareMerges.end(); ++it) {
-+      Instruction *m = *it;
++   uint64_t key = size;
++   for (int s = a; share && s <= b; ++s)
++      key = (key ^ mergeSourceKey(insn->getSrc(s))) * 0x9e3779b97f4a7c15ull;
++   static const std::vector<Instruction *> none;
++   const std::vector<Instruction *> &alike = share ? shareMerges[key] : none;
++   for (size_t k = 0; k < alike.size(); ++k) {
++      Instruction *m = alike[k];
 +      if (m->getDef(0)->reg.size != size || !insn->bb->dominatedBy(m->bb))
 +         continue;
 +      int s = a, i = 0;
@@ -4295,12 +4556,12 @@ index 6df2664..5bd54b8 100644
     LValue *lval = new_LValue(func, FILE_GPR);
     lval->reg.size = size;
  
-@@ -2134,6 +2748,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2134,6 +2850,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
     insn->putExtraSources(0, save);
  
     constrList.push_back(merge);
 +   if (share)
-+      shareMerges.push_back(merge);
++      shareMerges[key].push_back(merge);
  }
  
  bool
@@ -5516,6 +5777,26 @@ index 0000000..65d9e64
 +} // namespace nv50_ir
 +
 +#endif // __NV50_IR_SCHED_GM107_H__
+diff --git a/mesa-imported/codegen/nv50_ir_ssa.cpp b/mesa-imported/codegen/nv50_ir_ssa.cpp
+index 3d25ad9..3e7bc69 100644
+--- a/mesa-imported/codegen/nv50_ir_ssa.cpp
++++ b/mesa-imported/codegen/nv50_ir_ssa.cpp
+@@ -437,8 +437,15 @@ bool RenamePass::run()
+ {
+    if (!stack)
+       return false;
++   const int vars = func->allLValues.getSize();
+    search(BasicBlock::get(func->domTree->getRoot()));
+ 
++   // The definitions that are another value's now (ValueDef::setSSA).
++   for (int i = 0; i < vars; ++i) {
++      if (Value *var = reinterpret_cast<Value *>(func->allLValues.get(i)))
++         var->defs.remove_if([var](const ValueDef *d) { return d->get() != var; });
++   }
++
+    return true;
+ }
+ 
 diff --git a/mesa-imported/codegen/nv50_ir_target.h b/mesa-imported/codegen/nv50_ir_target.h
 index afeca14..4d3c70c 100644
 --- a/mesa-imported/codegen/nv50_ir_target.h
@@ -5610,10 +5891,19 @@ index 60134b4..c3ec88a 100644
     { OP_PRESIN, 0x1, 0x1, 0x0, 0x0, 0x1, 0x1 },
     { OP_COS,    0x1, 0x1, 0x0, 0x8, 0x0, 0x0 },
 diff --git a/mesa-imported/codegen/nv50_ir_util.cpp b/mesa-imported/codegen/nv50_ir_util.cpp
-index dc4ebd5..afb9fe3 100644
+index dc4ebd5..8fdd76b 100644
 --- a/mesa-imported/codegen/nv50_ir_util.cpp
 +++ b/mesa-imported/codegen/nv50_ir_util.cpp
-@@ -88,136 +88,150 @@ Stack::moveTo(Stack& that)
+@@ -22,6 +22,8 @@
+ 
+ #include "codegen/nv50_ir_util.h"
+ 
++#include <algorithm>
++
+ namespace nv50_ir {
+ 
+ void DLList::clear()
+@@ -88,136 +90,166 @@ Stack::moveTo(Stack& that)
     this->size = 0;
  }
  
@@ -5714,6 +6004,22 @@ index dc4ebd5..afb9fe3 100644
     return true;
  }
  
++void Interval::settle()
++{
++   if (r.size() < 2)
++      return;
++   std::sort(r.begin(), r.end(),
++             [](const Range &a, const Range &b) { return a.bgn < b.bgn; });
++   size_t n = 0;
++   for (size_t i = 1; i < r.size(); ++i) {
++      if (r[i].bgn <= r[n].end)
++         r[n].end = MAX2(r[n].end, r[i].end);
++      else
++         r[++n] = r[i];
++   }
++   r.resize(n + 1);
++}
++
  bool Interval::contains(int pos) const
  {
 -   for (Range *r = head; r && r->bgn <= pos; r = r->next)
@@ -5835,8 +6141,51 @@ index dc4ebd5..afb9fe3 100644
     INFO("\n");
  }
  
+@@ -226,16 +258,24 @@ BitSet::andNot(const BitSet &set)
+ {
+    assert(data && set.data);
+    assert(size >= set.size);
+-   for (unsigned int i = 0; i < (set.size + 31) / 32; ++i)
+-      data[i] &= ~set.data[i];
++   // Ounce2NX change: plain pointers and a fixed end, so that the compiler
++   // takes several words at a time (here and in the next two).
++   uint32_t *const d = data;
++   const uint32_t *const s = set.data;
++   const unsigned int n = (set.size + 31) / 32;
++   for (unsigned int i = 0; i < n; ++i)
++      d[i] &= ~s[i];
+ }
+ 
+ BitSet& BitSet::operator|=(const BitSet &set)
+ {
+    assert(data && set.data);
+    assert(size >= set.size);
+-   for (unsigned int i = 0; i < (set.size + 31) / 32; ++i)
+-      data[i] |= set.data[i];
++   uint32_t *const d = data;
++   const uint32_t *const s = set.data;
++   const unsigned int n = (set.size + 31) / 32;
++   for (unsigned int i = 0; i < n; ++i)
++      d[i] |= s[i];
+    return *this;
+ }
+ 
+@@ -306,8 +346,11 @@ void BitSet::setOr(BitSet *pA, BitSet *pB)
+    if (!pB) {
+       *this = *pA;
+    } else {
+-      for (unsigned int i = 0; i < (size + 31) / 32; ++i)
+-         data[i] = pA->data[i] | pB->data[i];
++      uint32_t *const d = data;
++      const uint32_t *const a = pA->data, *const b = pB->data;
++      const unsigned int n = (size + 31) / 32;
++      for (unsigned int i = 0; i < n; ++i)
++         d[i] = a[i] | b[i];
+    }
+ }
+ 
 diff --git a/mesa-imported/codegen/nv50_ir_util.h b/mesa-imported/codegen/nv50_ir_util.h
-index d6d5da7..06e0da1 100644
+index d6d5da7..7a4c79f 100644
 --- a/mesa-imported/codegen/nv50_ir_util.h
 +++ b/mesa-imported/codegen/nv50_ir_util.h
 @@ -28,6 +28,7 @@
@@ -5847,7 +6196,7 @@ index d6d5da7..06e0da1 100644
  
  #ifndef NDEBUG
  # include <typeinfo>
-@@ -419,10 +420,15 @@ private:
+@@ -419,21 +420,43 @@ private:
     unsigned int size;
  };
  
@@ -5864,7 +6213,25 @@ index d6d5da7..06e0da1 100644
     Interval(const Interval&);
     ~Interval();
  
-@@ -431,9 +437,9 @@ public:
+    bool extend(int, int);
++
++   // Ounce2NX change: many ranges in any order, then settle() once before the
++   // interval is used: the same as extend() for each. The blocks of a shader
++   // do not come in the order of their positions, so extend() moved half of
++   // a long list for most of them.
++   inline void add(int a, int b)
++   {
++      if (!r.empty() && a <= r.back().end && b >= r.back().bgn) {
++         r.back().bgn = MIN2(r.back().bgn, a);
++         r.back().end = MAX2(r.back().end, b);
++      } else {
++         Range nr = { a, b };
++         r.push_back(nr);
++      }
++   }
++   void settle();
++
+    void insert(const Interval&);
     void unify(Interval&); // clears source interval
     void clear();
  
@@ -5877,7 +6244,7 @@ index d6d5da7..06e0da1 100644
     bool overlaps(const Interval&) const;
     bool contains(int pos) const;
  
-@@ -442,36 +448,17 @@ public:
+@@ -442,36 +465,17 @@ public:
  
     void print() const;
  
@@ -5918,7 +6285,20 @@ index d6d5da7..06e0da1 100644
  };
  
  class BitSet
-@@ -566,6 +553,19 @@ public:
+@@ -515,6 +519,12 @@ public:
+       data[i / 32] |= m;
+    }
+ 
++   inline bool hasMask(unsigned int i, uint32_t m) const
++   {
++      assert(i < size);
++      return (data[i / 32] & m) == m;
++   }
++
+    inline void clr(unsigned int i)
+    {
+       assert(i < size);
+@@ -566,6 +576,19 @@ public:
  
     unsigned int popCount() const;
  
@@ -5938,7 +6318,7 @@ index d6d5da7..06e0da1 100644
     void print() const;
  
  public:
-@@ -576,16 +576,6 @@ private:
+@@ -576,16 +599,6 @@ private:
     unsigned int size;
  };
  
@@ -5956,7 +6336,7 @@ index d6d5da7..06e0da1 100644
  {
  private:
 diff --git a/mesa-imported/glsl/glsl_parser_extras.cpp b/mesa-imported/glsl/glsl_parser_extras.cpp
-index 575e896..8454950 100644
+index 575e896..4048017 100644
 --- a/mesa-imported/glsl/glsl_parser_extras.cpp
 +++ b/mesa-imported/glsl/glsl_parser_extras.cpp
 @@ -2017,6 +2017,7 @@ opt_shader_and_create_symbol_table(struct gl_context *ctx,
@@ -5967,16 +6347,41 @@ index 575e896..8454950 100644
        while (do_common_optimization(shader->ir, false, false, options,
                                      ctx->Const.NativeIntegers))
           ;
-@@ -2174,6 +2175,8 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
+@@ -2174,6 +2175,33 @@ _mesa_glsl_compile_shader(struct gl_context *ctx, struct gl_shader *shader,
  }
  
  } /* extern "C" */
 +unsigned glsl_idle_passes;
 +
++namespace {
++
++/* Ounce2NX change: finds the GLSL_HAS_INSTRUCTIONS kinds of a shader. */
++class kind_visitor : public ir_hierarchical_visitor {
++public:
++   virtual ir_visitor_status visit(ir_variable *ir)
++   {
++      glsl_kinds |= glsl_kind_of(ir);
++      return visit_continue;
++   }
++
++   virtual ir_visitor_status visit_enter(ir_loop *)
++   {
++      glsl_kinds |= GLSL_HAS_LOOP;
++      return visit_continue;
++   }
++
++   virtual ir_visitor_status visit_enter(ir_assignment *)
++   {
++      return visit_continue_with_parent;
++   }
++};
++
++} /* unnamed namespace */
++
  /**
   * Do the set of common optimizations passes
   *
-@@ -2201,6 +2204,11 @@ do_common_optimization(exec_list *ir, bool linked,
+@@ -2201,6 +2229,11 @@ do_common_optimization(exec_list *ir, bool linked,
  {
     const bool debug = false;
     GLboolean progress = GL_FALSE;
@@ -5988,7 +6393,7 @@ index 575e896..8454950 100644
  
  #define OPT(PASS, ...) do {                                             \
        if (debug) {                                                      \
-@@ -2211,8 +2219,13 @@ do_common_optimization(exec_list *ir, bool linked,
+@@ -2211,19 +2244,36 @@ do_common_optimization(exec_list *ir, bool linked,
              _mesa_print_ir(stderr, ir, NULL);                           \
           fprintf(stderr, "GLSL optimization %s: %s progress\n",         \
                   #PASS, opt_progress ? "made" : "no");                  \
@@ -6004,12 +6409,55 @@ index 575e896..8454950 100644
        }                                                                 \
     } while (false)
  
-@@ -2260,10 +2273,12 @@ do_common_optimization(exec_list *ir, bool linked,
-    OPT(optimize_split_arrays, ir, linked);
-    OPT(optimize_redundant_jumps, ir);
+-   OPT(lower_instructions, ir, SUB_TO_ADD_NEG);
++   static const exec_list *last;
++   if (ir != last)
++      glsl_kinds = ~0u;
++   last = ir;
++   if (idle < GLSL_PASSES) {
++      glsl_kinds &= ~GLSL_HAS_INSTRUCTIONS;
++      kind_visitor v;
++      visit_list_elements(&v, ir);
++   }
++#define HAS(KIND) (glsl_kinds & GLSL_HAS_##KIND)
++
++   OPT(HAS(SUB) && lower_instructions, ir, SUB_TO_ADD_NEG);
+ 
+    if (linked) {
+       OPT(do_function_inlining, ir);
+       OPT(do_dead_functions, ir);
+-      OPT(do_structure_splitting, ir);
++      OPT(HAS(RECORD) && do_structure_splitting, ir);
+    }
+-   propagate_invariance(ir);
++   if (idle < GLSL_PASSES)
++      propagate_invariance(ir);
+    OPT(do_if_simplification, ir);
+    OPT(opt_flatten_nested_if_blocks, ir);
+    OPT(opt_conditional_discard, ir);
+@@ -2248,22 +2298,24 @@ do_common_optimization(exec_list *ir, bool linked,
+    else
+       OPT(do_constant_variable_unlinked, ir);
+    OPT(do_constant_folding, ir);
+-   OPT(do_minmax_prune, ir);
++   OPT(HAS(MINMAX) && do_minmax_prune, ir);
+    OPT(do_rebalance_tree, ir);
+    OPT(do_algebraic, ir, native_integers, options);
+    OPT(do_lower_jumps, ir, true, true, options->EmitNoMainReturn,
+        options->EmitNoCont, options->EmitNoLoops);
+-   OPT(do_vec_index_to_swizzle, ir);
+-   OPT(lower_vector_insert, ir, false);
++   OPT(HAS(VECTOR_EXTRACT) && do_vec_index_to_swizzle, ir);
++   OPT(HAS(VECTOR_INSERT) && lower_vector_insert, ir, false);
+    OPT(optimize_swizzles, ir);
+ 
+-   OPT(optimize_split_arrays, ir, linked);
+-   OPT(optimize_redundant_jumps, ir);
++   OPT(HAS(ARRAY) && optimize_split_arrays, ir, linked);
++   OPT(HAS(LOOP) && optimize_redundant_jumps, ir);
  
 -   if (options->MaxUnrollIterations) {
-+   if (options->MaxUnrollIterations && idle < GLSL_PASSES) {
++   if (options->MaxUnrollIterations && idle < GLSL_PASSES && HAS(LOOP)) {
        loop_state *ls = analyze_loop_variables(ir);
        if (ls->loop_found) {
           bool loop_progress = unroll_loops(ir, ls, options);
@@ -6018,11 +6466,145 @@ index 575e896..8454950 100644
           while (loop_progress) {
              loop_progress = false;
              loop_progress |= do_constant_propagation(ir);
+@@ -2292,6 +2344,7 @@ do_common_optimization(exec_list *ir, bool linked,
+       delete ls;
+    }
+ 
++#undef HAS
+ #undef OPT
+ 
+    return progress;
+diff --git a/mesa-imported/glsl/ir.cpp b/mesa-imported/glsl/ir.cpp
+index f5aa1be..c20eacf 100644
+--- a/mesa-imported/glsl/ir.cpp
++++ b/mesa-imported/glsl/ir.cpp
+@@ -22,6 +22,7 @@
+  */
+ #include <string.h>
+ #include "ir.h"
++#include "ir_optimization.h"
+ #include "compiler/glsl_types.h"
+ #include "glsl_parser_extras.h"
+ 
+@@ -191,6 +192,36 @@ ir_assignment::ir_assignment(ir_rvalue *lhs, ir_rvalue *rhs,
+    this->set_lhs(lhs);
+ }
+ 
++unsigned glsl_kinds = GLSL_HAS_EXPRESSIONS | GLSL_HAS_INSTRUCTIONS;
++
++unsigned
++glsl_kind_of(const ir_expression *ir)
++{
++   switch (ir->operation) {
++   case ir_binop_sub:
++      return GLSL_HAS_SUB;
++   case ir_binop_min:
++   case ir_binop_max:
++      return GLSL_HAS_MINMAX;
++   case ir_binop_vector_extract:
++      return GLSL_HAS_VECTOR_EXTRACT;
++   case ir_triop_vector_insert:
++      return GLSL_HAS_VECTOR_INSERT;
++   default:
++      return 0;
++   }
++}
++
++unsigned
++glsl_kind_of(const ir_variable *ir)
++{
++   if (!ir->type) /* gets its type later */
++      return GLSL_HAS_ARRAY | GLSL_HAS_RECORD;
++   if (ir->type->is_array() || ir->type->is_matrix())
++      return GLSL_HAS_ARRAY;
++   return ir->type->is_record() ? GLSL_HAS_RECORD : 0;
++}
++
+ ir_expression::ir_expression(int op, const struct glsl_type *type,
+ 			     ir_rvalue *op0, ir_rvalue *op1,
+ 			     ir_rvalue *op2, ir_rvalue *op3)
+@@ -198,6 +229,7 @@ ir_expression::ir_expression(int op, const struct glsl_type *type,
+ {
+    this->type = type;
+    this->operation = ir_expression_operation(op);
++   glsl_kinds |= glsl_kind_of(this);
+    this->operands[0] = op0;
+    this->operands[1] = op1;
+    this->operands[2] = op2;
+@@ -219,6 +251,7 @@ ir_expression::ir_expression(int op, ir_rvalue *op0)
+    : ir_rvalue(ir_type_expression)
+ {
+    this->operation = ir_expression_operation(op);
++   glsl_kinds |= glsl_kind_of(this);
+    this->operands[0] = op0;
+    this->operands[1] = NULL;
+    this->operands[2] = NULL;
+@@ -426,6 +459,7 @@ ir_expression::ir_expression(int op, ir_rvalue *op0, ir_rvalue *op1)
+    : ir_rvalue(ir_type_expression)
+ {
+    this->operation = ir_expression_operation(op);
++   glsl_kinds |= glsl_kind_of(this);
+    this->operands[0] = op0;
+    this->operands[1] = op1;
+    this->operands[2] = NULL;
+@@ -523,6 +557,7 @@ ir_expression::ir_expression(int op, ir_rvalue *op0, ir_rvalue *op1,
+    : ir_rvalue(ir_type_expression)
+ {
+    this->operation = ir_expression_operation(op);
++   glsl_kinds |= glsl_kind_of(this);
+    this->operands[0] = op0;
+    this->operands[1] = op1;
+    this->operands[2] = op2;
+@@ -1367,6 +1402,7 @@ ir_constant::is_uint16_constant() const
+ ir_loop::ir_loop()
+    : ir_instruction(ir_type_loop)
+ {
++   glsl_kinds |= GLSL_HAS_LOOP;
+ }
+ 
+ 
+@@ -1683,6 +1719,8 @@ ir_swizzle::variable_referenced() const
+ 
+ bool ir_variable::temporaries_allocate_names = false;
+ 
++unsigned ir_variable::last_note_owner = 0;
++
+ const char ir_variable::tmp_name[] = "compiler_temp";
+ 
+ ir_variable::ir_variable(const struct glsl_type *type, const char *name,
+@@ -1690,6 +1728,9 @@ ir_variable::ir_variable(const struct glsl_type *type, const char *name,
+    : ir_instruction(ir_type_variable)
+ {
+    this->type = type;
++   glsl_kinds |= glsl_kind_of(this);
++   this->note = NULL;
++   this->note_owner = 0;
+ 
+    if (mode == ir_var_temporary && !ir_variable::temporaries_allocate_names)
+       name = NULL;
+diff --git a/mesa-imported/glsl/ir.h b/mesa-imported/glsl/ir.h
+index 8b32ed8..a4e5233 100644
+--- a/mesa-imported/glsl/ir.h
++++ b/mesa-imported/glsl/ir.h
+@@ -1054,6 +1054,13 @@ public:
+     * okay since it will only be set true while debugging.
+     */
+    static bool temporaries_allocate_names;
++
++   /* Ounce2NX change: the note of the pass that runs, see
++    * ir_variable_notes.h.
++    */
++   void *note;
++   unsigned note_owner;
++   static unsigned last_note_owner;
+ };
+ 
+ /**
 diff --git a/mesa-imported/glsl/ir_optimization.h b/mesa-imported/glsl/ir_optimization.h
-index ef68b93..f4e4eb7 100644
+index ef68b93..c6fe4fe 100644
 --- a/mesa-imported/glsl/ir_optimization.h
 +++ b/mesa-imported/glsl/ir_optimization.h
-@@ -89,6 +89,12 @@ enum lower_packing_builtins_op {
+@@ -89,6 +89,33 @@ enum lower_packing_builtins_op {
     LOWER_PACK_USE_BFE                   = 0x0800,
  };
  
@@ -6032,9 +6614,318 @@ index ef68b93..f4e4eb7 100644
 +extern unsigned glsl_idle_passes;
 +#define GLSL_PASSES 24
 +
++/* Ounce2NX change: what the shader may hold of the things some passes look for
++ * and nothing else: a pass whose kind is not there is left out. The
++ * constructors in ir.cpp add to it. do_common_optimization and
++ * lower_instructions, which looks at each expression anyway, find out what is
++ * left.
++ */
++enum glsl_kind {
++   GLSL_HAS_SUB            = 0x01, /* expressions */
++   GLSL_HAS_MINMAX         = 0x02,
++   GLSL_HAS_VECTOR_EXTRACT = 0x04,
++   GLSL_HAS_VECTOR_INSERT  = 0x08,
++   GLSL_HAS_EXPRESSIONS    = 0x0f,
++   GLSL_HAS_LOOP           = 0x10, /* instructions */
++   GLSL_HAS_ARRAY          = 0x20, /* a variable, also a matrix */
++   GLSL_HAS_RECORD         = 0x40,
++   GLSL_HAS_INSTRUCTIONS   = 0x70,
++};
++extern unsigned glsl_kinds;
++unsigned glsl_kind_of(const ir_expression *ir);
++unsigned glsl_kind_of(const ir_variable *ir);
++
  bool do_common_optimization(exec_list *ir, bool linked,
  			    bool uniform_locations_assigned,
                              const struct gl_shader_compiler_options *options,
+diff --git a/mesa-imported/glsl/ir_variable_notes.h b/mesa-imported/glsl/ir_variable_notes.h
+new file mode 100644
+index 0000000..09153ea
+--- /dev/null
++++ b/mesa-imported/glsl/ir_variable_notes.h
+@@ -0,0 +1,147 @@
++/* Ounce2NX: what an optimization pass knows about each variable.
++ *
++ * The passes looked every variable up in a hash table, once for each of its
++ * uses. Here the variable itself points to the pass's note about it.
++ */
++
++#ifndef GLSL_IR_VARIABLE_NOTES_H
++#define GLSL_IR_VARIABLE_NOTES_H
++
++#include <string.h>
++
++#include "ir.h"
++
++/**
++ * One note of type T for each variable. The variable has room for one: of two
++ * of these in use at the same time, each would lose the other's.
++ */
++template <class T>
++class ir_variable_notes {
++public:
++   ir_variable_notes() : owner(++ir_variable::last_note_owner) {}
++
++   T *get(const ir_variable *var) const
++   {
++      return var->note_owner == owner ? (T *) var->note : NULL;
++   }
++
++   void set(ir_variable *var, T *note)
++   {
++      var->note_owner = owner;
++      var->note = note;
++   }
++
++   void clear() { owner = ++ir_variable::last_note_owner; }
++
++private:
++   unsigned owner;
++};
++
++/**
++ * Facts about variables, block by block: a block inside another starts with
++ * the facts of the outer one, and what it changes is gone at its end. T is
++ * plain data, all zero where nothing is known.
++ */
++template <class T>
++class ir_block_facts {
++public:
++   struct fact : public T {
++      ir_variable *var;
++      fact *outer;      /* the variable's fact in a block around this one */
++      fact *next;       /* in the same block */
++      unsigned depth;
++      unsigned killed;  /* the channels this block wrote */
++   };
++
++   struct block {
++      fact *facts;
++      unsigned depth;
++      unsigned floor;   /* facts of blocks above this depth do not hold */
++   };
++
++   explicit ir_block_facts(void *lin_ctx) : lin_ctx(lin_ctx), unused(NULL)
++   {
++      memset(&now, 0, sizeof(now));
++   }
++
++   /** What is known about a variable here, or NULL. */
++   const T *find(const ir_variable *var) const
++   {
++      const fact *f = notes.get(var);
++      return f && f->depth >= now.floor ? f : NULL;
++   }
++
++   /** The variable's fact in this block, to be written. */
++   fact *change(ir_variable *var)
++   {
++      fact *known = notes.get(var);
++      if (known && known->depth == now.depth)
++         return known;
++
++      fact *f = unused;
++      if (f)
++         unused = f->next;
++      else
++         f = (fact *) linear_alloc_child(lin_ctx, sizeof(fact));
++
++      if (known && known->depth >= now.floor)
++         *(T *) f = *known;
++      else
++         memset((T *) f, 0, sizeof(T));
++      f->var = var;
++      f->outer = known;
++      f->depth = now.depth;
++      f->killed = 0;
++      f->next = now.facts;
++      now.facts = f;
++      notes.set(var, f);
++      return f;
++   }
++
++   /** Nothing is known from here on. */
++   void forget_all()
++   {
++      for (fact *f = now.facts; f; f = f->next)
++         memset((T *) f, 0, sizeof(T));
++      now.floor = now.depth;
++   }
++
++   /** Starts a block inside this one; keep: with the facts known here. */
++   block open(bool keep)
++   {
++      const block outer = now;
++      now.facts = NULL;
++      now.depth = outer.depth + 1;
++      if (!keep)
++         now.floor = now.depth;
++      return outer;
++   }
++
++   /** Ends the block. Its facts, for what it killed, until release(). */
++   fact *close(const block &outer)
++   {
++      fact *facts = now.facts;
++      for (fact *f = facts; f; f = f->next)
++         notes.set(f->var, f->outer);
++      now = outer;
++      return facts;
++   }
++
++   void release(fact *facts)
++   {
++      while (facts) {
++         fact *next = facts->next;
++         facts->next = unused;
++         unused = facts;
++         facts = next;
++      }
++   }
++
++private:
++   ir_variable_notes<fact> notes;
++   block now;
++   void *lin_ctx;
++   fact *unused;
++};
++
++#endif
+diff --git a/mesa-imported/glsl/ir_variable_refcount.cpp b/mesa-imported/glsl/ir_variable_refcount.cpp
+index 47e9d0c..d998b37 100644
+--- a/mesa-imported/glsl/ir_variable_refcount.cpp
++++ b/mesa-imported/glsl/ir_variable_refcount.cpp
+@@ -33,40 +33,25 @@
+ #include "ir_visitor.h"
+ #include "ir_variable_refcount.h"
+ #include "compiler/glsl_types.h"
+-#include "util/hash_table.h"
+ 
+ ir_variable_refcount_visitor::ir_variable_refcount_visitor()
+ {
+    this->mem_ctx = ralloc_context(NULL);
+-   this->ht = _mesa_pointer_hash_table_create(NULL);
+-}
+-
+-static void
+-free_entry(struct hash_entry *entry)
+-{
+-   ir_variable_refcount_entry *ivre = (ir_variable_refcount_entry *) entry->data;
+-
+-   /* Free assignment list */
+-   exec_node *n;
+-   while ((n = ivre->assign_list.pop_head()) != NULL) {
+-      struct assignment_entry *assignment_entry =
+-         exec_node_data(struct assignment_entry, n, link);
+-      free(assignment_entry);
+-   }
+-
+-   delete ivre;
++   this->lin_ctx = linear_alloc_parent(this->mem_ctx, 0);
++   this->entries = NULL;
++   this->last_entry = &this->entries;
+ }
+ 
+ ir_variable_refcount_visitor::~ir_variable_refcount_visitor()
+ {
+    ralloc_free(this->mem_ctx);
+-   _mesa_hash_table_destroy(this->ht, free_entry);
+ }
+ 
+ // constructor
+ ir_variable_refcount_entry::ir_variable_refcount_entry(ir_variable *var)
+ {
+    this->var = var;
++   next = NULL;
+    assigned_count = 0;
+    declaration = false;
+    referenced_count = 0;
+@@ -78,13 +63,14 @@ ir_variable_refcount_visitor::get_variable_entry(ir_variable *var)
+ {
+    assert(var);
+ 
+-   struct hash_entry *e = _mesa_hash_table_search(this->ht, var);
+-   if (e)
+-      return (ir_variable_refcount_entry *)e->data;
++   ir_variable_refcount_entry *entry = notes.get(var);
++   if (entry)
++      return entry;
+ 
+-   ir_variable_refcount_entry *entry = new ir_variable_refcount_entry(var);
+-   assert(entry->referenced_count == 0);
+-   _mesa_hash_table_insert(this->ht, var, entry);
++   entry = new(this->lin_ctx) ir_variable_refcount_entry(var);
++   *this->last_entry = entry;
++   this->last_entry = &entry->next;
++   notes.set(var, entry);
+ 
+    return entry;
+ }
+@@ -142,7 +128,7 @@ ir_variable_refcount_visitor::visit_leave(ir_assignment *ir)
+       assert(entry->referenced_count >= entry->assigned_count);
+       if (entry->referenced_count == entry->assigned_count) {
+          struct assignment_entry *assignment_entry =
+-            (struct assignment_entry *)calloc(1, sizeof(*assignment_entry));
++            new(this->lin_ctx) struct assignment_entry;
+          assignment_entry->assign = ir;
+          entry->assign_list.push_head(&assignment_entry->link);
+       }
+diff --git a/mesa-imported/glsl/ir_variable_refcount.h b/mesa-imported/glsl/ir_variable_refcount.h
+index 4a90f08..97dc1b7 100644
+--- a/mesa-imported/glsl/ir_variable_refcount.h
++++ b/mesa-imported/glsl/ir_variable_refcount.h
+@@ -35,8 +35,11 @@
+ #include "ir.h"
+ #include "ir_visitor.h"
+ #include "compiler/glsl_types.h"
++#include "ir_variable_notes.h"
+ 
+ struct assignment_entry {
++   DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(assignment_entry)
++
+    exec_node link;
+    ir_assignment *assign;
+ };
+@@ -44,9 +47,13 @@ struct assignment_entry {
+ class ir_variable_refcount_entry
+ {
+ public:
++   DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(ir_variable_refcount_entry)
++
+    ir_variable_refcount_entry(ir_variable *var);
+ 
+-   ir_variable *var; /* The key: the variable's pointer. */
++   ir_variable *var;
++
++   ir_variable_refcount_entry *next; /* in the visitor's list */
+ 
+    /**
+     * List of assignments to the variable, if any.
+@@ -76,16 +83,21 @@ public:
+    virtual ir_visitor_status visit_leave(ir_assignment *);
+ 
+    /**
+-    * Find variable in the hash table, and insert it if not present
++    * Find the variable's entry, and make it if not present
+     */
+    ir_variable_refcount_entry *get_variable_entry(ir_variable *var);
+ 
+    /**
+-    * Hash table mapping ir_variable to ir_variable_refcount_entry.
++    * Every entry, and the last one. They live as long as the visitor.
+     */
+-   struct hash_table *ht;
++   ir_variable_refcount_entry *entries;
++   ir_variable_refcount_entry **last_entry;
+ 
+    void *mem_ctx;
++   void *lin_ctx;
++
++private:
++   ir_variable_notes<ir_variable_refcount_entry> notes;
+ };
+ 
+ #endif /* GLSL_IR_VARIABLE_REFCOUNT_H */
 diff --git a/mesa-imported/glsl/linker.cpp b/mesa-imported/glsl/linker.cpp
 index 116f605..2048b30 100644
 --- a/mesa-imported/glsl/linker.cpp
@@ -6047,6 +6938,46 @@ index 116f605..2048b30 100644
           while (do_common_optimization(ir, true, false,
                                         &ctx->Const.ShaderCompilerOptions[stage],
                                         ctx->Const.NativeIntegers))
+diff --git a/mesa-imported/glsl/lower_instructions.cpp b/mesa-imported/glsl/lower_instructions.cpp
+index 91f71b3..7eb6540 100644
+--- a/mesa-imported/glsl/lower_instructions.cpp
++++ b/mesa-imported/glsl/lower_instructions.cpp
+@@ -131,11 +131,12 @@ namespace {
+ class lower_instructions_visitor : public ir_hierarchical_visitor {
+ public:
+    lower_instructions_visitor(unsigned lower)
+-      : progress(false), lower(lower) { }
++      : progress(false), kinds(0), lower(lower) { }
+ 
+    ir_visitor_status visit_leave(ir_expression *);
+ 
+    bool progress;
++   unsigned kinds;
+ 
+ private:
+    unsigned lower; /** Bitfield of which operations to lower */
+@@ -185,7 +186,13 @@ lower_instructions(exec_list *instructions, unsigned what_to_lower)
+ {
+    lower_instructions_visitor v(what_to_lower);
+ 
++   /* Ounce2NX change: see glsl_kinds. Each operation lowered to additions is
++    * gone then; the others may turn into anything in place.
++    */
++   glsl_kinds &= ~GLSL_HAS_EXPRESSIONS;
+    visit_list_elements(&v, instructions);
++   glsl_kinds |= what_to_lower == SUB_TO_ADD_NEG ? v.kinds & ~GLSL_HAS_SUB
++                                                 : GLSL_HAS_EXPRESSIONS;
+    return v.progress;
+ }
+ 
+@@ -1669,6 +1676,7 @@ lower_instructions_visitor::sqrt_to_abs_sqrt(ir_expression *ir)
+ ir_visitor_status
+ lower_instructions_visitor::visit_leave(ir_expression *ir)
+ {
++   this->kinds |= glsl_kind_of(ir);
+    switch (ir->operation) {
+    case ir_binop_dot:
+       if (ir->operands[0]->type->is_double())
 diff --git a/mesa-imported/glsl/opt_algebraic.cpp b/mesa-imported/glsl/opt_algebraic.cpp
 index ff4be26..a83eb46 100644
 --- a/mesa-imported/glsl/opt_algebraic.cpp
@@ -6070,8 +7001,1240 @@ index ff4be26..a83eb46 100644
        case ir_binop_equal:   new_op = ir_binop_nequal;  break;
        case ir_binop_nequal:  new_op = ir_binop_equal;   break;
        case ir_binop_all_equal:   new_op = ir_binop_any_nequal;  break;
+diff --git a/mesa-imported/glsl/opt_conditional_discard.cpp b/mesa-imported/glsl/opt_conditional_discard.cpp
+index 6d8a234..b2052aa 100644
+--- a/mesa-imported/glsl/opt_conditional_discard.cpp
++++ b/mesa-imported/glsl/opt_conditional_discard.cpp
+@@ -46,6 +46,7 @@ public:
+    }
+ 
+    ir_visitor_status visit_leave(ir_if *);
++   ir_visitor_status visit_enter(ir_assignment *);
+ 
+    bool progress;
+ };
+@@ -60,6 +61,14 @@ opt_conditional_discard(exec_list *instructions)
+    return v.progress;
+ }
+ 
++/* Ounce2NX change: an assignment holds no "if".
++ */
++ir_visitor_status
++opt_conditional_discard_visitor::visit_enter(ir_assignment *)
++{
++   return visit_continue_with_parent;
++}
++
+ ir_visitor_status
+ opt_conditional_discard_visitor::visit_leave(ir_if *ir)
+ {
+diff --git a/mesa-imported/glsl/opt_constant_propagation.cpp b/mesa-imported/glsl/opt_constant_propagation.cpp
+index cc57c48..a607c1e 100644
+--- a/mesa-imported/glsl/opt_constant_propagation.cpp
++++ b/mesa-imported/glsl/opt_constant_propagation.cpp
+@@ -40,57 +40,30 @@
+ #include "ir_basic_block.h"
+ #include "ir_optimization.h"
+ #include "compiler/glsl_types.h"
+-#include "util/hash_table.h"
++#include "ir_variable_notes.h"
+ 
+ namespace {
+ 
+-class acp_entry : public exec_node
++/* Ounce2NX change: what is known about a variable is a note in it, a block's
++ * own on top of the outer ones. It was a list, searched for each use of a
++ * variable and copied for each block.
++ */
++struct acp_entry
+ {
+-public:
+-   /* override operator new from exec_node */
+-   DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(acp_entry)
+-
+-   acp_entry(ir_variable *var, unsigned write_mask, ir_constant *constant)
+-   {
+-      assert(var);
+-      assert(constant);
+-      this->var = var;
+-      this->write_mask = write_mask;
+-      this->constant = constant;
+-      this->initial_values = write_mask;
+-   }
+-
+-   acp_entry(const acp_entry *src)
+-   {
+-      this->var = src->var;
+-      this->write_mask = src->write_mask;
+-      this->constant = src->constant;
+-      this->initial_values = src->initial_values;
+-   }
+-
+-   ir_variable *var;
+-   ir_constant *constant;
+-   unsigned write_mask;
+-
+-   /** Mask of values initially available in the constant. */
+-   unsigned initial_values;
++   /* For each channel the constant it holds a component of, or NULL. */
++   ir_constant *constant[4];
++   unsigned char component[4];
+ };
+ 
++typedef ir_block_facts<acp_entry> constant_facts;
+ 
+ class ir_constant_propagation_visitor : public ir_rvalue_visitor {
+ public:
+-   ir_constant_propagation_visitor()
++   explicit ir_constant_propagation_visitor(void *lin_ctx)
++      : acp(lin_ctx)
+    {
+       progress = false;
+       killed_all = false;
+-      mem_ctx = ralloc_context(0);
+-      this->lin_ctx = linear_alloc_parent(this->mem_ctx, 0);
+-      this->acp = new(mem_ctx) exec_list;
+-      this->kills = _mesa_pointer_hash_table_create(mem_ctx);
+-   }
+-   ~ir_constant_propagation_visitor()
+-   {
+-      ralloc_free(mem_ctx);
+    }
+ 
+    virtual ir_visitor_status visit_enter(class ir_loop *);
+@@ -104,24 +77,17 @@ public:
+    void constant_folding(ir_rvalue **rvalue);
+    void constant_propagation(ir_rvalue **rvalue);
+    void kill(ir_variable *ir, unsigned write_mask);
+-   void handle_if_block(exec_list *instructions, hash_table *kills, bool *killed_all);
++   void kill_killed(const constant_facts::fact *inner);
++   constant_facts::fact *handle_block(exec_list *instructions, bool keep_acp, bool *killed_all);
+    void handle_loop(class ir_loop *, bool keep_acp);
+    void handle_rvalue(ir_rvalue **rvalue);
+ 
+-   /** List of acp_entry: The available constants to propagate */
+-   exec_list *acp;
+-
+-   /**
+-    * Hash table of killed entries: maps variables to the mask of killed channels.
+-    */
+-   hash_table *kills;
++   /** The available constants to propagate */
++   constant_facts acp;
+ 
+    bool progress;
+ 
+    bool killed_all;
+-
+-   void *mem_ctx;
+-   void *lin_ctx;
+ };
+ 
+ 
+@@ -167,12 +133,15 @@ ir_constant_propagation_visitor::constant_propagation(ir_rvalue **rvalue) {
+ 	 return;
+    }
+ 
++   const acp_entry *const found = acp.find(deref->var);
++   if (!found)
++      return;
++
+    ir_constant_data data;
+    memset(&data, 0, sizeof(data));
+ 
+    for (unsigned int i = 0; i < type->components(); i++) {
+       int channel;
+-      acp_entry *found = NULL;
+ 
+       if (swiz) {
+ 	 switch (i) {
+@@ -186,45 +155,32 @@ ir_constant_propagation_visitor::constant_propagation(ir_rvalue **rvalue) {
+ 	 channel = i;
+       }
+ 
+-      foreach_in_list(acp_entry, entry, this->acp) {
+-	 if (entry->var == deref->var && entry->write_mask & (1 << channel)) {
+-	    found = entry;
+-	    break;
+-	 }
+-      }
+-
+-      if (!found)
++      const ir_constant *const constant = found->constant[channel];
++      if (!constant)
+ 	 return;
+-
+-      int rhs_channel = 0;
+-      for (int j = 0; j < 4; j++) {
+-	 if (j == channel)
+-	    break;
+-	 if (found->initial_values & (1 << j))
+-	    rhs_channel++;
+-      }
++      const int rhs_channel = found->component[channel];
+ 
+       switch (type->base_type) {
+       case GLSL_TYPE_FLOAT:
+-	 data.f[i] = found->constant->value.f[rhs_channel];
++	 data.f[i] = constant->value.f[rhs_channel];
+ 	 break;
+       case GLSL_TYPE_DOUBLE:
+-	 data.d[i] = found->constant->value.d[rhs_channel];
++	 data.d[i] = constant->value.d[rhs_channel];
+ 	 break;
+       case GLSL_TYPE_INT:
+-	 data.i[i] = found->constant->value.i[rhs_channel];
++	 data.i[i] = constant->value.i[rhs_channel];
+ 	 break;
+       case GLSL_TYPE_UINT:
+-	 data.u[i] = found->constant->value.u[rhs_channel];
++	 data.u[i] = constant->value.u[rhs_channel];
+ 	 break;
+       case GLSL_TYPE_BOOL:
+-	 data.b[i] = found->constant->value.b[rhs_channel];
++	 data.b[i] = constant->value.b[rhs_channel];
+ 	 break;
+       case GLSL_TYPE_UINT64:
+-	 data.u64[i] = found->constant->value.u64[rhs_channel];
++	 data.u64[i] = constant->value.u64[rhs_channel];
+ 	 break;
+       case GLSL_TYPE_INT64:
+-	 data.i64[i] = found->constant->value.i64[rhs_channel];
++	 data.i64[i] = constant->value.i64[rhs_channel];
+ 	 break;
+       default:
+ 	 assert(!"not reached");
+@@ -250,19 +206,8 @@ ir_constant_propagation_visitor::visit_enter(ir_function_signature *ir)
+     * block.  Any instructions at global scope will be shuffled into
+     * main() at link time, so they're irrelevant to us.
+     */
+-   exec_list *orig_acp = this->acp;
+-   hash_table *orig_kills = this->kills;
+-   bool orig_killed_all = this->killed_all;
+-
+-   this->acp = new(mem_ctx) exec_list;
+-   this->kills = _mesa_pointer_hash_table_create(mem_ctx);
+-   this->killed_all = false;
+-
+-   visit_list_elements(this, &ir->body);
+-
+-   this->kills = orig_kills;
+-   this->acp = orig_acp;
+-   this->killed_all = orig_killed_all;
++   bool body_killed_all;
++   acp.release(handle_block(&ir->body, false, &body_killed_all));
+ 
+    return visit_continue_with_parent;
+ }
+@@ -330,34 +275,38 @@ ir_constant_propagation_visitor::visit_enter(ir_call *ir)
+    /* Since we're unlinked, we don't (necssarily) know the side effects of
+     * this call.  So kill all copies.
+     */
+-   acp->make_empty();
++   acp.forget_all();
+    this->killed_all = true;
+ 
+    return visit_continue_with_parent;
+ }
+ 
+-void
+-ir_constant_propagation_visitor::handle_if_block(exec_list *instructions, hash_table *kills, bool *killed_all)
++/* Visits a block. Its facts are what it killed: the caller kills them too
++ * (unless the code after it does not see them) and releases the list.
++ */
++constant_facts::fact *
++ir_constant_propagation_visitor::handle_block(exec_list *instructions, bool keep_acp, bool *killed_all)
+ {
+-   exec_list *orig_acp = this->acp;
+-   hash_table *orig_kills = this->kills;
+    bool orig_killed_all = this->killed_all;
+-
+-   this->acp = new(mem_ctx) exec_list;
+-   this->kills = kills;
+    this->killed_all = false;
+ 
+-   /* Populate the initial acp with a constant of the original */
+-   foreach_in_list(acp_entry, a, orig_acp) {
+-      this->acp->push_tail(new(this->lin_ctx) acp_entry(a));
+-   }
+-
++   const constant_facts::block outer = acp.open(keep_acp);
+    visit_list_elements(this, instructions);
++   constant_facts::fact *facts = acp.close(outer);
+ 
+    *killed_all = this->killed_all;
+-   this->kills = orig_kills;
+-   this->acp = orig_acp;
+    this->killed_all = orig_killed_all;
++   return facts;
++}
++
++/* The variables an inner block killed. */
++void
++ir_constant_propagation_visitor::kill_killed(const constant_facts::fact *inner)
++{
++   for (; inner; inner = inner->next) {
++      if (inner->killed)
++         kill(inner->var, inner->killed);
++   }
+ }
+ 
+ ir_visitor_status
+@@ -366,58 +315,39 @@ ir_constant_propagation_visitor::visit_enter(ir_if *ir)
+    ir->condition->accept(this);
+    handle_rvalue(&ir->condition);
+ 
+-   hash_table *new_kills = _mesa_pointer_hash_table_create(mem_ctx);
+-   bool then_killed_all = false;
+-   bool else_killed_all = false;
+-
+-   handle_if_block(&ir->then_instructions, new_kills, &then_killed_all);
+-   handle_if_block(&ir->else_instructions, new_kills, &else_killed_all);
++   bool then_killed_all, else_killed_all;
++   constant_facts::fact *then_facts =
++      handle_block(&ir->then_instructions, true, &then_killed_all);
++   constant_facts::fact *else_facts =
++      handle_block(&ir->else_instructions, true, &else_killed_all);
+ 
+    if (then_killed_all || else_killed_all) {
+-      acp->make_empty();
++      acp.forget_all();
+       killed_all = true;
+    } else {
+-      hash_table_foreach(new_kills, htk)
+-         kill((ir_variable *) htk->key, (uintptr_t) htk->data);
++      kill_killed(then_facts);
++      kill_killed(else_facts);
+    }
++   acp.release(then_facts);
++   acp.release(else_facts);
+ 
+-   _mesa_hash_table_destroy(new_kills, NULL);
+-
+-   /* handle_if_block() already descended into the children. */
++   /* handle_block() already descended into the children. */
+    return visit_continue_with_parent;
+ }
+ 
+ void
+ ir_constant_propagation_visitor::handle_loop(ir_loop *ir, bool keep_acp)
+ {
+-   exec_list *orig_acp = this->acp;
+-   hash_table *orig_kills = this->kills;
+-   bool orig_killed_all = this->killed_all;
++   bool body_killed_all;
++   constant_facts::fact *facts =
++      handle_block(&ir->body_instructions, keep_acp, &body_killed_all);
+ 
+-   this->acp = new(mem_ctx) exec_list;
+-   this->kills = _mesa_pointer_hash_table_create(mem_ctx);
+-   this->killed_all = false;
+-
+-   if (keep_acp) {
+-      foreach_in_list(acp_entry, a, orig_acp) {
+-         this->acp->push_tail(new(this->lin_ctx) acp_entry(a));
+-      }
+-   }
+-
+-   visit_list_elements(this, &ir->body_instructions);
+-
+-   if (this->killed_all) {
+-      orig_acp->make_empty();
+-   }
+-
+-   hash_table *new_kills = this->kills;
+-   this->kills = orig_kills;
+-   this->acp = orig_acp;
+-   this->killed_all = this->killed_all || orig_killed_all;
+-
+-   hash_table_foreach(new_kills, htk) {
+-      kill((ir_variable *) htk->key, (uintptr_t) htk->data);
++   if (body_killed_all) {
++      acp.forget_all();
++      killed_all = true;
+    }
++   kill_killed(facts);
++   acp.release(facts);
+ }
+ 
+ ir_visitor_status
+@@ -446,26 +376,13 @@ ir_constant_propagation_visitor::kill(ir_variable *var, unsigned write_mask)
+    if (!var->type->is_vector() && !var->type->is_scalar())
+       return;
+ 
+-   /* Remove any entries currently in the ACP for this kill. */
+-   foreach_in_list_safe(acp_entry, entry, this->acp) {
+-      if (entry->var == var) {
+-	 entry->write_mask &= ~write_mask;
+-	 if (entry->write_mask == 0)
+-	    entry->remove();
+-      }
+-   }
+-
+-   /* Add this writemask of the variable to the hash table of killed
+-    * variables in this block.
+-    */
+-   hash_entry *kill_hash_entry = _mesa_hash_table_search(this->kills, var);
+-   if (kill_hash_entry) {
+-      uintptr_t new_write_mask = ((uintptr_t) kill_hash_entry->data) | write_mask;
+-      kill_hash_entry->data = (void *) new_write_mask;
+-      return;
++   /* Remove any constants currently in the ACP for this kill. */
++   constant_facts::fact *entry = acp.change(var);
++   entry->killed |= write_mask;
++   for (int i = 0; i < 4; i++) {
++      if (write_mask & (1 << i))
++         entry->constant[i] = NULL;
+    }
+-   /* Not already in the hash table.  Make new entry. */
+-   _mesa_hash_table_insert(this->kills, var, (void *) uintptr_t(write_mask));
+ }
+ 
+ /**
+@@ -475,8 +392,6 @@ ir_constant_propagation_visitor::kill(ir_variable *var, unsigned write_mask)
+ void
+ ir_constant_propagation_visitor::add_constant(ir_assignment *ir)
+ {
+-   acp_entry *entry;
+-
+    if (ir->condition)
+       return;
+ 
+@@ -504,8 +419,14 @@ ir_constant_propagation_visitor::add_constant(ir_assignment *ir)
+        deref->var->data.mode == ir_var_shader_shared)
+       return;
+ 
+-   entry = new(this->lin_ctx) acp_entry(deref->var, ir->write_mask, constant);
+-   this->acp->push_tail(entry);
++   acp_entry *entry = acp.change(deref->var);
++   unsigned char component = 0;
++   for (int i = 0; i < 4; i++) {
++      if (ir->write_mask & (1 << i)) {
++         entry->constant[i] = constant;
++         entry->component[i] = component++;
++      }
++   }
+ }
+ 
+ } /* unnamed namespace */
+@@ -516,9 +437,11 @@ ir_constant_propagation_visitor::add_constant(ir_assignment *ir)
+ bool
+ do_constant_propagation(exec_list *instructions)
+ {
+-   ir_constant_propagation_visitor v;
++   void *mem_ctx = ralloc_context(NULL);
++   ir_constant_propagation_visitor v(linear_alloc_parent(mem_ctx, 0));
+ 
+    visit_list_elements(&v, instructions);
+ 
++   ralloc_free(mem_ctx);
+    return v.progress;
+ }
+diff --git a/mesa-imported/glsl/opt_constant_variable.cpp b/mesa-imported/glsl/opt_constant_variable.cpp
+index a1fffd4..40b907d 100644
+--- a/mesa-imported/glsl/opt_constant_variable.cpp
++++ b/mesa-imported/glsl/opt_constant_variable.cpp
+@@ -36,11 +36,14 @@
+ #include "ir_visitor.h"
+ #include "ir_optimization.h"
+ #include "compiler/glsl_types.h"
+-#include "util/hash_table.h"
++#include "ir_variable_notes.h"
+ 
+ namespace {
+ 
+ struct assignment_entry {
++   DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(assignment_entry)
++
++   assignment_entry *next;
+    int assignment_count;
+    ir_variable *var;
+    ir_constant *constval;
+@@ -49,28 +52,38 @@ struct assignment_entry {
+ 
+ class ir_constant_variable_visitor : public ir_hierarchical_visitor {
+ public:
++   explicit ir_constant_variable_visitor(void *lin_ctx)
++      : entries(NULL), lin_ctx(lin_ctx)
++   {
++   }
++
+    virtual ir_visitor_status visit_enter(ir_dereference_variable *);
+    virtual ir_visitor_status visit(ir_variable *);
+    virtual ir_visitor_status visit_enter(ir_assignment *);
+    virtual ir_visitor_status visit_enter(ir_call *);
+ 
+-   struct hash_table *ht;
++   struct assignment_entry *get_assignment_entry(ir_variable *var);
++
++   struct assignment_entry *entries;
++
++private:
++   ir_variable_notes<struct assignment_entry> notes;
++   void *lin_ctx;
+ };
+ 
+ } /* unnamed namespace */
+ 
+-static struct assignment_entry *
+-get_assignment_entry(ir_variable *var, struct hash_table *ht)
++struct assignment_entry *
++ir_constant_variable_visitor::get_assignment_entry(ir_variable *var)
+ {
+-   struct hash_entry *hte = _mesa_hash_table_search(ht, var);
+-   struct assignment_entry *entry;
++   struct assignment_entry *entry = notes.get(var);
+ 
+-   if (hte) {
+-      entry = (struct assignment_entry *) hte->data;
+-   } else {
+-      entry = (struct assignment_entry *) calloc(1, sizeof(*entry));
++   if (!entry) {
++      entry = new(lin_ctx) assignment_entry;
+       entry->var = var;
+-      _mesa_hash_table_insert(ht, var, entry);
++      entry->next = entries;
++      entries = entry;
++      notes.set(var, entry);
+    }
+ 
+    return entry;
+@@ -79,7 +92,7 @@ get_assignment_entry(ir_variable *var, struct hash_table *ht)
+ ir_visitor_status
+ ir_constant_variable_visitor::visit(ir_variable *ir)
+ {
+-   struct assignment_entry *entry = get_assignment_entry(ir, this->ht);
++   struct assignment_entry *entry = get_assignment_entry(ir);
+    entry->our_scope = true;
+    return visit_continue;
+ }
+@@ -98,7 +111,7 @@ ir_constant_variable_visitor::visit_enter(ir_assignment *ir)
+    ir_constant *constval;
+    struct assignment_entry *entry;
+ 
+-   entry = get_assignment_entry(ir->lhs->variable_referenced(), this->ht);
++   entry = get_assignment_entry(ir->lhs->variable_referenced());
+    assert(entry);
+    entry->assignment_count++;
+ 
+@@ -159,7 +172,7 @@ ir_constant_variable_visitor::visit_enter(ir_call *ir)
+ 	 struct assignment_entry *entry;
+ 
+ 	 assert(var);
+-	 entry = get_assignment_entry(var, this->ht);
++	 entry = get_assignment_entry(var);
+ 	 entry->assignment_count++;
+       }
+    }
+@@ -170,7 +183,7 @@ ir_constant_variable_visitor::visit_enter(ir_call *ir)
+       struct assignment_entry *entry;
+ 
+       assert(var);
+-      entry = get_assignment_entry(var, this->ht);
++      entry = get_assignment_entry(var);
+       entry->assignment_count++;
+    }
+ 
+@@ -184,22 +197,18 @@ bool
+ do_constant_variable(exec_list *instructions)
+ {
+    bool progress = false;
+-   ir_constant_variable_visitor v;
++   void *mem_ctx = ralloc_context(NULL);
++   ir_constant_variable_visitor v(linear_alloc_parent(mem_ctx, 0));
+ 
+-   v.ht = _mesa_pointer_hash_table_create(NULL);
+    v.run(instructions);
+ 
+-   hash_table_foreach(v.ht, hte) {
+-      struct assignment_entry *entry = (struct assignment_entry *) hte->data;
+-
++   for (struct assignment_entry *entry = v.entries; entry; entry = entry->next) {
+       if (entry->assignment_count == 1 && entry->constval && entry->our_scope) {
+ 	 entry->var->constant_value = entry->constval;
+ 	 progress = true;
+       }
+-      hte->data = NULL;
+-      free(entry);
+    }
+-   _mesa_hash_table_destroy(v.ht, NULL);
++   ralloc_free(mem_ctx);
+ 
+    return progress;
+ }
+diff --git a/mesa-imported/glsl/opt_copy_propagation_elements.cpp b/mesa-imported/glsl/opt_copy_propagation_elements.cpp
+index 0819099..a424c4b 100644
+--- a/mesa-imported/glsl/opt_copy_propagation_elements.cpp
++++ b/mesa-imported/glsl/opt_copy_propagation_elements.cpp
+@@ -37,18 +37,23 @@
+ #include "ir_basic_block.h"
+ #include "ir_optimization.h"
+ #include "compiler/glsl_types.h"
+-#include "util/hash_table.h"
+-#include "util/set.h"
++#include "ir_variable_notes.h"
+ 
+ static bool debug = false;
+ 
+ namespace {
+ 
+-class acp_entry
++/* A variable that has a copy of another one (or had, earlier). */
++struct acp_user
+ {
+-public:
+-   DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(acp_entry)
++   DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(acp_user)
+ 
++   ir_variable *var;
++   const acp_user *next;
++};
++
++struct acp_entry
++{
+    /* If set, rhs_full indicates that this ACP entry represents a
+     * whole-variable copy.  The rhs_element[] array will still be filled,
+     * to allow the swizzling from its components in case the variable
+@@ -60,231 +65,34 @@ public:
+    ir_variable *rhs_element[4];
+    unsigned rhs_channel[4];
+ 
+-   /* Set of variables that use the variable associated with this acp_entry as
+-    * RHS.  This has the "reverse references" of rhs_full/rhs_element.  It is
+-    * used to speed up invalidating those references when the acp_entry
+-    * changes.
++   /* The variables that may have this one as their rhs_full or rhs_element:
++    * erase() looks at them when this one changes. Only ever added to, so the
++    * blocks inside this one share the list.
+     */
+-   set *dsts;
+-};
+-
+-class copy_propagation_state {
+-public:
+-   DECLARE_RZALLOC_CXX_OPERATORS(copy_propagation_state);
+-
+-   static
+-   copy_propagation_state* create(void *mem_ctx)
+-   {
+-      return new (mem_ctx) copy_propagation_state(NULL);
+-   }
+-
+-   copy_propagation_state* clone()
+-   {
+-      return new (ralloc_parent(this)) copy_propagation_state(this);
+-   }
+-
+-   void erase_all()
+-   {
+-      /* Individual elements were allocated from a linear allocator, so will
+-       * be destroyed when the state is destroyed.
+-       */
+-      _mesa_hash_table_clear(acp, NULL);
+-      fallback = NULL;
+-   }
+-
+-   void erase(ir_variable *var, unsigned write_mask)
+-   {
+-      acp_entry *entry = pull_acp(var);
+-      entry->rhs_full = NULL;
++   const acp_user *users;
+ 
+-      for (int i = 0; i < 4; i++) {
+-         if (!entry->rhs_element[i])
+-            continue;
+-         if ((write_mask & (1 << i)) == 0)
+-            continue;
+-
+-         ir_variable *to_remove = entry->rhs_element[i];
+-         entry->rhs_element[i] = NULL;
+-         remove_unused_var_from_dsts(entry, var, to_remove);
+-      }
+-
+-      /* TODO: Check write mask, and possibly not clear everything. */
+-
+-      /* For any usage of our variable on the RHS, clear it out. */
+-      set_foreach(entry->dsts, set_entry) {
+-         ir_variable *dst_var = (ir_variable *)set_entry->key;
+-         acp_entry *dst_entry = pull_acp(dst_var);
+-         for (int i = 0; i < 4; i++) {
+-            if (dst_entry->rhs_element[i] == var)
+-               dst_entry->rhs_element[i] = NULL;
+-         }
+-         if (dst_entry->rhs_full == var)
+-            dst_entry->rhs_full = NULL;
+-         _mesa_set_remove(entry->dsts, set_entry);
+-      }
+-   }
+-
+-   acp_entry *read(ir_variable *var)
++   bool has(const ir_variable *rhs) const
+    {
+-      for (copy_propagation_state *s = this; s != NULL; s = s->fallback) {
+-         hash_entry *ht_entry = _mesa_hash_table_search(s->acp, var);
+-         if (ht_entry)
+-            return (acp_entry *) ht_entry->data;
+-      }
+-      return NULL;
++      return rhs_full == rhs || rhs_element[0] == rhs ||
++             rhs_element[1] == rhs || rhs_element[2] == rhs ||
++             rhs_element[3] == rhs;
+    }
+-
+-   void write_elements(ir_variable *lhs, ir_variable *rhs, unsigned write_mask, int swizzle[4])
+-   {
+-      acp_entry *lhs_entry = pull_acp(lhs);
+-      lhs_entry->rhs_full = NULL;
+-
+-      for (int i = 0; i < 4; i++) {
+-         if ((write_mask & (1 << i)) == 0)
+-            continue;
+-         ir_variable *to_remove = lhs_entry->rhs_element[i];
+-         lhs_entry->rhs_element[i] = rhs;
+-         lhs_entry->rhs_channel[i] = swizzle[i];
+-
+-         remove_unused_var_from_dsts(lhs_entry, lhs, to_remove);
+-      }
+-
+-      acp_entry *rhs_entry = pull_acp(rhs);
+-      _mesa_set_add(rhs_entry->dsts, lhs);
+-   }
+-
+-   void write_full(ir_variable *lhs, ir_variable *rhs)
+-   {
+-      acp_entry *lhs_entry = pull_acp(lhs);
+-      if (lhs_entry->rhs_full == rhs)
+-         return;
+-
+-      if (lhs_entry->rhs_full) {
+-         remove_from_dsts(lhs_entry->rhs_full, lhs);
+-      } else if (lhs->type->is_vector()) {
+-         for (int i = 0; i < 4; i++) {
+-            if (lhs_entry->rhs_element[i])
+-               remove_from_dsts(lhs_entry->rhs_element[i], lhs);
+-         }
+-      }
+-
+-      lhs_entry->rhs_full = rhs;
+-      acp_entry *rhs_entry = pull_acp(rhs);
+-      _mesa_set_add(rhs_entry->dsts, lhs);
+-
+-      if (lhs->type->is_vector()) {
+-         for (int i = 0; i < 4; i++) {
+-            lhs_entry->rhs_element[i] = rhs;
+-            lhs_entry->rhs_channel[i] = i;
+-         }
+-      }
+-   }
+-
+-   void remove_unused_var_from_dsts(acp_entry *lhs_entry, ir_variable *lhs, ir_variable *var)
+-   {
+-      if (!var)
+-         return;
+-
+-      /* If lhs still uses var, don't remove anything. */
+-      for (int j = 0; j < 4; j++) {
+-         if (lhs_entry->rhs_element[j] == var)
+-            return;
+-      }
+-
+-      acp_entry *element = pull_acp(var);
+-      assert(element);
+-      _mesa_set_remove_key(element->dsts, lhs);
+-   }
+-
+-private:
+-   explicit copy_propagation_state(copy_propagation_state *fallback)
+-   {
+-      this->fallback = fallback;
+-      /* Use 'this' as context for the table, no explicit destruction
+-       * needed later.
+-       */
+-      acp = _mesa_pointer_hash_table_create(this);
+-      lin_ctx = linear_alloc_parent(this, 0);
+-   }
+-
+-   acp_entry *pull_acp(ir_variable *var)
+-   {
+-      hash_entry *ht_entry = _mesa_hash_table_search(acp, var);
+-      if (ht_entry)
+-         return (acp_entry *) ht_entry->data;
+-
+-      /* If not found, create one and copy data from fallback if available. */
+-      acp_entry *entry = new(lin_ctx) acp_entry();
+-      _mesa_hash_table_insert(acp, var, entry);
+-
+-      bool found = false;
+-      for (copy_propagation_state *s = fallback; s != NULL; s = s->fallback) {
+-         hash_entry *fallback_ht_entry = _mesa_hash_table_search(s->acp, var);
+-         if (fallback_ht_entry) {
+-            acp_entry *fallback_entry = (acp_entry *) fallback_ht_entry->data;
+-            *entry = *fallback_entry;
+-            entry->dsts = _mesa_set_clone(fallback_entry->dsts, this);
+-            found = true;
+-            break;
+-         }
+-      }
+-
+-      if (!found) {
+-         entry->dsts = _mesa_pointer_set_create(this);
+-      }
+-
+-      return entry;
+-   }
+-
+-   void
+-   remove_from_dsts(ir_variable *var, ir_variable *to_remove)
+-   {
+-      acp_entry *entry = pull_acp(var);
+-      assert(entry);
+-      _mesa_set_remove_key(entry->dsts, to_remove);
+-   }
+-
+-   /** Available Copy to Propagate table, from variable to the entry
+-    *  containing the current sources that can be used. */
+-   hash_table *acp;
+-
+-   /** When a state is cloned, entries are copied on demand from fallback. */
+-   copy_propagation_state *fallback;
+-
+-   void *lin_ctx;
+ };
+ 
+-class kill_entry : public exec_node
+-{
+-public:
+-   /* override operator new from exec_node */
+-   DECLARE_LINEAR_ZALLOC_CXX_OPERATORS(kill_entry)
+-
+-   kill_entry(ir_variable *var, int write_mask)
+-   {
+-      this->var = var;
+-      this->write_mask = write_mask;
+-   }
+-
+-   ir_variable *var;
+-   unsigned int write_mask;
+-};
++/* Ounce2NX change: the entries are notes in the variables, a block's own on
++ * top of the outer ones. They were in a hash table for each block.
++ */
++typedef ir_block_facts<acp_entry> copy_facts;
+ 
+ class ir_copy_propagation_elements_visitor : public ir_rvalue_visitor {
+ public:
+-   ir_copy_propagation_elements_visitor()
++   explicit ir_copy_propagation_elements_visitor(void *lin_ctx)
++      : acp(lin_ctx)
+    {
+       this->progress = false;
+       this->killed_all = false;
+-      this->mem_ctx = ralloc_context(NULL);
+-      this->lin_ctx = linear_alloc_parent(this->mem_ctx, 0);
++      this->lin_ctx = lin_ctx;
+       this->shader_mem_ctx = NULL;
+-      this->kills = new(mem_ctx) exec_list;
+-      this->state = copy_propagation_state::create(mem_ctx);
+-   }
+-   ~ir_copy_propagation_elements_visitor()
+-   {
+-      ralloc_free(mem_ctx);
+    }
+ 
+    virtual ir_visitor_status visit(ir_dereference_variable *);
+@@ -300,23 +108,20 @@ public:
+    void handle_rvalue(ir_rvalue **rvalue);
+ 
+    void add_copy(ir_assignment *ir);
+-   void kill(kill_entry *k);
+-   void handle_if_block(exec_list *instructions, exec_list *kills, bool *killed_all);
++   void erase(ir_variable *var, unsigned write_mask);
++   void write_elements(ir_variable *lhs, ir_variable *rhs, unsigned write_mask, int swizzle[4]);
++   void write_full(ir_variable *lhs, ir_variable *rhs);
++   void add_user(ir_variable *rhs, ir_variable *lhs);
++   void erase_killed(const copy_facts::fact *inner);
++   copy_facts::fact *handle_block(exec_list *instructions, bool keep_acp, bool *killed_all);
+ 
+-   copy_propagation_state *state;
+-
+-   /**
+-    * List of kill_entry: The variables whose values were killed in this
+-    * block.
+-    */
+-   exec_list *kills;
++   copy_facts acp;
+ 
+    bool progress;
+ 
+    bool killed_all;
+ 
+    /* Context for our local data structures. */
+-   void *mem_ctx;
+    void *lin_ctx;
+    /* Context for allocating new shader nodes. */
+    void *shader_mem_ctx;
+@@ -330,7 +135,7 @@ ir_copy_propagation_elements_visitor::visit(ir_dereference_variable *ir)
+    if (this->in_assignee)
+       return visit_continue;
+ 
+-   const acp_entry *entry = state->read(ir->var);
++   const acp_entry *entry = acp.find(ir->var);
+    if (entry && entry->rhs_full) {
+       ir->var = (ir_variable *) entry->rhs_full;
+       progress = true;
+@@ -346,23 +151,8 @@ ir_copy_propagation_elements_visitor::visit_enter(ir_function_signature *ir)
+     * block.  Any instructions at global scope will be shuffled into
+     * main() at link time, so they're irrelevant to us.
+     */
+-   exec_list *orig_kills = this->kills;
+-   bool orig_killed_all = this->killed_all;
+-
+-   this->kills = new(mem_ctx) exec_list;
+-   this->killed_all = false;
+-
+-   copy_propagation_state *orig_state = state;
+-   this->state = copy_propagation_state::create(mem_ctx);
+-
+-   visit_list_elements(this, &ir->body);
+-
+-   delete this->state;
+-   this->state = orig_state;
+-
+-   ralloc_free(this->kills);
+-   this->kills = orig_kills;
+-   this->killed_all = orig_killed_all;
++   bool body_killed_all;
++   acp.release(handle_block(&ir->body, false, &body_killed_all));
+ 
+    return visit_continue_with_parent;
+ }
+@@ -373,14 +163,10 @@ ir_copy_propagation_elements_visitor::visit_leave(ir_assignment *ir)
+    ir_dereference_variable *lhs = ir->lhs->as_dereference_variable();
+    ir_variable *var = ir->lhs->variable_referenced();
+ 
+-   kill_entry *k;
+-
+    if (lhs && var->type->is_vector())
+-      k = new(this->lin_ctx) kill_entry(var, ir->write_mask);
++      erase(var, ir->write_mask);
+    else
+-      k = new(this->lin_ctx) kill_entry(var, ~0);
+-
+-   kill(k);
++      erase(var, ~0);
+ 
+    add_copy(ir);
+ 
+@@ -448,7 +234,7 @@ ir_copy_propagation_elements_visitor::handle_rvalue(ir_rvalue **ir)
+     * the same source variable.
+     */
+ 
+-   const acp_entry *entry = state->read(var);
++   const acp_entry *entry = acp.find(var);
+    if (entry) {
+       for (int c = 0; c < chans; c++) {
+          unsigned index = swizzle_chan[c];
+@@ -516,11 +302,11 @@ ir_copy_propagation_elements_visitor::visit_enter(ir_call *ir)
+    }
+ 
+    if (!ir->callee->is_intrinsic()) {
+-      state->erase_all();
++      acp.forget_all();
+       this->killed_all = true;
+    } else {
+       if (ir->return_deref) {
+-         kill(new(this->lin_ctx) kill_entry(ir->return_deref->var, ~0));
++         erase(ir->return_deref->var, ~0);
+       }
+ 
+       foreach_two_lists(formal_node, &ir->callee->parameters,
+@@ -530,7 +316,7 @@ ir_copy_propagation_elements_visitor::visit_enter(ir_call *ir)
+              sig_param->data.mode == ir_var_function_inout) {
+             ir_rvalue *ir = (ir_rvalue *) actual_node;
+             ir_variable *var = ir->variable_referenced();
+-            kill(new(this->lin_ctx) kill_entry(var, ~0));
++            erase(var, ~0);
+          }
+       }
+    }
+@@ -538,27 +324,32 @@ ir_copy_propagation_elements_visitor::visit_enter(ir_call *ir)
+    return visit_continue_with_parent;
+ }
+ 
+-void
+-ir_copy_propagation_elements_visitor::handle_if_block(exec_list *instructions, exec_list *kills, bool *killed_all)
++/* Visits a block. Its facts are what it killed: the caller erases them
++ * (unless the code after it does not see them) and releases the list.
++ */
++copy_facts::fact *
++ir_copy_propagation_elements_visitor::handle_block(exec_list *instructions, bool keep_acp, bool *killed_all)
+ {
+-   exec_list *orig_kills = this->kills;
+    bool orig_killed_all = this->killed_all;
+-
+-   this->kills = kills;
+    this->killed_all = false;
+ 
+-   /* Populate the initial acp with a copy of the original */
+-   copy_propagation_state *orig_state = state;
+-   this->state = orig_state->clone();
+-
++   const copy_facts::block outer = acp.open(keep_acp);
+    visit_list_elements(this, instructions);
+-
+-   delete this->state;
+-   this->state = orig_state;
++   copy_facts::fact *facts = acp.close(outer);
+ 
+    *killed_all = this->killed_all;
+-   this->kills = orig_kills;
+    this->killed_all = orig_killed_all;
++   return facts;
++}
++
++/* The variables an inner block killed. */
++void
++ir_copy_propagation_elements_visitor::erase_killed(const copy_facts::fact *inner)
++{
++   for (; inner; inner = inner->next) {
++      if (inner->killed)
++         erase(inner->var, inner->killed);
++   }
+ }
+ 
+ ir_visitor_status
+@@ -566,62 +357,39 @@ ir_copy_propagation_elements_visitor::visit_enter(ir_if *ir)
+ {
+    ir->condition->accept(this);
+ 
+-   exec_list *new_kills = new(mem_ctx) exec_list;
+-   bool then_killed_all = false;
+-   bool else_killed_all = false;
+-
+-   handle_if_block(&ir->then_instructions, new_kills, &then_killed_all);
+-   handle_if_block(&ir->else_instructions, new_kills, &else_killed_all);
++   bool then_killed_all, else_killed_all;
++   copy_facts::fact *then_facts =
++      handle_block(&ir->then_instructions, true, &then_killed_all);
++   copy_facts::fact *else_facts =
++      handle_block(&ir->else_instructions, true, &else_killed_all);
+ 
+    if (then_killed_all || else_killed_all) {
+-      state->erase_all();
++      acp.forget_all();
+       killed_all = true;
+    } else {
+-      foreach_in_list_safe(kill_entry, k, new_kills)
+-         kill(k);
++      erase_killed(then_facts);
++      erase_killed(else_facts);
+    }
++   acp.release(then_facts);
++   acp.release(else_facts);
+ 
+-   ralloc_free(new_kills);
+-
+-   /* handle_if_block() already descended into the children. */
++   /* handle_block() already descended into the children. */
+    return visit_continue_with_parent;
+ }
+ 
+ void
+ ir_copy_propagation_elements_visitor::handle_loop(ir_loop *ir, bool keep_acp)
+ {
+-   exec_list *orig_kills = this->kills;
+-   bool orig_killed_all = this->killed_all;
+-
+-   this->kills = new(mem_ctx) exec_list;
+-   this->killed_all = false;
++   bool body_killed_all;
++   copy_facts::fact *facts =
++      handle_block(&ir->body_instructions, keep_acp, &body_killed_all);
+ 
+-   copy_propagation_state *orig_state = state;
+-
+-   if (keep_acp) {
+-      /* Populate the initial acp with a copy of the original */
+-      this->state = orig_state->clone();
+-   } else {
+-      this->state = copy_propagation_state::create(mem_ctx);
+-   }
+-
+-   visit_list_elements(this, &ir->body_instructions);
+-
+-   delete this->state;
+-   this->state = orig_state;
+-
+-   if (this->killed_all)
+-      this->state->erase_all();
+-
+-   exec_list *new_kills = this->kills;
+-   this->kills = orig_kills;
+-   this->killed_all = this->killed_all || orig_killed_all;
+-
+-   foreach_in_list_safe(kill_entry, k, new_kills) {
+-      kill(k);
++   if (body_killed_all) {
++      acp.forget_all();
++      killed_all = true;
+    }
+-
+-   ralloc_free(new_kills);
++   erase_killed(facts);
++   acp.release(facts);
+ }
+ 
+ ir_visitor_status
+@@ -634,17 +402,79 @@ ir_copy_propagation_elements_visitor::visit_enter(ir_loop *ir)
+    return visit_continue_with_parent;
+ }
+ 
+-/* Remove any entries currently in the ACP for this kill. */
++/* The variable changes: it is no copy any more, and what was copied from it
++ * is none of it.
++ */
+ void
+-ir_copy_propagation_elements_visitor::kill(kill_entry *k)
++ir_copy_propagation_elements_visitor::erase(ir_variable *var, unsigned write_mask)
+ {
+-   state->erase(k->var, k->write_mask);
++   copy_facts::fact *entry = acp.change(var);
++   entry->killed |= write_mask;
++   entry->rhs_full = NULL;
++   for (int i = 0; i < 4; i++) {
++      if (write_mask & (1 << i))
++         entry->rhs_element[i] = NULL;
++   }
++
++   /* TODO: Check write mask, and possibly not clear everything. */
+ 
+-   /* If we were on a list, remove ourselves before inserting */
+-   if (k->next)
+-      k->remove();
++   for (const acp_user *user = entry->users; user; user = user->next) {
++      const acp_entry *known = acp.find(user->var);
++      if (!known || !known->has(var))
++         continue;
++      acp_entry *user_entry = acp.change(user->var);
++      for (int i = 0; i < 4; i++) {
++         if (user_entry->rhs_element[i] == var)
++            user_entry->rhs_element[i] = NULL;
++      }
++      if (user_entry->rhs_full == var)
++         user_entry->rhs_full = NULL;
++   }
++   entry->users = NULL;
++}
+ 
+-   this->kills->push_tail(k);
++void
++ir_copy_propagation_elements_visitor::add_user(ir_variable *rhs, ir_variable *lhs)
++{
++   acp_entry *entry = acp.change(rhs);
++   if (entry->users && entry->users->var == lhs)
++      return;
++
++   acp_user *user = new(this->lin_ctx) acp_user();
++   user->var = lhs;
++   user->next = entry->users;
++   entry->users = user;
++}
++
++void
++ir_copy_propagation_elements_visitor::write_elements(ir_variable *lhs, ir_variable *rhs, unsigned write_mask, int swizzle[4])
++{
++   acp_entry *entry = acp.change(lhs);
++   entry->rhs_full = NULL;
++   for (int i = 0; i < 4; i++) {
++      if (write_mask & (1 << i)) {
++         entry->rhs_element[i] = rhs;
++         entry->rhs_channel[i] = swizzle[i];
++      }
++   }
++   add_user(rhs, lhs);
++}
++
++void
++ir_copy_propagation_elements_visitor::write_full(ir_variable *lhs, ir_variable *rhs)
++{
++   acp_entry *entry = acp.change(lhs);
++   if (entry->rhs_full == rhs)
++      return;
++
++   entry->rhs_full = rhs;
++   if (lhs->type->is_vector()) {
++      for (int i = 0; i < 4; i++) {
++         entry->rhs_element[i] = rhs;
++         entry->rhs_channel[i] = i;
++      }
++   }
++   add_user(rhs, lhs);
+ }
+ 
+ /**
+@@ -669,7 +499,7 @@ ir_copy_propagation_elements_visitor::add_copy(ir_assignment *ir)
+              lhs_var->data.precise != rhs->var->data.precise) {
+             return;
+          }
+-         state->write_full(lhs_var, rhs->var);
++         write_full(lhs_var, rhs->var);
+          return;
+       }
+    }
+@@ -731,15 +561,17 @@ ir_copy_propagation_elements_visitor::add_copy(ir_assignment *ir)
+    if (lhs->var->data.precise != rhs->var->data.precise)
+       return;
+ 
+-   state->write_elements(lhs->var, rhs->var, write_mask, swizzle);
++   write_elements(lhs->var, rhs->var, write_mask, swizzle);
+ }
+ 
+ bool
+ do_copy_propagation_elements(exec_list *instructions)
+ {
+-   ir_copy_propagation_elements_visitor v;
++   void *mem_ctx = ralloc_context(NULL);
++   ir_copy_propagation_elements_visitor v(linear_alloc_parent(mem_ctx, 0));
+ 
+    visit_list_elements(&v, instructions);
+ 
++   ralloc_free(mem_ctx);
+    return v.progress;
+ }
+diff --git a/mesa-imported/glsl/opt_dead_code.cpp b/mesa-imported/glsl/opt_dead_code.cpp
+index 1eff3f2..7f24b7c 100644
+--- a/mesa-imported/glsl/opt_dead_code.cpp
++++ b/mesa-imported/glsl/opt_dead_code.cpp
+@@ -31,7 +31,6 @@
+ #include "ir_visitor.h"
+ #include "ir_variable_refcount.h"
+ #include "compiler/glsl_types.h"
+-#include "util/hash_table.h"
+ 
+ static bool debug = false;
+ 
+@@ -50,9 +49,8 @@ do_dead_code(exec_list *instructions, bool uniform_locations_assigned)
+ 
+    v.run(instructions);
+ 
+-   hash_table_foreach(v.ht, e) {
+-      ir_variable_refcount_entry *entry = (ir_variable_refcount_entry *)e->data;
+-
++   for (ir_variable_refcount_entry *entry = v.entries; entry;
++        entry = entry->next) {
+       /* Since each assignment is a reference, the refereneced count must be
+        * greater than or equal to the assignment count.  If they are equal,
+        * then all of the references are assignments, and the variable is
+@@ -110,7 +108,6 @@ do_dead_code(exec_list *instructions, bool uniform_locations_assigned)
+                }
+ 
+                assignment_entry->link.remove();
+-               free(assignment_entry);
+             }
+             progress = true;
+ 	 }
 diff --git a/mesa-imported/glsl/opt_dead_functions.cpp b/mesa-imported/glsl/opt_dead_functions.cpp
-index 2e90b65..b3b6a9d 100644
+index 2e90b65..461a129 100644
 --- a/mesa-imported/glsl/opt_dead_functions.cpp
 +++ b/mesa-imported/glsl/opt_dead_functions.cpp
 @@ -32,6 +32,8 @@
@@ -6083,7 +8246,13 @@ index 2e90b65..b3b6a9d 100644
  namespace {
  
  class signature_entry : public exec_node
-@@ -66,6 +68,10 @@ public:
+@@ -61,11 +63,16 @@ public:
+ 
+    virtual ir_visitor_status visit_enter(ir_function_signature *);
+    virtual ir_visitor_status visit_enter(ir_call *);
++   virtual ir_visitor_status visit_enter(ir_assignment *);
+ 
+    signature_entry *get_signature_entry(ir_function_signature *var);
  
     /* List of signature_entry */
     exec_list signature_list;
@@ -6094,7 +8263,7 @@ index 2e90b65..b3b6a9d 100644
     void *mem_ctx;
  };
  
-@@ -74,13 +80,13 @@ public:
+@@ -74,13 +81,13 @@ public:
  signature_entry *
  ir_dead_functions_visitor::get_signature_entry(ir_function_signature *sig)
  {
@@ -6112,6 +8281,109 @@ index 2e90b65..b3b6a9d 100644
     return entry;
  }
  
+@@ -110,6 +117,14 @@ ir_dead_functions_visitor::visit_enter(ir_call *ir)
+    return visit_continue;
+ }
+ 
++/* Ounce2NX change: an assignment holds no call.
++ */
++ir_visitor_status
++ir_dead_functions_visitor::visit_enter(ir_assignment *)
++{
++   return visit_continue_with_parent;
++}
++
+ bool
+ do_dead_functions(exec_list *instructions)
+ {
+diff --git a/mesa-imported/glsl/propagate_invariance.cpp b/mesa-imported/glsl/propagate_invariance.cpp
+index b3f1d81..720ba71 100644
+--- a/mesa-imported/glsl/propagate_invariance.cpp
++++ b/mesa-imported/glsl/propagate_invariance.cpp
+@@ -44,6 +44,9 @@
+ #include "ir_optimization.h"
+ #include "compiler/glsl_types.h"
+ 
++#include <unordered_map>
++#include <vector>
++
+ namespace {
+ 
+ class ir_invariance_propagation_visitor : public ir_hierarchical_visitor {
+@@ -67,6 +70,36 @@ public:
+    bool progress;
+ };
+ 
++/* Ounce2NX change: which variables each variable is computed from. A mark goes
++ * from a result to its operands, against the direction of the code, so a walk
++ * over the shader took most marks one assignment further, and there were as
++ * many walks as the longest chain of assignments has members.
++ */
++class ir_operand_visitor : public ir_hierarchical_visitor {
++public:
++   virtual ir_visitor_status visit_enter(ir_assignment *ir)
++   {
++      this->operands = &this->of[ir->lhs->variable_referenced()];
++      return visit_continue;
++   }
++
++   virtual ir_visitor_status visit_leave(ir_assignment *)
++   {
++      this->operands = NULL;
++      return visit_continue;
++   }
++
++   virtual ir_visitor_status visit(ir_dereference_variable *ir)
++   {
++      if (this->operands)
++         this->operands->push_back(ir->var);
++      return visit_continue;
++   }
++
++   std::vector<ir_variable *> *operands = NULL;
++   std::unordered_map<ir_variable *, std::vector<ir_variable *> > of;
++};
++
+ } /* unnamed namespace */
+ 
+ ir_visitor_status
+@@ -118,8 +151,32 @@ propagate_invariance(exec_list *instructions)
+ {
+    ir_invariance_propagation_visitor visitor;
+ 
+-   do {
+-      visitor.progress = false;
+-      visit_list_elements(&visitor, instructions);
+-   } while (visitor.progress);
++   visit_list_elements(&visitor, instructions);
++   if (!visitor.progress)
++      return;
++
++   ir_operand_visitor found;
++   visit_list_elements(&found, instructions);
++
++   std::vector<ir_variable *> marked;
++   for (auto &it : found.of) {
++      if (it.first->data.invariant || it.first->data.precise)
++         marked.push_back(it.first);
++   }
++   while (!marked.empty()) {
++      ir_variable *const var = marked.back();
++      marked.pop_back();
++      auto it = found.of.find(var);
++      if (it == found.of.end())
++         continue;
++      for (ir_variable *from : it->second) {
++         const bool invariant = var->data.invariant && !from->data.invariant;
++         const bool precise = var->data.precise && !from->data.precise;
++         if (!invariant && !precise)
++            continue;
++         from->data.invariant |= invariant;
++         from->data.precise |= precise;
++         marked.push_back(from);
++      }
++   }
+ }
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 index 8ee1094..27a4455 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
@@ -6685,7 +8957,7 @@ index 1486cbc..f33f7be 100644
  	install: true,
  )
 diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
-index 7ce5809..ec5296a 100644
+index 7ce5809..0cce3f0 100644
 --- a/source/compiler_iface.cpp
 +++ b/source/compiler_iface.cpp
 @@ -202,7 +202,7 @@ nvc0_program_assign_varying_slots(struct nv50_ir_prog_info *info)
@@ -6814,7 +9086,7 @@ index 7ce5809..ec5296a 100644
  	RetrieveAndPadCode();
  	GenerateHeaders();
  	return true;
-@@ -432,9 +524,24 @@ void DekoCompiler::GenerateHeaders()
+@@ -432,14 +524,33 @@ void DekoCompiler::GenerateHeaders()
  
  			// Generate output map (Omap)
  			//-----------------------------------------------------------------
@@ -6840,7 +9112,17 @@ index 7ce5809..ec5296a 100644
  
  			// There are no "regular" attachments, but the shader still needs to be
  			// executed. It seems like it wants to think that it has some color
-@@ -557,6 +664,21 @@ void DekoCompiler::GenerateHeaders()
+ 			// outputs in order to actually run.
+-			if (m_info.prop.fp.numColourResults==0 && !m_info.prop.fp.writesDepth)
++			// Ounce2NX change: not with "#pragma o2n_omap 0" (the Switch 2
++			// shader's header lists no colour): target 0 would get whatever
++			// the registers hold. The GPU runs a shader that discards or
++			// writes memory for the header's flags of these, set above.
++			if (m_info.prop.fp.numColourResults==0 && !m_info.prop.fp.writesDepth && !(m_hasOmap && !m_omap))
+ 				m_nvsh.SetPsOmapTarget(0, 0xf);
+ 
+ 			if (m_info.io.sampleMask < PIPE_MAX_SHADER_OUTPUTS)
+@@ -557,6 +668,21 @@ void DekoCompiler::GenerateHeaders()
  							break;
  					}
  
@@ -6862,7 +9144,7 @@ index 7ce5809..ec5296a 100644
  					m_dkph.geom.flag_47c = m_info.io.layer_viewport_relative;
  					break;
  				}
-@@ -618,6 +740,24 @@ void DekoCompiler::GenerateHeaders()
+@@ -618,11 +744,29 @@ void DekoCompiler::GenerateHeaders()
  					}
  				}
  			}
@@ -6887,8 +9169,26 @@ index 7ce5809..ec5296a 100644
  		}
  	}
  }
+ 
+-void DekoCompiler::OutputDksh(const char* dkshFile)
++bool DekoCompiler::OutputDksh(const char* dkshFile)
+ {
+ 	DkshHeader hdr = {};
+ 	hdr.magic        = DKSH_MAGIC;
+@@ -655,8 +799,10 @@ void DekoCompiler::OutputDksh(const char* dkshFile)
+ 			FileAlign256(f);
+ 		}
+ 
+-		fclose(f);
++		bool written = !ferror(f);
++		return fclose(f) == 0 && written;
+ 	}
++	return false;
+ }
+ 
+ void DekoCompiler::OutputRawCode(const char* rawFile)
 diff --git a/source/compiler_iface.h b/source/compiler_iface.h
-index 63e1042..aa1abeb 100644
+index 63e1042..7cc3285 100644
 --- a/source/compiler_iface.h
 +++ b/source/compiler_iface.h
 @@ -30,6 +30,15 @@ class DekoCompiler
@@ -6907,6 +9207,15 @@ index 63e1042..aa1abeb 100644
  	void RetrieveAndPadCode();
  	void GenerateHeaders();
  
+@@ -38,7 +47,7 @@ public:
+ 	~DekoCompiler();
+ 
+ 	bool CompileGlsl(const char* glsl);
+-	void OutputDksh(const char* dkshFile);
++	bool OutputDksh(const char* dkshFile);
+ 	void OutputRawCode(const char* rawFile);
+ 	void OutputTgsi(const char* tgsiFile);
+ };
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
 index 5e940ca..ecd260c 100644
 --- a/source/glsl_frontend.cpp
@@ -6948,13 +9257,22 @@ index 5e940ca..ecd260c 100644
  			goto _fail;
  	}
 diff --git a/source/main.cpp b/source/main.cpp
-index 146e065..480f508 100644
+index 146e065..0bba098 100644
 --- a/source/main.cpp
 +++ b/source/main.cpp
-@@ -1,6 +1,22 @@
+@@ -1,5 +1,30 @@
  #include "compiler_iface.h"
  #include <getopt.h>
- 
++#include <fcntl.h>
++#include <string>
++#ifdef _WIN32
++#include <io.h>
++#define NULL_DEVICE "NUL"
++#else
++#include <unistd.h>
++#define NULL_DEVICE "/dev/null"
++#endif
++
 +// Ounce2NX change: --o2n-id prints the source this binary was built from:
 +// scripts/build-shader-tools.sh writes source/o2n_id.h with uam's commit and
 +// the hash of tools/shaders/uam/o2n-uam.patch (its stamp). Shader pack builds
@@ -6970,27 +9288,96 @@ index 146e065..480f508 100644
 +#ifndef O2N_UAM_ID
 +#define O2N_UAM_ID ""
 +#endif
-+
+ 
  static int usage(const char* prog)
  {
- 	fprintf(stderr,
-@@ -12,6 +28,7 @@ static int usage(const char* prog)
+@@ -12,10 +37,76 @@ static int usage(const char* prog)
  		"  -s, --stage=<name> Specifies the pipeline stage of the shader\n"
  		"                     (vert, tess_ctrl, tess_eval, geom, frag, comp)\n"
  		"  -v, --version      Displays version information\n"
 +		"  --o2n-id           Displays the source identity (Ounce2NX)\n"
++		"  --serve            Compiles the shaders it reads from its input (Ounce2NX)\n"
  		, prog);
  	return EXIT_FAILURE;
  }
-@@ -28,6 +45,7 @@ int main(int argc, char* argv[])
+ 
++static bool stage_from_name(const char* stageName, pipeline_stage& stage)
++{
++	if (0) ((void)0);
++#define TEST_STAGE(_str,_val) else if (strcmp(stageName,(_str))==0) stage = (_val)
++	TEST_STAGE("vert", pipeline_stage_vertex);
++	TEST_STAGE("tess_ctrl", pipeline_stage_tess_ctrl);
++	TEST_STAGE("tess_eval", pipeline_stage_tess_eval);
++	TEST_STAGE("geom", pipeline_stage_geometry);
++	TEST_STAGE("frag", pipeline_stage_fragment);
++	TEST_STAGE("comp", pipeline_stage_compute);
++#undef TEST_STAGE
++	else
++		return false;
++	return true;
++}
++
++// Ounce2NX change: many shaders in one process: for a small one, starting the
++// process takes as long as the compile. The input is, for each shader, a line
++// "<stage> <bytes> <output file>" and that many bytes of GLSL; the answer is a
++// line "ok" or "failed". What the compiler prints is dropped: the caller
++// compiles a shader that failed once more on its own, for the message.
++static int serve()
++{
++	int answers = dup(1);
++	int null = open(NULL_DEVICE, O_WRONLY);
++	if (answers < 0 || null < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0)
++		return EXIT_FAILURE;
++	close(null);
++#ifdef _WIN32
++	_setmode(0, _O_BINARY);
++	_setmode(answers, _O_BINARY);
++#endif
++
++	char line[4096];
++	while (fgets(line, sizeof(line), stdin))
++	{
++		char name[16];
++		unsigned long size;
++		int at = 0;
++		pipeline_stage stage;
++		size_t len = strlen(line);
++		if (len && line[len-1] == '\n')
++			line[--len] = 0;
++		else
++			return EXIT_FAILURE;
++		if (sscanf(line, "%15s %lu %n", name, &size, &at) != 2 || !at || !line[at] || !stage_from_name(name, stage))
++			return EXIT_FAILURE;
++
++		std::string source(size, 0);
++		if (size && fread(&source[0], 1, size, stdin) != size)
++			return EXIT_FAILURE;
++
++		bool rc;
++		{
++			DekoCompiler compiler{stage};
++			rc = compiler.CompileGlsl(source.c_str()) && compiler.OutputDksh(&line[at]);
++		}
++		const char* answer = rc ? "ok\n" : "failed\n";
++		if (write(answers, answer, strlen(answer)) != (int)strlen(answer))
++			return EXIT_FAILURE;
++	}
++	return EXIT_SUCCESS;
++}
++
+ int main(int argc, char* argv[])
+ {
+ 	const char *inFile = nullptr, *outFile = nullptr, *rawFile = nullptr, *tgsiFile = nullptr, *stageName = nullptr;
+@@ -28,6 +119,8 @@ int main(int argc, char* argv[])
  		{ "stage",   required_argument, NULL, 's' },
  		{ "help",    no_argument,       NULL, '?' },
  		{ "version", no_argument,       NULL, 'v' },
 +		{ "o2n-id",  no_argument,       NULL, 'I' },
++		{ "serve",   no_argument,       NULL, 'S' },
  		{ NULL, 0, NULL, 0 }
  	};
  
-@@ -42,6 +60,11 @@ int main(int argc, char* argv[])
+@@ -42,6 +135,12 @@ int main(int argc, char* argv[])
  			case 's': stageName = optarg; break;
  			case '?': usage(argv[0]); return EXIT_SUCCESS;
  			case 'v': printf("%s - Built on %s %s\n", PACKAGE_STRING, __DATE__, __TIME__); return EXIT_SUCCESS;
@@ -6999,6 +9386,39 @@ index 146e065..480f508 100644
 +					return EXIT_FAILURE;
 +				printf("%s\n", O2N_UAM_ID);
 +				return EXIT_SUCCESS;
++			case 'S': return serve();
  			default:  return usage(argv[0]);
  		}
  	}
+@@ -63,16 +162,7 @@ int main(int argc, char* argv[])
+ 	}
+ 
+ 	pipeline_stage stage;
+-	if (0) ((void)0);
+-#define TEST_STAGE(_str,_val) else if (strcmp(stageName,(_str))==0) stage = (_val)
+-	TEST_STAGE("vert", pipeline_stage_vertex);
+-	TEST_STAGE("tess_ctrl", pipeline_stage_tess_ctrl);
+-	TEST_STAGE("tess_eval", pipeline_stage_tess_eval);
+-	TEST_STAGE("geom", pipeline_stage_geometry);
+-	TEST_STAGE("frag", pipeline_stage_fragment);
+-	TEST_STAGE("comp", pipeline_stage_compute);
+-#undef TEST_STAGE
+-	else
++	if (!stage_from_name(stageName, stage))
+ 	{
+ 		fprintf(stderr, "Unrecognized pipeline stage: `%s'\n", stageName);
+ 		return EXIT_FAILURE;
+@@ -101,8 +191,11 @@ int main(int argc, char* argv[])
+ 	if (!rc)
+ 		return EXIT_FAILURE;
+ 
+-	if (outFile)
+-		compiler.OutputDksh(outFile);
++	if (outFile && !compiler.OutputDksh(outFile))
++	{
++		fprintf(stderr, "Could not write output file: %s\n", outFile);
++		return EXIT_FAILURE;
++	}
+ 
+ 	if (rawFile)
+ 		compiler.OutputRawCode(rawFile);

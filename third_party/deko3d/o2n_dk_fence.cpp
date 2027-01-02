@@ -19,3 +19,25 @@ extern "C" bool o2n_dk_fence_semaphore(DkFence const* obj, uint32_t volatile** s
 	*value = f->m_internal.m_semaphoreValue;
 	return true;
 }
+
+// Ounce2NX: the syncpoints an external fence waits for: a swapchain image's
+// (dkSwapchainAcquireImage), which pass once the display has let go of the
+// image. Returns how many (0 to 4; 0 for another kind of fence). The service
+// thread looks at them itself (src/runtime/nvn_dk.c sc_let_go).
+extern "C" uint32_t o2n_dk_fence_syncpoints(DkFence const* obj, uint32_t id[4],
+                                            uint32_t value[4])
+{
+	Fence const* f = obj;
+	uint32_t n = 0;
+	if (f->m_type != Fence::External)
+		return 0;
+	NvMultiFence const& m = f->m_external.m_fence;
+	for (uint32_t i = 0; i < m.num_fences && i < 4; i ++)
+	{
+		if ((int32_t)m.fences[i].id < 0)
+			continue;
+		id[n] = m.fences[i].id;
+		value[n++] = m.fences[i].value;
+	}
+	return n;
+}

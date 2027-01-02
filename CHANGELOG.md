@@ -2,6 +2,59 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.8.1
+
+Games built with 0.1.8 don't have to be built again. On the console, open System
+in the settings app: first Update Ounce2NX, then Update titles for all your
+games.
+
+If you skipped 0.1.8, build Pokopia, Mario Tennis Fever and Donkey Kong Bananza
+again with this version.
+
+### New
+
+- New upscaler SGSR 1, now the default in every game: smoother edges than
+  Bilinear + sharpening and lighter than FSR 1. Change it in the settings app
+  under Graphics > Upscaling. If you already picked an upscaler yourself, your
+  choice stays.
+- New setting Graphics > Sharpening: how strongly the picture is sharpened, from
+  0% to 100%.
+- Settings app: a new choice for Performance > 4th CPU core in every game,
+  Ounce2NX + game helpers. The game's background work, such as loading, can then
+  use the fourth core whenever it's free. Pokopia, Fast Fusion, Mario Tennis
+  Fever and Mewgenics use it by default.
+- Donkey Kong Bananza is no longer marked as experimental.
+
+### Improved
+
+- Pokopia runs a little faster in busy towns.
+- Games start a little faster.
+- Desktop app: building a shader pack takes about a quarter less time.
+- Desktop app: after building a shader pack again, Title > Build update is
+  usually enough. The update brings the new shaders. Before, the whole title had
+  to be built and installed again.
+- Desktop app: when a game needs a new shader pack, the Title step now tells you
+  to build that first. Before, it offered an update that still had the old
+  shaders in it.
+
+### Fixed
+
+- Mario Tennis Fever: no more blocks of random colour in Foggy Swamp.
+- Donkey Kong Bananza: the picture behind the gold banners fills the whole
+  screen again.
+- Pokopia no longer crashes some consoles at the start with error 2011-0102.
+- Games can use more graphics memory.
+- Fixed rare freezes while a game loads.
+- Fixed rare freezes and crashes while a movie plays or closes.
+- Fixed a cause of stutter in long sessions.
+- Fixed games stopping after a while when they use thousands of small graphics
+  buffers.
+- Fixed a graphics crash in games whose shaders read memory just before a
+  buffer.
+- Games no longer stop at the start with the error "NSO flags have unknown
+  bits".
+- Desktop app: Pokopia 2.0.1a can be copied to the SD card and installed again.
+
 ## 0.1.8
 
 Build the shader packs and titles of Pokopia, Mario Tennis Fever and Donkey Kong

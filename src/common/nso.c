@@ -22,8 +22,8 @@ int o2n_nso_parse(const uint8_t *hdr, size_t hdrlen, uint64_t file_size, O2nNsoH
     }
     o2n_memset(out, 0, sizeof(*out));
     out->flags = o2n_rd32(hdr + 0xC);
-    if (out->flags & ~0x3Fu) {
-        /* Bits above 5 are not part of the documented NSO0 format. */
+    if (out->flags & ~(0x3Fu | O2N_NSO_FLAG_EXEC_ONLY)) {
+        /* Bits 0..5 name the compressed and the hashed segments. */
         return fail(err, errsz, "NSO flags 0x%llx have unknown bits", out->flags, 0);
     }
     uint64_t prev_end = 0;
@@ -75,10 +75,49 @@ uint64_t o2n_nso_image_size(const O2nNsoHeader *h)
     return O2N_ALIGN_UP(end, 0x1000);
 }
 
+int o2n_nso_load_segment(const O2nNsoHeader *h, int i, const uint8_t *stored, size_t storedlen,
+                         uint8_t *dst, size_t dstcap, char *err, size_t errsz)
+{
+    static const char *const names[3] = {"text", "ro", "data"};
+    if (i < 0 || i > 2) {
+        return fail(err, errsz, "no segment %llu", (uint64_t)i, 0);
+    }
+    const O2nNsoSegment *s = &h->seg[i];
+    if ((uint64_t)s->mem_off + s->size > dstcap) {
+        return fail(err, errsz, "destination too small (0x%llx < 0x%llx)", dstcap,
+                    (uint64_t)s->mem_off + s->size);
+    }
+    if (storedlen < s->file_size) {
+        return fail(err, errsz, "segment %llu truncated", (uint64_t)i, 0);
+    }
+    uint8_t *out = dst + s->mem_off;
+    if (s->compressed) {
+        long n = o2n_lz4_decompress(stored, s->file_size, out, s->size);
+        if (n != (long)s->size) {
+            if (err && errsz) {
+                o2n_snprintf(err, errsz, "%s: LZ4 decoded %ld of %u bytes", names[i], n, s->size);
+            }
+            return -1;
+        }
+    } else if (stored != out) {
+        o2n_memcpy(out, stored, s->size);
+    }
+    if (s->hashed) {
+        uint8_t digest[32];
+        o2n_sha256(out, s->size, digest);
+        if (o2n_memcmp(digest, s->hash, 32) != 0) {
+            if (err && errsz) {
+                o2n_snprintf(err, errsz, "%s: SHA-256 mismatch", names[i]);
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int o2n_nso_load(const O2nNsoHeader *h, const uint8_t *file, size_t filelen, uint8_t *dst,
                  size_t dstcap, char *err, size_t errsz)
 {
-    static const char *const names[3] = {"text", "ro", "data"};
     if (o2n_nso_image_size(h) > dstcap) {
         return fail(err, errsz, "destination too small (0x%llx < 0x%llx)", dstcap,
                     o2n_nso_image_size(h));
@@ -88,28 +127,8 @@ int o2n_nso_load(const O2nNsoHeader *h, const uint8_t *file, size_t filelen, uin
         if ((uint64_t)s->file_off + s->file_size > filelen) {
             return fail(err, errsz, "segment %llu truncated", i, 0);
         }
-        uint8_t *out = dst + s->mem_off;
-        if (s->compressed) {
-            long n = o2n_lz4_decompress(file + s->file_off, s->file_size, out, s->size);
-            if (n != (long)s->size) {
-                if (err && errsz) {
-                    o2n_snprintf(err, errsz, "%s: LZ4 decoded %ld of %u bytes", names[i], n,
-                                 s->size);
-                }
-                return -1;
-            }
-        } else {
-            o2n_memcpy(out, file + s->file_off, s->size);
-        }
-        if (s->hashed) {
-            uint8_t digest[32];
-            o2n_sha256(out, s->size, digest);
-            if (o2n_memcmp(digest, s->hash, 32) != 0) {
-                if (err && errsz) {
-                    o2n_snprintf(err, errsz, "%s: SHA-256 mismatch", names[i]);
-                }
-                return -1;
-            }
+        if (o2n_nso_load_segment(h, i, file + s->file_off, s->file_size, dst, dstcap, err, errsz)) {
+            return -1;
         }
     }
     return 0;

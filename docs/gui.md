@@ -48,8 +48,8 @@ Open the game in **Games**. The app shows the step to do next.
    - **On the SD card**: a small title. The game's files are copied to the
      card.
 
-   When only Ounce2NX changed since the last build, **Build update** makes a
-   small update instead of the whole title.
+   When only Ounce2NX or the shader pack changed since the last build,
+   **Build update** usually makes a small update instead of the whole title.
 7. **Install**: on the console, open **Ounce2NX** in the homebrew menu, then
    **System**, **Install a title**. In the app, press **Install over USB** or
    **Install over LAN**. On Windows, [assign the driver](#usb) for USB first. The

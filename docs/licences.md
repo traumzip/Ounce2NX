@@ -24,8 +24,8 @@ Texts that no fetched source carries as a file of its own are in
 
 - The runtime: libnx (ISC), newlib (BSD-style), deko3d (zlib), libgcc (GCC
   Runtime Library Exception), libvpx (BSD-3-Clause), the FSR 1 shaders (MIT),
-  nxnative's decoder protocol (MIT), stb_truetype (MIT or public domain) and
-  limitlessNX, the frame generation
+  the SGSR 1 shaders (BSD-3-Clause), nxnative's decoder protocol (MIT),
+  stb_truetype (MIT or public domain) and limitlessNX, the frame generation
   library (MIT). The network it needs is Lossless Scaling's and in no build:
   each player makes the file from their own `Lossless.dll`.
 - The settings app: libnx, newlib, deko3d, libstdc++ and borealis

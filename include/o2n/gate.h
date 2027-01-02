@@ -73,8 +73,12 @@ typedef struct {
     int main_core; /* the core its main thread starts on (0..2) */
     int main_prio; /* its main thread's priority (NPDM) */
     bool core3;    /* fourth_core on: the game's core 3 is the console's core 3 */
-    bool service3; /* fourth_core on or service: the graphics service thread
-                      prefers the console's core 3 (gfx_service.c) */
+    bool service3; /* fourth_core not off: the graphics service thread prefers
+                      the console's core 3 (gfx_service.c) */
+    bool helpers3; /* fourth_core helpers or alternate: the game's helper
+                      threads may use it too (o2n/farcore.h) */
+    bool helpers_turns; /* alternate: in turns (nvn_dk.c helper_turns) */
+    uint64_t main_tid; /* the game's main thread: never one of them */
 
     /* Layout. */
     O2nGateModule modules[O2N_GATE_MAX_MODULES];
@@ -159,6 +163,12 @@ void o2n_gate_far_cores(uint32_t mode);
 void o2n_gate_far_flip(void);
 /* How many such threads there are, and whether they are free now. */
 bool o2n_gate_far_count(uint32_t *threads);
+/* fourth_core helpers (on) and alternate (not at first): set before the game
+   runs. _turn switches every such thread over while it runs. _count: how many
+   there are, and whether core 3 is open to them now. */
+void o2n_gate_helpers(bool on);
+void o2n_gate_helpers_turn(bool on);
+bool o2n_gate_helpers_count(uint32_t *threads);
 
 void o2n_gate_reset(void);
 
@@ -281,6 +291,14 @@ bool o2n_gate_may_svc(void);
    reclaims when memory runs short as the exception entry does. 0, or the
    map's result. Without lazy memory: 0. Any thread. */
 uint32_t o2n_gate_commit(uint64_t addr, uint64_t size);
+
+/* The clones a game makes of its sessions are shared from here on
+   (o2n/sesspool.h). Boot, before the game runs. */
+void o2n_gate_share_sessions(void);
+/* A game's SendSyncRequest (the message is in the caller's TLS) and
+   CloseHandle on a session, for boot tests: the kernel's result. */
+uint32_t o2n_gate_probe_send(uint32_t handle);
+uint32_t o2n_gate_probe_close(uint32_t handle);
 
 /* The game's own physical memory: svcMapPhysicalMemory and
    svcUnmapPhysicalMemory, which the SDK's virtual address memory uses (on

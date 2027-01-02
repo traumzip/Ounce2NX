@@ -203,6 +203,25 @@ _Static_assert(sizeof(O2nSbufEntry) == 48, "storage slot correction");
 #define O2N_PLACEHOLDER_HEAD 16u
 #define O2N_PLACEHOLDER_ROW 16u
 
+/* The bytes a placeholder at code (room bytes before the constants) takes up
+   to its zeros, 0 when there is none. Reads its first O2N_PLACEHOLDER_HEAD
+   bytes. */
+static inline uint32_t o2n_placeholder_size(const uint8_t *code, uint32_t room)
+{
+    uint64_t magic, want;
+    uint32_t n;
+    if (room < O2N_PLACEHOLDER_HEAD + O2N_PLACEHOLDER_ROW) {
+        return 0;
+    }
+    __builtin_memcpy(&magic, code, 8);
+    __builtin_memcpy(&want, O2N_PLACEHOLDER_MAGIC, 8);
+    __builtin_memcpy(&n, code + 8, 4);
+    if (magic != want || !n || n > (room - O2N_PLACEHOLDER_HEAD) / O2N_PLACEHOLDER_ROW) {
+        return 0;
+    }
+    return O2N_PLACEHOLDER_HEAD + O2N_PLACEHOLDER_ROW * n;
+}
+
 /* The key a placeholder at code (room bytes before the constants) has for
    the control section with this hash: 1 with *key set, 0 when there is no
    placeholder, -1 when it does not name that control section. */

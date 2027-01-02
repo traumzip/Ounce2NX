@@ -134,8 +134,11 @@ typedef struct {
        screen by the runtime. A value the game does not declare is none. */
     char upscaling[O2N_OPTION_NAME_MAX];
     /* upscaling came from the file (or the settings app); until then
-       o2n_config_game_defaults takes the profile's default member. */
+       o2n_config_game_defaults takes the default. */
     bool upscaling_set;
+    /* sharpening = <0..100>: how strongly the upscaler sharpens, in percent
+       of its full strength (o2n_upscale_sharpens). */
+    uint32_t sharpening;
     /* dynamic = on|off: lower the scene, as far as the floor
        (dynamic_floor = <w>x<h>, a render size below the render resolution),
        to hold the fps limit. Default on, floor 640x360, or the profile's
@@ -158,8 +161,8 @@ typedef struct {
        (or the settings app); until then the profile's (O2nGameInfo). */
     bool ram_compression;
     bool ram_compression_set;
-    /* fourth_core = off|on|service (0 off, 1 on, 2 service, as O2nGameInfo
-       fourth_core): what of the game's process runs on the console's core 3
+    /* fourth_core = off|on|service|helpers (0 to 3, as O2nGameInfo's
+       fourth_core; 4 alternate from there only): what of the game's process runs on the console's core 3
        (the 4th CPU core row). fourth_core_set: it came from the file (or the
        settings app); until then the profile's (O2nGameInfo). */
     uint32_t fourth_core;
@@ -306,6 +309,11 @@ typedef struct {
     /* note = <name> <text>: what the settings app says under the row while
        this choice is on (an option without a size). Empty without one. */
     char note[O2N_OPTION_NOTE_MAX];
+    /* upscale_sharpening = <value> [<value> ...], once, below upscale: the
+       members of its group that sharpen with the strength of the sharpening
+       setting. The runtime's upscalers (scene_upscale) all do, without a
+       line. A bad line sets option_bad_line. */
+    bool sharpens;
 } O2nOption;
 
 /* Scene size (game.ini "size_step" and "scene_size" lines): the game's own
@@ -546,8 +554,7 @@ typedef struct {
        mem_bad_line. */
     bool zram_parallel;
     /* shader_prefetch_mib (0..64, default 0): how much the shader prefetch
-       keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
-       entries. */
+       keeps read ahead (nvn_dk.c); 0 is its own 8 MiB. */
     uint32_t shader_prefetch_mib;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
@@ -572,6 +579,18 @@ typedef struct {
        (older desktop apps) is ignored, as every unknown key is. */
     uint32_t perf_profile;
     uint32_t perf_profile_bad_line;
+    /* romfs_sessions = 1 | 2 (default 1): with 2, the game's reads of its
+       files use both of the runtime's file sessions at once
+       (o2n/fslanes.h). A bad value sets romfs_lanes_bad_line; the boot
+       refuses. */
+    bool romfs_lanes;
+    uint32_t romfs_lanes_bad_line;
+    /* romfs_read_ahead = on | off (default off): small reads of a packed
+       RomFS and of the packs beside it fetch more than they ask for, and the
+       next ones come from memory (o2n/nearread.h). A bad value sets
+       romfs_ahead_bad_line; the boot refuses. */
+    bool romfs_ahead;
+    uint32_t romfs_ahead_bad_line;
     /* RomFS paths left out of the served image (romfs_hide lines), for files
        the console has no way to use (e.g. movies without a decoder for their
        codec): the game finds them missing and takes its own path for that.
@@ -700,8 +719,9 @@ typedef struct {
     /* present_pacing = off | on: whether the game thread that presents
        sleeps after each present, so that its next frame begins later and
        its picture reaches the display with less wait (nvn.c present_pace).
-       Off by default. An invalid line sets present_pacing_bad_line; the
-       boot refuses. */
+       It goes by the waits of gpu_present_wait = service, which is that
+       key's default with pacing on. Off by default. An invalid line sets
+       present_pacing_bad_line; the boot refuses. */
     bool present_pacing;
     uint32_t present_pacing_bad_line;
     /* gpu_swapchain_images = game | 2 | 3 | 4 (0 game, the default: as many
@@ -851,15 +871,19 @@ typedef struct {
        marks_bad_line; the boot refuses. */
     uint32_t marks;
     uint32_t marks_bad_line;
-    /* fourth_core = off | on | service (default off, 0; on 1, service 2):
-       the 4th CPU core setting's default for this game (O2nConfig
+    /* fourth_core = off | on | service | helpers | alternate (0 to 4; default
+       off): the 4th CPU core setting's default for this game (O2nConfig
        fourth_core), until the player picks one. What of the game's process
        runs on the console's core 3, beside Horizon's system services, where
        a Switch 1 application has none.
        service: the graphics service thread prefers it (gfx_service.c).
        on: that, and the threads the game pins to its core 3 (gate.c
-       fold_core). A bad value sets fourth_core_bad_line; the boot
-       refuses. */
+       fold_core).
+       helpers: as service, and the game's helper threads may use it too
+       (o2n_helper_cores in o2n/farcore.h).
+       alternate: service and helpers in turns, switched with every frame
+       pacing summary, after far_cores. A bad value sets
+       fourth_core_bad_line; the boot refuses. */
     uint32_t fourth_core;
     uint32_t fourth_core_bad_line;
     /* frame_generation = off | quality | performance (O2nFrameGen): the
@@ -867,8 +891,9 @@ typedef struct {
        generation row, O2nConfig frame_generation) and is its default until
        the player picks one, where its network is in the title or on the
        card (o2n_config_framegen). On, it runs in gpu_present_wait = game's
-       pending presents, which the boot turns on for that run. A bad value
-       sets frame_generation_bad_line; the boot refuses. */
+       pending presents, which the boot turns on for that run where the
+       wait is service. A bad value sets frame_generation_bad_line; the boot
+       refuses. */
     uint32_t frame_generation;
     bool frame_generation_offered;
     uint32_t frame_generation_bad_line;
@@ -973,6 +998,11 @@ typedef struct {
        block_reuse_bad_line; the boot refuses. */
     uint32_t block_reuse;
     uint32_t block_reuse_bad_line;
+    /* gpu_map_once = on | off (0, 1; default on): blocks over the same
+       memory share its GPU driver handles (o2n/gpushare.h). A bad value
+       sets map_once_bad_line; the boot refuses. */
+    uint32_t map_once_off;
+    uint32_t map_once_bad_line;
     /* gpu_passthrough_test = on | off (default off): the boot GPU bench
        runs and tests a hardware pass-through geometry shader. A bad value
        sets passthrough_test_bad_line; the boot refuses. */
@@ -983,20 +1013,35 @@ typedef struct {
        A bad value sets zalias_probe_bad_line; the boot refuses. */
     uint32_t zalias_probe;
     uint32_t zalias_probe_bad_line;
+    /* network_probe = on | off (default off): before the game runs, the boot
+       tests the shared sessions on the console's network module
+       (o2n/netprobe.h). A bad value sets network_probe_bad_line; the boot
+       refuses. */
+    uint32_t network_probe;
+    uint32_t network_probe_bad_line;
+    /* negative_index_probe = on | off (default off): the boot's graphics
+       self-test also has a shader read and write before the start of storage
+       buffers (nvn_indexprobe.c). A bad value sets
+       negative_index_probe_bad_line; the boot refuses. */
+    uint32_t negative_index_probe;
+    uint32_t negative_index_probe_bad_line;
     /* gpu_present_wait = service | game | display | alternate (default
-       service; O2N_PRESENT_WAIT_*): who waits for the display. service: the
-       graphics service thread waits for a swapchain image at each present,
-       and the work queued after it waits with it; the game's window
-       textures are free at once. game: a present without a free image waits
-       while later work runs, and the game waits for its window texture
-       (nvnWindowAcquireTexture's sync), as on the console. display: as
-       game, and that wait lasts until the GPU has finished the frame of
-       the game's last present and the display has let go of the image it
-       goes into, so the GPU never waits for the display behind the next
-       frame's work. alternate switches between game and display at each
-       frame pacing summary. A bad value sets present_wait_bad_line; the
-       boot refuses. */
+       game, and service with present_pacing = on; present_wait_named: a
+       line names it; O2N_PRESENT_WAIT_*): who waits for the display.
+       game: a present without a free swapchain image waits while later
+       work runs, and the game waits for its window texture
+       (nvnWindowAcquireTexture, or its sync), as on the console.
+       service: the graphics service thread waits for an image at each
+       present, and the work queued after it waits with it, its fences too;
+       the game's window textures are free at once. display: as game, and
+       that wait lasts until the GPU has finished the frame of the game's
+       last present and the display has let go of the image it goes into,
+       so the GPU never waits for the display behind the next frame's work.
+       alternate switches between game and display at each frame pacing
+       summary. A bad value sets present_wait_bad_line; the boot
+       refuses. */
     uint32_t present_wait;
+    bool present_wait_named;
     uint32_t present_wait_bad_line;
     /* gpu_serialize = off | lists | calls | queues | kick | own (a
        diagnostic): 1 the graphics service thread waits for the GPU after
@@ -1156,7 +1201,8 @@ typedef struct {
     char upscale_plain[O2N_OPTION_NAME_MAX];
     /* scene_upscale = on: the game stretches its scene to the picture in a
        pass of its own, and the members of the upscale group named after a
-       runtime upscaler ("<group>:sharp", "<group>:fsr1", o2n/upscale.h)
+       runtime upscaler ("<group>:sharp", "<group>:sgsr", "<group>:fsr1",
+       o2n/upscale.h)
        run that upscaler there instead (nvn_dk.c scene_stretch). A bad line
        sets option_bad_line. */
     bool scene_upscale;
@@ -1254,6 +1300,9 @@ uint32_t o2n_present_upscale(const O2nGameInfo *gi, const O2nConfig *cfg);
    own stretch of its scene: the upscale group member cfg's upscaling names,
    when its value names one and gi has scene_upscale; else O2N_UP_NONE. */
 uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg);
+/* Whether the upscaler cfg picks sharpens with the strength the sharpening
+   setting gives: a runtime upscaler, or a member upscale_sharpening names. */
+bool o2n_upscale_sharpens(const O2nGameInfo *gi, const O2nConfig *cfg);
 /* Whether the runtime's FXAA runs before the scene's upscale (scene_fxaa):
    its line without an option, or with its option on in cfg. */
 bool o2n_scene_fxaa(const O2nGameInfo *gi, const O2nConfig *cfg);
@@ -1287,8 +1336,9 @@ void o2n_scene_set_framegen_addr(uint64_t addr);
 bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoice *choice);
 /* The defaults a game's profile gives, for what cfg does not set: the
    upscaling is the upscale group's member that is on by default
-   ("option = up:fsr1 on ..."), else none. Boot and the settings app call
-   it after loading both files. */
+   ("option = up:fsr1 on ..."), else none; without a group SGSR 1, one of
+   the runtime's upscalers. Boot and the settings app call it after loading
+   both files. */
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
 /* The frame_generation in effect after o2n_config_game_defaults: the
    player's choice, else the profile's when network (the title holds frame

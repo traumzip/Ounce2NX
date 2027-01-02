@@ -15,7 +15,12 @@ layout (location = 1) in vec4 in_attr1;
 layout (location = 0) out vec4 out_attr0;
 
 // The game's sharpness, 0.1 stops: 2 ^ -0.1.
+#ifdef O2N_RUNTIME
+#include "sharpening.inc"
+#define STRENGTH (0.933032992 * SHARPENING)
+#else
 #define STRENGTH 0.933032992
+#endif
 
 // The texture reads as linear light, and FSR 1 wants an even scale. This is
 // a square root in two operations, a few percent off; back() undoes it

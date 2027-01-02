@@ -8,6 +8,7 @@
 
 #include <switch/types.h>
 #include <switch/arm/counter.h>
+#include <switch/arm/tls.h>
 #include <switch/arm/thread_context.h>
 #include <switch/kernel/svc.h>
 #include <switch/result.h>
@@ -165,9 +166,23 @@ static void replay_loads(const ThreadExceptionDump *ctx)
     }
 }
 
+/* A thread that crashed in one of the SDK's critical sections is pinned: the
+   kernel refuses it every call of the report, each refusal comes back here,
+   and the game hangs without a report. The thread does not go back to the
+   game, so it ends the section: no count, then the kernel's flag. */
+static void leave_section(void)
+{
+    volatile uint16_t *section = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
+    section[0] = 0;
+    if (section[1]) {
+        svcSynchronizePreemptionState();
+    }
+}
+
 void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
     u64 t_crash = armGetSystemTick();
+    leave_section();
     uint32_t n = __atomic_fetch_add(&g_crash_count, 1, __ATOMIC_ACQ_REL);
     u64 tid = 0;
     svcGetThreadId(&tid, CUR_THREAD_HANDLE);

@@ -11,11 +11,8 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Pokopia
 - Mario Tennis Fever
 - Fast Fusion
-- Donkey Kong Bananza (experimental)
+- Donkey Kong Bananza
 - Mewgenics
-
-To hide experimental games in the desktop app, turn off **Settings** >
-**Show experimental games**.
 
 ## What you need
 
@@ -137,6 +134,8 @@ Switch is a trademark of Nintendo. Game names belong to their owners.
   loaded
 - [libvpx](https://chromium.googlesource.com/webm/libvpx): movie decoding
 - [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR):
+  upscaling
+- [Snapdragon Game Super Resolution 1](https://github.com/SnapdragonStudios/snapdragon-gsr):
   upscaling
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK compiler,
   Ryujinx's decoder tables and yuzu's instruction list: the encoding of

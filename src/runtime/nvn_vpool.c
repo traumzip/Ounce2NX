@@ -8,7 +8,8 @@
  *
  *  - the pool gets a range of deko3d's GPU address space of its own, reserved
  *    sparse (unmapped pages read 0, writes to them are dropped) at its first
- *    use;
+ *    use; a part of a lane where there is one (o2n/gpushare.h): its pages are
+ *    then mapped once more 4 GiB up, for a shader's index before a buffer;
  *  - each request maps the physical pages at their place in the range: an
  *    nvmap handle over that part of the physical pool's memory, mapped at a
  *    fixed address (deko3d maps its code segment the same way) as pitch
@@ -27,7 +28,7 @@
  *    which may alias a depth texture's memory, never see a depth kind.
  *
  * deko3d has no API for its address space; it is found in the device as
- * deko3d 0.5.0 lays it out and checked before use (dev_as). Whether all of
+ * deko3d 0.5.0 lays it out and checked before use (o2n_nvn_dev_as). Whether all of
  * this works on the console is what the boot self-test checks
  * (nvn_selftest.c, vpool_test); when it does not, a virtual pool can still
  * be aliased onto a physical pool mapped whole into it (alias_*), which
@@ -75,7 +76,10 @@ static const char *const k_xr_name[XR_N] = {"block-linear", "depth"};
 
 typedef struct {
     O2nVmapRun r;
-    NvMap map;       /* over the physical pages of the run */
+    /* The physical pages of the run: a shared block over them (nvn_share.c),
+       or, with share 0, a handle of the run's own. */
+    uint32_t share;
+    NvMap map;
     bool xmap[XR_N]; /* also mapped in that range of the pool */
     /* Not mapped yet: its physical pages are not all committed (lazy memory
        or given back, o2n/giveback.h) and the CPU may not touch them, so it
@@ -87,6 +91,7 @@ typedef struct {
 struct NvnVPool {
     uint64_t span; /* bytes reserved: the pool's size in whole pages */
     bool sparse;
+    bool lane; /* part of a lane (o2n_nvn_lane_take), not a range of its own */
     uint64_t xgpu[XR_N]; /* the other ranges (0: none yet) */
     VpRun *run;
     uint32_t n, cap;
@@ -99,6 +104,7 @@ struct NvnVPool {
 };
 
 uint8_t g_nvn_vp_mode;
+uint64_t g_nvn_vp_bytes;
 uint8_t g_nvn_vp_rekind;
 
 static NvAddressSpace *g_as;
@@ -109,7 +115,7 @@ static uint32_t g_deferred;
 
 /* --- deko3d's address space ---------------------------------------------------- */
 
-static NvAddressSpace *dev_as(void)
+NvAddressSpace *o2n_nvn_dev_as(void)
 {
     if (g_as_checked) {
         return g_as;
@@ -160,7 +166,7 @@ void o2n_nvn_vpool_device_reset(void)
 
 uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
 {
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    NvnPoolHost *h = nvn_pool(slot);
     if (g_nvn_vp_mode == 2) {
         /* No range: the pool waits for a whole-pool mapping to alias. */
         ONCE_INFO("NVN: virtual memory pool %u gets no GPU range (the boot self-test found GPU "
@@ -169,7 +175,7 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
                   slot);
         return k_fail;
     }
-    NvAddressSpace *as = dev_as();
+    NvAddressSpace *as = o2n_nvn_dev_as();
     if (!as || !h->size || h->size > (64ull << 30)) {
         __atomic_store_n(&h->state, 2, __ATOMIC_RELEASE);
         return k_fail;
@@ -180,8 +186,9 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
         return k_fail;
     }
     vp->span = (h->size + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
-    iova_t iova = 0;
-    Result rc = nvAddressSpaceAlloc(as, true, vp->span, &iova);
+    iova_t iova = o2n_nvn_lane_take(vp->span);
+    vp->lane = iova != 0;
+    Result rc = vp->lane ? 0 : nvAddressSpaceAlloc(as, true, vp->span, &iova);
     vp->sparse = R_SUCCEEDED(rc);
     if (R_FAILED(rc)) {
         Result rc2 = nvAddressSpaceAlloc(as, false, vp->span, &iova);
@@ -231,9 +238,12 @@ static void dkind_note(struct NvnVPool *vp, uint64_t lo, uint64_t hi, uint8_t ki
     }
 }
 
+_Static_assert(O2N_GS_GENERIC == 1 + XR_GENERIC && O2N_GS_DEPTH == 1 + XR_DEPTH,
+               "o2n/gpushare.h's ranges");
+
 static void unmap_at(uint64_t gpu)
 {
-    Result rc = nvAddressSpaceUnmap(g_as, gpu);
+    Result rc = o2n_nvn_gpu_unmap(gpu);
     if (R_FAILED(rc)) {
         O2N_ERR("NVN: unmapping GPU pages at 0x%lx failed: 0x%x", (unsigned long)gpu, rc);
     }
@@ -250,7 +260,7 @@ static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
         __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
         return;
     }
-    if (g_as) {
+    if (g_as && !e->share) {
         unmap_at(v->gpu + e->r.voff);
         for (int x = 0; x < XR_N; x++) {
             if (e->xmap[x]) {
@@ -258,7 +268,12 @@ static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
             }
         }
     }
-    nvMapClose(&e->map);
+    if (e->share) {
+        o2n_nvn_share_run_drop(e->share);
+    } else {
+        nvMapClose(&e->map);
+    }
+    __atomic_sub_fetch(&g_nvn_vp_bytes, e->r.size, __ATOMIC_RELAXED);
     vp->run[i] = vp->run[vp->n - 1];
     vp->n--;
     __atomic_sub_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
@@ -269,9 +284,11 @@ static void run_unmap(NvnPoolHost *v, struct NvnVPool *vp, uint32_t i)
    logged; textures over the run then fall back (tex_gpu). */
 static void xmap_run(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, VpRun *e, int x)
 {
-    Result res = nvAddressSpaceMapFixed(g_as, nvMapGetHandle(&e->map),
-                                        !o2n_nvn_pool_gpu_uncached(v->flags), NvKind_Generic_16BX2,
-                                        vp->xgpu[x] + e->r.voff);
+    uint64_t gpu = vp->xgpu[x] + e->r.voff;
+    Result res = e->share ? o2n_nvn_share_run_map(e->share, 1 + (uint32_t)x, gpu)
+                          : nvAddressSpaceMapFixed(g_as, nvMapGetHandle(&e->map),
+                                                   !o2n_nvn_pool_gpu_uncached(v->flags),
+                                                   NvKind_Generic_16BX2, gpu);
     e->xmap[x] = R_SUCCEEDED(res);
     if (!e->xmap[x]) {
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes into its %s range failed: 0x%x",
@@ -313,8 +330,8 @@ static uint32_t run_pending(NvnPoolHost *v, struct NvnVPool *vp, const O2nVmapRu
 
 static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, const O2nVmapRun *r)
 {
-    NvAddressSpace *as = dev_as();
-    NvnPoolHost *p = &g_nvn.pools[r->pslot - 1];
+    NvAddressSpace *as = o2n_nvn_dev_as();
+    NvnPoolHost *p = nvn_pool(r->pslot);
     if (!as) {
         return k_fail;
     }
@@ -333,28 +350,43 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
     if (rc) {
         return rc;
     }
+    /* A kept block over the pages would make them cached for the CPU again
+       as it goes (nvn_dk.c bk_clear). */
+    uint64_t span[2] = {(uint64_t)(uintptr_t)cpu, r->size};
+    if (o2n_nvn_kept_overlap(span[0], span[1])) {
+        (void)o2n_nvn_kept_drop(span);
+    }
     /* No CPU line of the pages may be written back over what the GPU puts
        there later. */
     armDCacheFlush(cpu, r->size);
     VpRun *e = &vp->run[vp->n];
     memset(e, 0, sizeof(*e));
     e->r = *r;
-    Result res = nvMapCreate(&e->map, cpu, (u32)r->size, (u32)O2N_VMAP_PAGE, NvKind_Pitch,
-                             o2n_nvn_pool_cpu_cached(p->flags));
+    const bool gpu_cached = !o2n_nvn_pool_gpu_uncached(v->flags);
+    Result res = o2n_nvn_share_run(r->pslot, r->poff, r->size, gpu_cached, &e->share);
+    if (R_SUCCEEDED(res) && !e->share) {
+        res = nvMapCreate(&e->map, cpu, (u32)r->size, (u32)O2N_VMAP_PAGE, NvKind_Pitch,
+                          o2n_nvn_pool_cpu_cached(p->flags));
+    }
     if (R_FAILED(res)) {
         O2N_ERR("NVN: virtual memory pool %u: no nvmap handle over 0x%lx bytes of pool %u: 0x%x",
                 vslot, (unsigned long)r->size, r->pslot, res);
         o2n_nv_out_of_memory("an nvmap handle for a virtual memory pool");
         return k_fail;
     }
-    res = nvAddressSpaceMapFixed(as, nvMapGetHandle(&e->map), !o2n_nvn_pool_gpu_uncached(v->flags),
-                                 NvKind_Pitch, v->gpu + r->voff);
+    res = e->share ? o2n_nvn_share_run_map(e->share, O2N_GS_PITCH, v->gpu + r->voff)
+                   : o2n_nvn_gpu_map(nvMapGetHandle(&e->map), v->gpu + r->voff, gpu_cached);
     if (R_FAILED(res)) {
         O2N_ERR("NVN: virtual memory pool %u: mapping 0x%lx bytes of pool %u at GPU 0x%lx failed: "
                 "0x%x",
                 vslot, (unsigned long)r->size, r->pslot, (unsigned long)(v->gpu + r->voff), res);
+        o2n_nvn_handles_refused();
         o2n_nv_out_of_memory("a mapping for a virtual memory pool");
-        nvMapClose(&e->map);
+        if (e->share) {
+            o2n_nvn_share_run_drop(e->share);
+        } else {
+            nvMapClose(&e->map);
+        }
         return k_fail;
     }
     for (int x = 0; x < XR_N; x++) {
@@ -363,6 +395,7 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
         }
     }
     dkind_note(vp, r->voff, r->voff + r->size, 0); /* generic in the depth range */
+    __atomic_add_fetch(&g_nvn_vp_bytes, r->size, __ATOMIC_RELAXED);
     vp->n++;
     __atomic_add_fetch(&g_nvn_vp_runs, 1, __ATOMIC_RELAXED);
     return 0;
@@ -427,7 +460,7 @@ static void note_request(uint32_t vslot, const NvnVmapReq *q)
 /* The physical pool of a request, or NULL (logged). */
 static NvnPoolHost *phys_pool(uint32_t vslot, uint32_t pslot)
 {
-    NvnPoolHost *p = pslot && pslot <= NVN_MAX_POOLS ? &g_nvn.pools[pslot - 1] : NULL;
+    NvnPoolHost *p = nvn_pool(pslot);
     if (!p || !p->used || !p->cpu || ((uintptr_t)p->cpu & 0xFFF) ||
         (p->flags & NVN_POOL_VIRTUAL) || pslot == vslot) {
         ONCE("NVN: MapVirtual into pool %u names pool %u, which is no physical pool with memory "
@@ -477,6 +510,8 @@ static uint32_t alias_first(uint32_t vslot, NvnPoolHost *v, const NvnVmapReq *q,
     v->alias = f->pslot;
     v->alias_off = (uint64_t)f->poff;
     v->flags &= ~NVN_POOL_VIRTUAL;
+    o2n_memidx_put(&g_nvn_pool_mem, nvn_pool_mem_node, vslot, (uint64_t)(uintptr_t)v->cpu,
+                   (uint64_t)(uintptr_t)v->cpu + v->size);
     O2N_INFO("NVN: virtual memory pool %u aliased onto memory pool %u + 0x%lx (no GPU page "
              "mapping: a later swap of its memory is refused)",
              vslot, f->pslot, (unsigned long)f->poff);
@@ -492,7 +527,7 @@ static uint32_t alias_first(uint32_t vslot, NvnPoolHost *v, const NvnVmapReq *q,
 
 uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
 {
-    NvnPoolHost *v = &g_nvn.pools[slot - 1];
+    NvnPoolHost *v = nvn_pool(slot);
     if (v->alias) {
         for (uint32_t i = 0; i < n; i++) {
             note_request(slot, &q[i]);
@@ -579,13 +614,13 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
 
 void o2n_nvn_vpool_destroy(uint32_t slot)
 {
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    NvnPoolHost *h = nvn_pool(slot);
     if (__atomic_load_n(&g_nvn_vp_runs, __ATOMIC_RELAXED)) {
         /* The game finalizes a physical pool whose pages are still mapped:
            they are unmapped, so its memory can go. */
         bool idled = false;
-        for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
-            NvnPoolHost *v = &g_nvn.pools[s - 1];
+        NVN_EACH_MARKED (s, NVN_POOLS_VIRTUAL) {
+            NvnPoolHost *v = nvn_pool(s);
             for (uint32_t i = 0; v->vp && i < v->vp->n;) {
                 if (v->vp->run[i].r.pslot != slot) {
                     i++;
@@ -610,7 +645,9 @@ void o2n_nvn_vpool_destroy(uint32_t slot)
         while (vp->n) {
             run_unmap(h, vp, vp->n - 1);
         }
-        if (g_as) {
+        if (vp->lane) {
+            o2n_nvn_lane_give(h->gpu);
+        } else if (g_as) {
             Result rc = nvAddressSpaceFree(g_as, h->gpu, vp->span);
             if (R_FAILED(rc)) {
                 O2N_ERR("NVN: virtual memory pool %u: freeing its GPU range failed: 0x%x", slot,
@@ -632,6 +669,7 @@ void o2n_nvn_vpool_destroy(uint32_t slot)
         h->vp = NULL;
     }
     if (h->alias) {
+        o2n_memidx_del(&g_nvn_pool_mem, nvn_pool_mem_node, slot);
         h->alias = 0;
         h->alias_off = 0;
         h->cpu = NULL;
@@ -648,7 +686,7 @@ static uint32_t ensure_runs(uint32_t slot, NvnPoolHost *v, struct NvnVPool *vp, 
                             uint64_t size);
 uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size)
 {
-    NvnPoolHost *v = &g_nvn.pools[slot - 1];
+    NvnPoolHost *v = nvn_pool(slot);
     struct NvnVPool *vp = v->vp;
     /* What the pool's users reach (memory status): its windows, and the
        largest range asked for at once. */
@@ -701,6 +739,25 @@ static uint32_t ensure_runs(uint32_t slot, NvnPoolHost *v, struct NvnVPool *vp, 
         }
     }
     return 0;
+}
+
+bool o2n_nvn_vpool_before(uint32_t slot, uint64_t off)
+{
+    const NvnPoolHost *v = nvn_pool(slot);
+    const struct NvnVPool *vp = v->vp;
+    for (uint32_t i = 0; __atomic_load_n(&v->vpend, __ATOMIC_ACQUIRE) && i < vp->n; i++) {
+        const O2nVmapRun *r = &vp->run[i].r;
+        if (!vp->run[i].pending || !o2n_vmap_overlaps(r, off, off + 1)) {
+            continue;
+        }
+        /* The part of its window ensure_runs would map. */
+        const uint64_t w = off & ~(VP_WINDOW - 1), lo = w > r->voff ? w : r->voff;
+        const uint64_t end = r->voff + r->size, hi = w + VP_WINDOW < end ? w + VP_WINDOW : end;
+        const uint64_t cpu = (uint64_t)(uintptr_t)nvn_pool(r->pslot)->cpu + r->poff;
+        return o2n_nvn_index_memory(cpu + (lo - r->voff), hi - lo) &&
+               !o2n_nvn_vpool_ensure(slot, off, 1);
+    }
+    return false;
 }
 
 /* --- textures ----------------------------------------------------------------------- */
@@ -787,8 +844,11 @@ static bool rekind(uint32_t slot, struct NvnVPool *vp, uint64_t off, uint64_t si
         }
         uint64_t a = lo > r->voff ? lo : r->voff;
         uint64_t b = hi < r->voff + r->size ? hi : r->voff + r->size;
-        Result rc = nvAddressSpaceModify(g_as, vp->xgpu[XR_DEPTH] + r->voff, a - r->voff, b - a,
-                                         (NvKind)kind);
+        uint32_t share = vp->run[i].share;
+        Result rc = share ? o2n_nvn_share_run_kind(share, O2N_GS_DEPTH, a - r->voff, b - a,
+                                                   (uint8_t)kind)
+                          : nvAddressSpaceModify(g_as, vp->xgpu[XR_DEPTH] + r->voff, a - r->voff,
+                                                 b - a, (NvKind)kind);
         if (R_FAILED(rc)) {
             O2N_ERR("NVN: virtual memory pool %u: giving 0x%lx bytes at 0x%lx page kind 0x%x "
                     "failed: 0x%x",
@@ -894,7 +954,8 @@ static bool carrier_place(DkImage *img, uint64_t gpu, uint8_t kind)
 
 bool o2n_nvn_vtex_kind_kept(const DkImageLayout *l, uint32_t slot, uint64_t off)
 {
-    struct NvnVPool *vp = slot && slot <= NVN_MAX_POOLS ? g_nvn.pools[slot - 1].vp : NULL;
+    const NvnPoolHost *h = nvn_pool(slot);
+    struct NvnVPool *vp = h ? h->vp : NULL;
     uint8_t kind = ((const uint8_t *)l)[LAYOUT_KIND];
     uint64_t size = dkImageLayoutGetSize(l);
     if (!vp || !vp->dkind || !vp->xgpu[XR_DEPTH] || kind == KIND_PITCH || kind == KIND_GENERIC ||
@@ -915,7 +976,7 @@ bool o2n_nvn_vtex_kind_kept(const DkImageLayout *l, uint32_t slot, uint64_t off)
 
 bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t off)
 {
-    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    NvnPoolHost *h = nvn_pool(slot);
     struct NvnVPool *vp = h->vp;
     uint8_t kind = 0;
     if (!vp || !carrier_image(img, l, &kind)) {
@@ -974,13 +1035,21 @@ struct NvnXImg {
    (dk::detail::MemBlock: ObjBase { DkDevice m_device }, then NvMap
    m_mapObj; no virtual functions). The handle is used only when that
    object's size and CPU address are the block's; 0 otherwise. */
-static uint32_t block_nvmap_handle(DkMemBlock mb, const void *cpu, uint64_t size)
+uint32_t o2n_nvn_block_handle(DkMemBlock mb, const void *cpu, uint64_t size)
 {
     if (!mb) {
         return 0;
     }
     const NvMap *m = (const NvMap *)(const void *)((const uint8_t *)mb + sizeof(void *));
     return m->has_init && m->size == size && m->cpu_addr == cpu ? m->handle : 0;
+}
+
+/* Maps x's memory as block-linear memory for images of page kind kind. */
+static Result ximg_map(const struct NvnXImg *x, uint8_t kind, iova_t *iova)
+{
+    return o2n_nvn_shared(x->handle)
+               ? o2n_nvn_share_image(x->handle, kind, iova)
+               : nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2, iova);
 }
 
 static uint32_t g_ximg_made, g_ximg_depth, g_ximg_kinds2;
@@ -990,7 +1059,7 @@ uint8_t g_nvn_ximg_offpage;
 struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, uint64_t size,
                                     uint32_t flags)
 {
-    NvAddressSpace *as = dev_as();
+    NvAddressSpace *as = o2n_nvn_dev_as();
     if (g_nvn_ximg_test == 2) {
         ONCE("NVN: memory pool %u has no deko3d image mappings, and image mappings of the "
              "runtime's own failed the boot self-test: its textures are not drawn",
@@ -1006,7 +1075,7 @@ struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, 
     }
     x->size = size;
     x->gpu_cached = !o2n_nvn_pool_gpu_uncached(flags);
-    x->handle = block_nvmap_handle(mb, cpu, size);
+    x->handle = o2n_nvn_block_handle(mb, cpu, size);
     if (!x->handle) {
         Result rc = nvMapCreate(&x->map, cpu, (u32)size, (u32)O2N_VMAP_PAGE, NvKind_Pitch,
                                 o2n_nvn_pool_cpu_cached(flags));
@@ -1077,7 +1146,9 @@ void o2n_nvn_ximg_destroy(struct NvnXImg *x)
         uint64_t g = ximg_gpu(x, i);
         if (g && g_as) {
             o2n_nvn_gone_note(0, g, x->size);
-            unmap_at(g);
+            if (!o2n_nvn_shared(x->handle)) { /* those go with the block's memory */
+                unmap_at(g);
+            }
         }
     }
     if (x->own) {
@@ -1147,8 +1218,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
     } else if (kind == KIND_GENERIC) {
         if (!x->generic) {
             iova_t iova = 0;
-            Result rc = nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2,
-                                          &iova);
+            Result rc = ximg_map(x, KIND_GENERIC, &iova);
             if (R_FAILED(rc)) {
                 ONCE("NVN: memory pool %u: mapping 0x%lx bytes for block-linear images failed: "
                      "0x%x",
@@ -1181,8 +1251,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
         }
         if (!x->depth[d]) {
             iova_t iova = 0;
-            Result rc = nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2,
-                                          &iova);
+            Result rc = ximg_map(x, kind, &iova);
             if (R_FAILED(rc)) {
                 ONCE("NVN: memory pool %u: mapping 0x%lx bytes for depth images failed: 0x%x", slot,
                      (unsigned long)x->size, rc);
@@ -1213,7 +1282,9 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
                       "mapping",
                       slot, (unsigned long)off);
         }
-        Result rc = nvAddressSpaceModify(g_as, dgpu, lo, n, (NvKind)kind);
+        Result rc = o2n_nvn_shared(x->handle)
+                        ? o2n_nvn_share_kind(x->handle, kind, lo, n)
+                        : nvAddressSpaceModify(g_as, dgpu, lo, n, (NvKind)kind);
         if (R_FAILED(rc)) {
             ONCE("NVN: memory pool %u: giving 0x%lx bytes at 0x%lx page kind 0x%x failed: 0x%x; "
                  "the depth texture is not drawn",
