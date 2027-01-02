@@ -51,6 +51,14 @@ bool o2n_s2_nmouse_state(void *out, uint64_t handle);
 bool o2n_s2_nmouse_enable(uint64_t handle, bool on);
 bool o2n_s2_nmouse_position(uint64_t handle, int x, int y);
 
+/* nn::hid: Switch 1 standard USB mouse initializer, used by the Nmouse bridge
+   so games that only call InitializeNmouse still activate HidSharedMemory->mouse. */
+#define O2N_S2_HID_INIT_MOUSE "_ZN2nn3hid15InitializeMouseEv"
+typedef struct {
+    uint64_t init_mouse; /* nn::hid::InitializeMouse() */
+} O2nS2Hid;
+void o2n_s2_hid_set_sdk(const O2nS2Hid *sdk);
+
 /* nn::nifm: the SDK functions the network profile hook calls. Boot finds
    them by name before the game runs; 0 when the game's SDK lacks one. */
 #define O2N_S2_NIFM_GENERAL_SERVICE                                                                \

@@ -150,6 +150,10 @@ int o2n_hid_buttons(uint64_t *held)
         return -1;
     }
     _Static_assert(sizeof(HidSharedMemory) == O2N_HID_SHMEM_SIZE, "HID shared memory size");
+    _Static_assert(offsetof(HidSharedMemory, mouse) == 0x3400, "HID mouse offset");
+    _Static_assert(offsetof(HidMouseLifo, storage) == 32, "HID mouse LIFO header");
+    _Static_assert(sizeof(HidMouseState) == 40, "HidMouseState size");
+    _Static_assert(sizeof(HidMouseStateAtomicStorage) == 48, "HidMouseStateAtomicStorage size");
     const HidSharedMemory *m = (const HidSharedMemory *)(uintptr_t)a;
     int got = -1;
     for (uint32_t p = 0; p <= 8; p++) {
