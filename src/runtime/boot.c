@@ -620,8 +620,9 @@ static const char k_vib[] = "_ZN2nn3hid6detail28SetVibrationNxCompatibleModeEb";
 static void request_hook_names(void)
 {
     static const char *const more[] = {
-        O2N_S2_NIFM_GENERAL_SERVICE, O2N_S2_NIFM_CONVERT_V1, O2N_SDK_ATTACH_EVENT,
-        O2N_SDK_HEAP_FREE, O2N_SDK_HEAP_SIZE_OF, "memset", k_vib,
+        O2N_S2_NIFM_GENERAL_SERVICE, O2N_S2_NIFM_CONVERT_V1, O2N_S2_HID_INIT_MOUSE,
+        O2N_SDK_ATTACH_EVENT,        O2N_SDK_HEAP_FREE,      O2N_SDK_HEAP_SIZE_OF,
+        "memset",                    k_vib,
     };
     o2n_hook_catalog_reset();
     for (uint32_t i = 0; i < O2N_ARRAY_SIZE(more); i++) {
@@ -2756,6 +2757,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2nS2Pl pl = {find_sym(O2N_S2_PL_GET_BUILTIN_OUNCE, false),
                           find_sym(O2N_S2_PL_GET_BUILTIN_SET_OUNCE, false)};
             o2n_s2_pl_set_sdk(&pl);
+            O2nS2Hid hid_sdk = {find_sym(O2N_S2_HID_INIT_MOUSE, false)};
+            o2n_s2_hid_set_sdk(&hid_sdk);
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for

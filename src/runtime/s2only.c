@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "o2n/gate.h"
 #include "o2n/iface.h"
 #include "o2n/log.h"
 #include "o2n/s2only.h"
@@ -210,17 +211,259 @@ void o2n_s2_jcms_stop(const uint32_t *handle)
     FIRST("nn::hid::StopJcms: no sensor to stop");
 }
 
-/* The pointer's ranges as the game set them (InitializeNmouse,
-   SetNmousePointerRanges), for GetNmousePointerRanges. */
-static int g_nm_range_w, g_nm_range_h;
+/* --- Switch 1 USB mouse -> Switch 2 Nmouse bridge ------------------------------
+ *
+ * Reads Switch 1's live HidSharedMemory->mouse LIFO (at offset 0x3400 inside
+ * g_o2n_hid_shmem) lock-free, integrates delta_x / delta_y onto the game's
+ * Nmouse pointer range & movement area, and answers GetNmouseState /
+ * GetNmouseStates with Switch 2's 48-byte NmouseState layout. Pure integer
+ * code (s2only.o is compiled with -mgeneral-regs-only). */
+
+#define S1_HID_MOUSE_OFFSET 0x3400u
+#define S1_HID_MOUSE_SLOTS 17u
+#define S1_HID_MOUSE_CONNECTED (1u << 1)
+#define NMOUSE_HANDLE_MERGED 1ull
+#define NMOUSE_HANDLE_JOY_RIGHT 0x4e4d0001ull
+
+typedef struct {
+    uint64_t sampling_number; /* 0x00 */
+    int32_t x;                /* 0x08 */
+    int32_t y;                /* 0x0c */
+    int32_t delta_x;          /* 0x10 */
+    int32_t delta_y;          /* 0x14 */
+    int32_t wheel_delta_x;    /* 0x18 */
+    int32_t wheel_delta_y;    /* 0x1c */
+    uint32_t buttons;         /* 0x20 */
+    uint32_t attributes;      /* 0x24 */
+} O2nS1MouseState;
+_Static_assert(sizeof(O2nS1MouseState) == 40, "Switch 1 HidMouseState is 40 bytes");
+
+typedef struct {
+    uint64_t sampling_number;
+    O2nS1MouseState state;
+} O2nS1MouseSlot;
+_Static_assert(sizeof(O2nS1MouseSlot) == 48, "Switch 1 HidMouseStateAtomicStorage is 48 bytes");
+
+typedef struct {
+    uint64_t header[4]; /* HidCommonLifoHeader (32 bytes) */
+    O2nS1MouseSlot storage[S1_HID_MOUSE_SLOTS];
+} O2nS1MouseLifo;
+_Static_assert(offsetof(O2nS1MouseLifo, storage) == 32, "HidCommonLifoHeader is 32 bytes");
+
+typedef struct {
+    uint64_t reserved;        /* 0x00 */
+    uint64_t sampling_number; /* 0x08 */
+    int32_t x;                /* 0x10 */
+    int32_t y;                /* 0x14 */
+    int32_t delta_x;          /* 0x18 */
+    int32_t delta_y;          /* 0x1c */
+    int32_t wheel_delta_x;    /* 0x20 */
+    int32_t wheel_delta_y;    /* 0x24 */
+    uint32_t buttons;         /* 0x28 */
+    uint32_t attributes;      /* 0x2c */
+} O2nNmouseState;
+_Static_assert(sizeof(O2nNmouseState) == 48, "Switch 2 NmouseState is 48 bytes");
+_Static_assert(offsetof(O2nNmouseState, sampling_number) == 0x08, "NmouseState.sampling_number");
+_Static_assert(offsetof(O2nNmouseState, x) == 0x10, "NmouseState.x");
+_Static_assert(offsetof(O2nNmouseState, delta_x) == 0x18, "NmouseState.delta_x");
+_Static_assert(offsetof(O2nNmouseState, buttons) == 0x28, "NmouseState.buttons");
+_Static_assert(offsetof(O2nNmouseState, attributes) == 0x2c, "NmouseState.attributes");
+
+static O2nS2Hid g_hid_sdk;
+static uint32_t g_nm_lock;
+static bool g_nm_mouse_inited;
+static bool g_nm_connected;
+static bool g_nm_has_area;
+static int g_nm_range_w = 1280, g_nm_range_h = 720;
+static int g_nm_area_x, g_nm_area_y, g_nm_area_w, g_nm_area_h;
+static int32_t g_nm_x = 640, g_nm_y = 360;
+static uint32_t g_nm_sources;
+static uint64_t g_nm_last_s1_sn;
+static uint64_t g_nm_out_sn;
+static O2nNmouseState g_nm_ring[S1_HID_MOUSE_SLOTS];
+static uint32_t g_nm_ring_head;
+static uint32_t g_nm_ring_count;
+
+void o2n_s2_hid_set_sdk(const O2nS2Hid *sdk)
+{
+    g_hid_sdk = *sdk;
+    __atomic_store_n(&g_nm_mouse_inited, false, __ATOMIC_RELEASE);
+}
+
+static inline void nm_lock(void)
+{
+    while (__atomic_exchange_n(&g_nm_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+}
+
+static inline void nm_unlock(void)
+{
+    __atomic_store_n(&g_nm_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static void nm_clamp_locked(int64_t x, int64_t y)
+{
+    int64_t min_x = 0, min_y = 0;
+    int64_t max_x = g_nm_range_w > 1 ? (int64_t)g_nm_range_w - 1 : 0;
+    int64_t max_y = g_nm_range_h > 1 ? (int64_t)g_nm_range_h - 1 : 0;
+    if (g_nm_has_area) {
+        if (g_nm_area_x > min_x) {
+            min_x = g_nm_area_x;
+        }
+        if (g_nm_area_y > min_y) {
+            min_y = g_nm_area_y;
+        }
+        int64_t ax_end = (int64_t)g_nm_area_x + (int64_t)g_nm_area_w - 1;
+        int64_t ay_end = (int64_t)g_nm_area_y + (int64_t)g_nm_area_h - 1;
+        if (ax_end < max_x) {
+            max_x = ax_end;
+        }
+        if (ay_end < max_y) {
+            max_y = ay_end;
+        }
+        if (max_x < min_x) {
+            max_x = min_x;
+        }
+        if (max_y < min_y) {
+            max_y = min_y;
+        }
+    }
+    if (x < min_x) {
+        x = min_x;
+    } else if (x > max_x) {
+        x = max_x;
+    }
+    if (y < min_y) {
+        y = min_y;
+    } else if (y > max_y) {
+        y = max_y;
+    }
+    g_nm_x = (int32_t)x;
+    g_nm_y = (int32_t)y;
+}
+
+static void nm_push_locked(const O2nNmouseState *ns)
+{
+    g_nm_ring_head = (g_nm_ring_head + 1u) % S1_HID_MOUSE_SLOTS;
+    g_nm_ring[g_nm_ring_head] = *ns;
+    if (g_nm_ring_count < S1_HID_MOUSE_SLOTS) {
+        g_nm_ring_count++;
+    }
+}
+
+static bool nm_valid_handle(uint64_t handle)
+{
+    return handle == NMOUSE_HANDLE_MERGED || handle == NMOUSE_HANDLE_JOY_RIGHT;
+}
+
+static void nm_poll_locked(void)
+{
+    uint64_t a = __atomic_load_n(&g_o2n_hid_shmem, __ATOMIC_ACQUIRE);
+    if (!a) {
+        return;
+    }
+    const O2nS1MouseLifo *lifo =
+        (const O2nS1MouseLifo *)(uintptr_t)(a + S1_HID_MOUSE_OFFSET);
+
+    typedef struct {
+        uint64_t slot_sn;
+        O2nS1MouseState st;
+    } SnapItem;
+    SnapItem snap[S1_HID_MOUSE_SLOTS];
+    uint32_t count = 0;
+    for (uint32_t k = 0; k < S1_HID_MOUSE_SLOTS; k++) {
+        const O2nS1MouseSlot *slot = &lifo->storage[k];
+        uint64_t sn1 = __atomic_load_n(&slot->sampling_number, __ATOMIC_ACQUIRE);
+        if (!sn1) {
+            continue;
+        }
+        O2nS1MouseState st;
+        st.sampling_number = __atomic_load_n(&slot->state.sampling_number, __ATOMIC_ACQUIRE);
+        st.x = __atomic_load_n(&slot->state.x, __ATOMIC_ACQUIRE);
+        st.y = __atomic_load_n(&slot->state.y, __ATOMIC_ACQUIRE);
+        st.delta_x = __atomic_load_n(&slot->state.delta_x, __ATOMIC_ACQUIRE);
+        st.delta_y = __atomic_load_n(&slot->state.delta_y, __ATOMIC_ACQUIRE);
+        st.wheel_delta_x = __atomic_load_n(&slot->state.wheel_delta_x, __ATOMIC_ACQUIRE);
+        st.wheel_delta_y = __atomic_load_n(&slot->state.wheel_delta_y, __ATOMIC_ACQUIRE);
+        st.buttons = __atomic_load_n(&slot->state.buttons, __ATOMIC_ACQUIRE);
+        st.attributes = __atomic_load_n(&slot->state.attributes, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&slot->sampling_number, __ATOMIC_ACQUIRE) != sn1) {
+            continue;
+        }
+        /* In HOS HID LIFO, outer slot->sampling_number is the atomic entry counter
+           (often state.sampling_number + 1); never reject on state.sampling_number != sn1. */
+        uint32_t pos = count;
+        while (pos > 0 && snap[pos - 1].slot_sn > sn1) {
+            snap[pos] = snap[pos - 1];
+            pos--;
+        }
+        if (pos > 0 && snap[pos - 1].slot_sn == sn1) {
+            continue;
+        }
+        snap[pos].slot_sn = sn1;
+        snap[pos].st = st;
+        count++;
+    }
+    if (!count) {
+        return;
+    }
+    if (snap[count - 1].slot_sn < g_nm_last_s1_sn) {
+        g_nm_last_s1_sn = 0;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t slot_sn = snap[i].slot_sn;
+        const O2nS1MouseState *s = &snap[i].st;
+        if (slot_sn <= g_nm_last_s1_sn) {
+            continue;
+        }
+        bool connected = (s->attributes & S1_HID_MOUSE_CONNECTED) != 0;
+        g_nm_connected = connected;
+        if (connected) {
+            nm_clamp_locked((int64_t)g_nm_x + (int64_t)s->delta_x,
+                            (int64_t)g_nm_y + (int64_t)s->delta_y);
+        }
+        O2nNmouseState ns;
+        ns.reserved = 0;
+        ns.sampling_number = ++g_nm_out_sn;
+        ns.x = g_nm_x;
+        ns.y = g_nm_y;
+        ns.delta_x = connected ? s->delta_x : 0;
+        ns.delta_y = connected ? s->delta_y : 0;
+        ns.wheel_delta_x = connected ? s->wheel_delta_x : 0;
+        ns.wheel_delta_y = connected ? s->wheel_delta_y : 0;
+        ns.buttons = connected ? s->buttons : 0;
+        /* Switch 2 Nmouse consumers check bit 1 (connected) and bit 0 (active/surface). */
+        ns.attributes = connected ? (s->attributes | 3u) : 0u;
+        nm_push_locked(&ns);
+        g_nm_last_s1_sn = slot_sn;
+    }
+}
 
 void o2n_s2_nmouse_initialize(void *work, size_t size, int w, int h)
 {
     (void)work;
     (void)size;
-    g_nm_range_w = w;
-    g_nm_range_h = h;
-    FIRST("nn::hid::InitializeNmouse: no Joy-Con 2 mouse pointer on a Switch 1");
+    nm_lock();
+    g_nm_range_w = w > 0 ? w : 1280;
+    g_nm_range_h = h > 0 ? h : 720;
+    g_nm_has_area = false;
+    g_nm_x = g_nm_range_w / 2;
+    g_nm_y = g_nm_range_h / 2;
+    g_nm_ring_count = 0;
+    g_nm_ring_head = 0;
+    g_nm_last_s1_sn = 0;
+    nm_unlock();
+    FIRST("nn::hid::InitializeNmouse: bridged to Switch 1 USB mouse (HidSharedMemory->mouse)");
+    /* Ensure Switch 1 hid activates USB mouse sampling even if the game only
+       uses Switch 2's Nmouse API and never calls nn::hid::InitializeMouse(). */
+    if (g_hid_sdk.init_mouse &&
+        !__atomic_exchange_n(&g_nm_mouse_inited, true, __ATOMIC_ACQ_REL)) {
+        typedef void (*InitMouseFn)(void);
+        ((InitMouseFn)(uintptr_t)g_hid_sdk.init_mouse)();
+    }
 }
 
 /* The overload with a pointer type. */
@@ -232,140 +475,207 @@ void o2n_s2_nmouse_initialize_type(void *work, size_t size, int w, int h, uint32
 
 void o2n_s2_nmouse_set_ranges(int w, int h)
 {
-    FIRST("nn::hid::SetNmousePointerRanges: kept for GetNmousePointerRanges");
-    g_nm_range_w = w;
-    g_nm_range_h = h;
+    FIRST("nn::hid::SetNmousePointerRanges: updated bridge pointer range");
+    nm_lock();
+    if (w > 0) {
+        g_nm_range_w = w;
+    }
+    if (h > 0) {
+        g_nm_range_h = h;
+    }
+    nm_clamp_locked(g_nm_x, g_nm_y);
+    nm_unlock();
 }
 
 void o2n_s2_nmouse_get_ranges(int *w, int *h)
 {
     FIRST("nn::hid::GetNmousePointerRanges: the ranges the game set");
+    nm_lock();
     if (w) {
         *w = g_nm_range_w;
     }
     if (h) {
         *h = g_nm_range_h;
     }
+    nm_unlock();
 }
 
 /* RestrictNmousePointer(float, float, float, float): the floats arrive in
    registers this code (built without floating point) leaves alone. */
 void o2n_s2_nmouse_restrict(void)
 {
-    FIRST("nn::hid::RestrictNmousePointer: no pointer to restrict");
+    FIRST("nn::hid::RestrictNmousePointer: ignored (no FP in game-thread hook)");
 }
 
 void o2n_s2_nmouse_area(int x, int y, int w, int h)
 {
-    (void)x;
-    (void)y;
-    (void)w;
-    (void)h;
-    FIRST("nn::hid::SetNmousePointerMovementArea: no pointer to move");
+    FIRST("nn::hid::SetNmousePointerMovementArea: clamped bridge pointer area");
+    nm_lock();
+    if (w > 0 && h > 0) {
+        g_nm_area_x = x;
+        g_nm_area_y = y;
+        g_nm_area_w = w;
+        g_nm_area_h = h;
+        g_nm_has_area = true;
+    } else {
+        g_nm_has_area = false;
+    }
+    nm_clamp_locked(g_nm_x, g_nm_y);
+    nm_unlock();
 }
 
 void o2n_s2_nmouse_finalize(void)
 {
-    FIRST("nn::hid::FinalizeNmouse: nothing to release");
+    FIRST("nn::hid::FinalizeNmouse: stopped bridge");
+    nm_lock();
+    g_nm_ring_count = 0;
+    g_nm_ring_head = 0;
+    nm_unlock();
 }
 
 void o2n_s2_nmouse_sources(uint32_t types)
 {
-    (void)types;
-    FIRST("nn::hid::SetMergedNmouseSourceTypes: no device");
+    FIRST("nn::hid::SetMergedNmouseSourceTypes: recorded source mask");
+    nm_lock();
+    g_nm_sources = types;
+    nm_unlock();
 }
 
-/* The merged pointer: handle 0, which has no states. These calls return the
-   SDK's bool (success). */
 bool o2n_s2_nmouse_merged(uint64_t *out)
 {
-    FIRST("nn::hid::GetMergedNmouseHandle: handle 0, with no states");
+    FIRST("nn::hid::GetMergedNmouseHandle: bridged USB mouse handle");
     if (out) {
-        *out = 0;
+        *out = NMOUSE_HANDLE_MERGED;
     }
     return true;
 }
 
-/* The standard (USB) mouse's pointer: the same handle 0. */
 bool o2n_s2_nmouse_standard(uint64_t *out)
 {
-    FIRST("nn::hid::GetStandardMouseNmouseHandle: handle 0, with no states");
+    (void)out;
+    FIRST("nn::hid::GetStandardMouseNmouseHandle: none (routing USB mouse as Joy-Con 2 mouse)");
+    return false;
+}
+
+bool o2n_s2_nmouse_npad_id(uint32_t *out, uint64_t handle)
+{
+    FIRST("nn::hid::GetNpadIdType: Npad No1 (0) for bridged Joy-Con 2 mouse handle");
+    if (handle != NMOUSE_HANDLE_JOY_RIGHT) {
+        return false;
+    }
     if (out) {
-        *out = 0;
+        *out = 0u; /* NpadId::No1 */
     }
     return true;
 }
 
-/* No controller is behind a handle: the call fails, nothing written. */
-bool o2n_s2_nmouse_npad_id(uint32_t *out, uint64_t handle)
-{
-    (void)out;
-    (void)handle;
-    FIRST("nn::hid::GetNpadIdType: no controller behind a pointer handle");
-    return false;
-}
-
-/* No state to give: the call fails, nothing written. */
 bool o2n_s2_nmouse_state(void *out, uint64_t handle)
 {
-    (void)out;
-    (void)handle;
-    FIRST("nn::hid::GetNmouseState: none");
-    return false;
+    FIRST("nn::hid::GetNmouseState: reading Switch 1 USB mouse");
+    if (!out || !nm_valid_handle(handle)) {
+        return false;
+    }
+    nm_lock();
+    nm_poll_locked();
+    bool ok = g_nm_ring_count > 0;
+    if (ok) {
+        *(O2nNmouseState *)out = g_nm_ring[g_nm_ring_head];
+    }
+    nm_unlock();
+    return ok;
 }
 
 bool o2n_s2_nmouse_enable(uint64_t handle, bool on)
 {
-    (void)handle;
     (void)on;
-    FIRST("nn::hid::EnableNmousePointer: no pointer to show");
-    return true;
+    FIRST("nn::hid::EnableNmousePointer: accepted");
+    return nm_valid_handle(handle);
 }
 
 bool o2n_s2_nmouse_position(uint64_t handle, int x, int y)
 {
-    (void)handle;
-    (void)x;
-    (void)y;
-    FIRST("nn::hid::SetNmousePointerPosition: no pointer to move");
+    FIRST("nn::hid::SetNmousePointerPosition: moved bridge pointer");
+    if (!nm_valid_handle(handle)) {
+        return false;
+    }
+    nm_lock();
+    nm_clamp_locked(x, y);
+    nm_unlock();
     return true;
 }
 
 int o2n_s2_nmouse_handles(void *out, int n, uint32_t id)
 {
-    (void)out;
-    (void)n;
-    (void)id;
-    FIRST("nn::hid::GetNmouseHandles: none");
-    return 0;
+    FIRST("nn::hid::GetNmouseHandles: exposing USB mouse as Joy-Con 2 Right on Npad No1");
+    if (!out || n < 1 || id != 0u) {
+        return 0;
+    }
+    nm_lock();
+    nm_poll_locked();
+    bool connected = g_nm_connected;
+    nm_unlock();
+    if (!connected) {
+        return 0;
+    }
+    ((uint64_t *)out)[0] = NMOUSE_HANDLE_JOY_RIGHT;
+    return 1;
 }
 
 bool o2n_s2_nmouse_types(uint32_t *out, uint64_t handle)
 {
-    (void)handle;
-    FIRST("nn::hid::GetNmouseTypeSet: none");
-    if (out) {
+    FIRST("nn::hid::GetNmouseTypeSet: reporting Joy-Con 2 Right mouse (0x4) when connected");
+    if (!out) {
+        return false;
+    }
+    if (!nm_valid_handle(handle)) {
         *out = 0;
+        return true;
+    }
+    nm_lock();
+    nm_poll_locked();
+    bool connected = g_nm_connected;
+    uint32_t sources = g_nm_sources;
+    nm_unlock();
+    if (!connected) {
+        *out = 0;
+    } else if (handle == NMOUSE_HANDLE_MERGED && sources) {
+        *out = sources & 4u;
+    } else {
+        *out = 4u; /* BIT(2): JoyRightJcms */
     }
     return true;
 }
 
 bool o2n_s2_nmouse_states(int *count, void *out, int n, uint64_t handle)
 {
-    (void)out;
-    (void)n;
-    (void)handle;
-    FIRST("nn::hid::GetNmouseStates: none");
-    if (count) {
-        *count = 0;
+    FIRST("nn::hid::GetNmouseStates: reading Switch 1 USB mouse history");
+    if (!count) {
+        return false;
     }
+    if (!out || n <= 0 || !nm_valid_handle(handle)) {
+        *count = 0;
+        return true;
+    }
+    nm_lock();
+    nm_poll_locked();
+    uint32_t k = g_nm_ring_count;
+    if ((uint32_t)n < k) {
+        k = (uint32_t)n;
+    }
+    O2nNmouseState *dst = (O2nNmouseState *)out;
+    for (uint32_t i = 0; i < k; i++) {
+        uint32_t idx = (g_nm_ring_head + S1_HID_MOUSE_SLOTS - i) % S1_HID_MOUSE_SLOTS;
+        dst[i] = g_nm_ring[idx];
+    }
+    nm_unlock();
+    *count = (int)k;
     return true;
 }
 
 void o2n_s2_nmouse_config(const void *config)
 {
     (void)config;
-    FIRST("nn::hid::SetNmouseButtonConfig*: no device to configure");
+    FIRST("nn::hid::SetNmouseButtonConfig*: accepted");
 }
 
 /* --- nn::nifm network profile ------------------------------------------------- */
